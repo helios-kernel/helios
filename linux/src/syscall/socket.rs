@@ -5458,22 +5458,40 @@ pub(crate) async fn socket_epoll_ready<
     const EPOLLOUT: u32 = 0x004;
     const EPOLLERR: u32 = 0x008;
     const EPOLLHUP: u32 = 0x010;
+    const EPOLLRDNORM: u32 = 0x040;
+    const EPOLLWRNORM: u32 = 0x100;
     const EPOLLRDHUP: u32 = 0x2000;
 
     if let Some((reader, carry_len)) = sock.pair_read_probe() {
+        // Matches Linux `net/unix/af_unix.c:unix_poll`:
+        // - `RCV_SHUTDOWN` (`rcv_closed`) sets `EPOLLRDHUP | EPOLLIN | EPOLLRDNORM`.
+        // - `EPOLLHUP` is only raised when BOTH halves are shut down
+        //   (`sk_shutdown == SHUTDOWN_MASK`, e.g., peer `close()`, `SHUT_RDWR`,
+        //   or bidirectional half-close). A one-sided half-close such as
+        //   `shutdown(peer, SHUT_RD)` + `shutdown(self, SHUT_WR)` keeps `EPOLLHUP`
+        //   clear while the local read side remains open.
+        // - Writable is still reported when `SEND_SHUTDOWN` is set (matching
+        //   `unix_writable`) so `poll(POLLOUT)` wakes and surfaces `EPIPE`.
         let mut ready = 0;
+        if sock.pending_error() != 0 {
+            ready |= EPOLLERR;
+        }
         if carry_len > 0 || reader.has_buffered_data() {
-            ready |= EPOLLIN;
+            ready |= EPOLLIN | EPOLLRDNORM;
         }
-        if reader.is_writer_closed() {
-            ready |= EPOLLIN | EPOLLHUP | EPOLLRDHUP;
+        let rcv_closed = reader.is_writer_closed() || sock.is_shutdown_read();
+        let snd_closed = sock.is_shutdown_write()
+            || sock
+                .pair_writer()
+                .is_some_and(|writer| writer.is_reader_closed());
+        if rcv_closed {
+            ready |= EPOLLIN | EPOLLRDNORM | EPOLLRDHUP;
         }
-        if let Some(writer) = sock.pair_writer() {
-            if writer.is_reader_closed() {
-                ready |= EPOLLHUP;
-            } else if sock.pair_is_writable() {
-                ready |= EPOLLOUT;
-            }
+        if rcv_closed && snd_closed {
+            ready |= EPOLLHUP;
+        }
+        if sock.pair_is_writable() {
+            ready |= EPOLLOUT | EPOLLWRNORM;
         }
         return ready & (interest | EPOLLERR | EPOLLHUP);
     }
@@ -5481,10 +5499,10 @@ pub(crate) async fn socket_epoll_ready<
     if let Some((has_pending, is_shutdown)) = sock.unix_listener_ready() {
         let mut ready = 0;
         if has_pending {
-            ready |= EPOLLIN;
+            ready |= EPOLLIN | EPOLLRDNORM;
         }
         if is_shutdown {
-            ready |= EPOLLIN | EPOLLHUP;
+            ready |= EPOLLIN | EPOLLRDNORM | EPOLLHUP;
         }
         return ready & (interest | EPOLLERR | EPOLLHUP);
     }
@@ -5492,10 +5510,16 @@ pub(crate) async fn socket_epoll_ready<
     if let Some((readable, writable)) = sock.unix_dgram_ready() {
         let mut ready = 0;
         if readable {
-            ready |= EPOLLIN;
+            ready |= EPOLLIN | EPOLLRDNORM;
+        }
+        if sock.is_shutdown_read() {
+            ready |= EPOLLIN | EPOLLRDNORM | EPOLLRDHUP;
+        }
+        if sock.is_shutdown_read() && sock.is_shutdown_write() {
+            ready |= EPOLLHUP;
         }
         if writable {
-            ready |= EPOLLOUT;
+            ready |= EPOLLOUT | EPOLLWRNORM;
         }
         return ready & (interest | EPOLLERR | EPOLLHUP);
     }
