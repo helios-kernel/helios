@@ -1515,6 +1515,7 @@ mod tests {
                 credentials: Credentials::root(),
                 hostname: UtsField::from_bytes(b"test-container").unwrap(),
                 domainname: UtsField::UNSET,
+                socket_bridges: Vec::new(),
             },
         ))
         .expect("create test container")

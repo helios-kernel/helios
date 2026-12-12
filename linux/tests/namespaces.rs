@@ -387,6 +387,7 @@ impl Clock for TestPlatform {
 }
 
 impl Drm<NoBacking> for TestPlatform {}
+impl helios_linux::syscall::UnixBridge<NoBacking> for TestPlatform {}
 
 impl System for TestPlatform {
     fn realtime_nanos(&self) -> u64 {
