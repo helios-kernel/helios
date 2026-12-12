@@ -1339,6 +1339,8 @@ impl PidNamespace {
 struct LiveThread {
     tid: NonZeroU32,
     robust_list: Arc<AtomicU64>,
+    seccomp: Arc<crate::seccomp::ThreadSeccomp>,
+    credentials: Arc<spin::Mutex<Credentials>>,
 }
 
 /// Shared membership and termination state of one Linux thread group.
@@ -1352,23 +1354,32 @@ pub(super) struct ThreadGroup {
     /// First group-wide termination (`exit_group`, fatal signal, fault or
     /// owner kill).
     group_termination: Option<ChildTermination>,
-    /// Status passed to the most recent single-thread `exit(2)`, reported
-    /// when the last thread exits without `exit_group`.
-    last_thread_exit: u32,
+    /// Termination of the most recent single-thread exit (`exit(2)`,
+    /// `SECCOMP_MODE_STRICT`, or `SECCOMP_RET_KILL_THREAD`), reported when the
+    /// last thread exits without group-wide termination.
+    last_thread_exit: ChildTermination,
 }
 
 impl ThreadGroup {
-    pub(super) fn new(leader: NonZeroU32, pids: PidNamespace, robust_list: Arc<AtomicU64>) -> Self {
+    pub(super) fn new(
+        leader: NonZeroU32,
+        pids: PidNamespace,
+        robust_list: Arc<AtomicU64>,
+        seccomp: Arc<crate::seccomp::ThreadSeccomp>,
+        credentials: Arc<spin::Mutex<Credentials>>,
+    ) -> Self {
         Self {
             leader,
             pids,
             live: vec![LiveThread {
                 tid: leader,
                 robust_list,
+                seccomp,
+                credentials,
             }],
             closed: false,
             group_termination: None,
-            last_thread_exit: 0,
+            last_thread_exit: ChildTermination::Exited(0),
         }
     }
 
@@ -1396,25 +1407,115 @@ impl ThreadGroup {
     }
 
     pub(super) fn termination(&self) -> ChildTermination {
-        self.group_termination
-            .unwrap_or(ChildTermination::Exited(self.last_thread_exit))
+        self.group_termination.unwrap_or(self.last_thread_exit)
     }
 
     /// Admits a new thread into the group, enforcing `max_threads`
-    /// (`RLIMIT_NPROC`) and allocating a unique nonzero TID within
-    /// `FUTEX_TID_MASK` from the container's PID namespace.
+    /// (`RLIMIT_NPROC`), allocating a unique nonzero TID within
+    /// `FUTEX_TID_MASK` from the container's PID namespace, and atomically
+    /// snapshotting `parent_seccomp` so concurrent `SECCOMP_FILTER_FLAG_TSYNC`
+    /// cannot race with `clone(CLONE_THREAD)`.
     pub(super) fn admit(
         &mut self,
         _tgid: NonZeroU32,
         max_threads: u64,
         robust_list: Arc<AtomicU64>,
-    ) -> Result<NonZeroU32, u64> {
+        parent_seccomp: &crate::seccomp::ThreadSeccomp,
+        credentials: Arc<spin::Mutex<Credentials>>,
+    ) -> Result<(NonZeroU32, Arc<crate::seccomp::ThreadSeccomp>), u64> {
         if self.closed || self.live.len() as u64 >= max_threads {
             return Err(EAGAIN);
         }
         let tid = self.pids.allocate_tid()?;
-        self.live.push(LiveThread { tid, robust_list });
-        Ok(tid)
+        let seccomp = parent_seccomp.clone_for_child();
+        self.live.push(LiveThread {
+            tid,
+            robust_list,
+            seccomp: seccomp.clone(),
+            credentials,
+        });
+        Ok((tid, seccomp))
+    }
+
+    /// Transitions `caller` into `SECCOMP_MODE_STRICT` while serialized against
+    /// concurrent `TSYNC` / `clone(CLONE_THREAD)` in this thread group.
+    pub(super) fn set_seccomp_strict(
+        &mut self,
+        caller: &crate::seccomp::ThreadSeccomp,
+    ) -> Result<(), u64> {
+        if caller.set_strict_locked() {
+            Ok(())
+        } else {
+            Err(EINVAL)
+        }
+    }
+
+    /// Attaches a verified seccomp BPF filter to the calling thread and, when
+    /// `SECCOMP_FILTER_FLAG_TSYNC` is set, atomically synchronizes every live
+    /// sibling thread in this thread group (`kernel/seccomp.c`
+    /// `seccomp_attach_filter` + `seccomp_sync_threads`).
+    ///
+    /// Returns `Ok(0)` on success, `Ok(tid)` (> 0) for the first conflicting
+    /// sibling when `TSYNC` fails without `SECCOMP_FILTER_FLAG_TSYNC_ESRCH`,
+    /// or `Err(errno)` (`EACCES`, `EINVAL`, `ENOMEM`, `ESRCH`).
+    pub(super) fn attach_seccomp_filter(
+        &mut self,
+        caller_tid: NonZeroU32,
+        caller_seccomp: &crate::seccomp::ThreadSeccomp,
+        caller_creds: &spin::Mutex<Credentials>,
+        prog: crate::seccomp::VerifiedProgram,
+        flags: u32,
+    ) -> Result<u64, u64> {
+        let (no_new_privs, has_sys_admin) = {
+            let creds = caller_creds.lock();
+            (
+                creds.no_new_privs,
+                creds.capabilities.has_effective(CAP_SYS_ADMIN),
+            )
+        };
+        if !no_new_privs && !has_sys_admin {
+            return Err(EACCES);
+        }
+        let (caller_mode, caller_prev) = caller_seccomp.snapshot();
+        if caller_mode == crate::seccomp::SeccompMode::Strict {
+            return Err(EINVAL);
+        }
+        let log = flags & crate::seccomp::SECCOMP_FILTER_FLAG_LOG != 0;
+        let Some(new_filter) =
+            crate::seccomp::SeccompFilter::try_chain(prog, caller_prev.clone(), log)
+        else {
+            return Err(ENOMEM);
+        };
+
+        if flags & crate::seccomp::SECCOMP_FILTER_FLAG_TSYNC != 0 {
+            for sibling in &self.live {
+                if sibling.tid == caller_tid {
+                    continue;
+                }
+                if !sibling.seccomp.can_sync_from(caller_prev.as_ref()) {
+                    if flags & crate::seccomp::SECCOMP_FILTER_FLAG_TSYNC_ESRCH != 0 {
+                        return Err(ESRCH);
+                    }
+                    return Ok(u64::from(sibling.tid.get()));
+                }
+            }
+            caller_seccomp.install_filter_locked(new_filter.clone());
+            for sibling in &self.live {
+                if sibling.tid == caller_tid {
+                    continue;
+                }
+                sibling.seccomp.install_filter_locked(new_filter.clone());
+                if no_new_privs {
+                    // `kernel/seccomp.c` `seccomp_sync_threads`: propagate
+                    // `no_new_privs` so synced siblings cannot gain privileges
+                    // across `execve` while running the caller's filter.
+                    sibling.credentials.lock().no_new_privs = true;
+                }
+            }
+        } else {
+            caller_seccomp.install_filter_locked(new_filter);
+        }
+        Ok(0)
     }
 
     pub(super) fn withdraw(&mut self, tid: NonZeroU32) -> bool {
@@ -1433,7 +1534,7 @@ impl ThreadGroup {
     pub(super) fn finish(&mut self, tid: NonZeroU32, exit: Exit) -> (bool, bool) {
         let broadcast = match exit {
             Exit::Thread(code) => {
-                self.last_thread_exit = u32::from(code);
+                self.last_thread_exit = ChildTermination::Exited(u32::from(code));
                 false
             }
             Exit::Group(code) => {
@@ -1441,6 +1542,26 @@ impl ThreadGroup {
                 self.closed = true;
                 if self.group_termination.is_none() {
                     self.group_termination = Some(ChildTermination::Exited(u32::from(code)));
+                }
+                first
+            }
+            Exit::KillThread(signal) => {
+                self.last_thread_exit =
+                    ChildTermination::Signaled(helios_unix::SignalTermination {
+                        signal: signal.raw(),
+                        core_dumped: false,
+                    });
+                false
+            }
+            Exit::KillProcess(signal) => {
+                let first = !self.closed;
+                self.closed = true;
+                if self.group_termination.is_none() {
+                    self.group_termination =
+                        Some(ChildTermination::Signaled(helios_unix::SignalTermination {
+                            signal: signal.raw(),
+                            core_dumped: false,
+                        }));
                 }
                 first
             }
@@ -1669,16 +1790,20 @@ async fn spawn_parsed_clone<R: Resources, M: UserMemory, T: Thread<R>>(
     };
     let max_threads = process.limit(Resource::Nproc).current;
     let robust_list = Arc::new(AtomicU64::new(0));
-    let tid =
-        match process
-            .shared
-            .threads
-            .lock()
-            .admit(process.pid(), max_threads, robust_list.clone())
-        {
-            Ok(tid) => tid,
-            Err(err) => return errno(err),
-        };
+    // Child thread inherits a copy of the caller's credentials (`kernel/cred.c`
+    // `copy_creds`) and scheduling state so per-thread syscalls do not mutate
+    // sibling threads.
+    let child_creds = Arc::new(spin::Mutex::new(process.credentials.lock().clone()));
+    let (tid, child_seccomp) = match process.shared.threads.lock().admit(
+        process.pid(),
+        max_threads,
+        robust_list.clone(),
+        &process.seccomp,
+        child_creds.clone(),
+    ) {
+        Ok(pair) => pair,
+        Err(err) => return errno(err),
+    };
     if parsed.flags & CLONE_PARENT_SETTID != 0
         && write_tid(parsed.parent_tid, tid.get(), memory)
             .await
@@ -1696,10 +1821,6 @@ async fn spawn_parsed_clone<R: Resources, M: UserMemory, T: Thread<R>>(
         .shared
         .signals
         .register_thread(tid, process.signals.current_mask());
-    // Child thread inherits a copy of the caller's credentials (`kernel/cred.c`
-    // `copy_creds`) and scheduling state so per-thread syscalls do not mutate
-    // sibling threads.
-    let child_creds = Arc::new(spin::Mutex::new(process.credentials.lock().clone()));
     let child_user_ns = Arc::new(spin::Mutex::new(process.user_ns()));
     let child_sched = Arc::new(spin::Mutex::new(process.sched.lock().clone()));
     process.shared.pids.register_thread(
@@ -1716,6 +1837,7 @@ async fn spawn_parsed_clone<R: Resources, M: UserMemory, T: Thread<R>>(
         credentials: child_creds,
         user_ns: child_user_ns,
         sched: child_sched,
+        seccomp: child_seccomp,
         clear_child_tid: if parsed.flags & CLONE_CHILD_CLEARTID != 0 {
             parsed.child_tid
         } else {

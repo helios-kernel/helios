@@ -195,6 +195,7 @@ pub enum Operation {
     SetTidAddress,
     Prctl,
     ArchPrctl,
+    Seccomp,
     Exit,
     ExitGroup,
     ClockGettime,
@@ -503,6 +504,7 @@ impl Abi {
                 307 => Operation::Sendmmsg,
                 308 => Operation::Setns,
                 316 => Operation::Renameat2,
+                317 => Operation::Seccomp,
                 318 => Operation::Getrandom,
                 319 => Operation::MemfdCreate,
                 322 => Operation::Execveat,
@@ -712,6 +714,7 @@ impl Abi {
                 268 => Operation::Setns,
                 269 => Operation::Sendmmsg,
                 276 => Operation::Renameat2,
+                277 => Operation::Seccomp,
                 278 => Operation::Getrandom,
                 279 => Operation::MemfdCreate,
                 281 => Operation::Execveat,
@@ -866,6 +869,15 @@ impl Abi {
         match self {
             Self::X86_64 => 62,
             Self::Aarch64 => 183,
+        }
+    }
+
+    /// `AUDIT_ARCH_*` identifier for `struct seccomp_data.arch` and `SIGSYS`
+    /// `siginfo_t.si_arch` (`include/uapi/linux/audit.h`).
+    pub const fn audit_arch(self) -> u32 {
+        match self {
+            Self::X86_64 => crate::seccomp::AUDIT_ARCH_X86_64,
+            Self::Aarch64 => crate::seccomp::AUDIT_ARCH_AARCH64,
         }
     }
 

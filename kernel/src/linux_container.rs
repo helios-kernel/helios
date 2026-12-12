@@ -2707,6 +2707,104 @@ impl<S: Storage> ContainerFilesystem<S> {
         Ok(())
     }
 
+    /// Creates a pathname `AF_UNIX` socket node (`NodeKind::Socket` / `S_IFSOCK`)
+    /// inside this container's VFS with mode `0o777 & !umask`, refusing to
+    /// override any explicitly configured cross-ABI `socket_bridges` entry, and
+    /// returns the created node's stable `(device, inode)` key.
+    pub async fn create_unix_socket_at(
+        &self,
+        base_dir: &str,
+        raw_path: &str,
+        umask: u32,
+        creds: &Credentials,
+        now: u64,
+        socket_bridges: &BTreeMap<String, crate::IpcConnector>,
+    ) -> Result<(u64, u64), u64> {
+        if matches!(last_raw_component(raw_path), None | Some(".") | Some("..")) {
+            return Err(helios_linux::syscall::EADDRINUSE);
+        }
+        let (resolved, trailing_slash) = self
+            .walk_path_for(base_dir, raw_path, false, creds)
+            .await
+            .map_err(helios_linux::syscall::fs_op_errno)?;
+        if trailing_slash {
+            return if resolved.fs().stat(resolved.fs_path()).await.is_ok() {
+                Err(helios_linux::syscall::EADDRINUSE)
+            } else {
+                Err(helios_linux::syscall::ENOENT)
+            };
+        }
+        if socket_bridges.contains_key(resolved.container_path()) {
+            return Err(helios_linux::syscall::EADDRINUSE);
+        }
+        resolved
+            .require_mutate_dir()
+            .map_err(|err| helios_linux::syscall::fs_op_errno(err.into()))?;
+        let parent_meta = self
+            .check_parent_permission(
+                resolved.container_path(),
+                creds,
+                permissions::MAY_WRITE | permissions::MAY_EXEC,
+            )
+            .await
+            .map_err(helios_linux::syscall::fs_op_errno)?;
+        let attrs = BtrfsAttributes {
+            permissions: sanitize_create_mode(0o777, parent_meta, creds),
+            uid: creds.user.effective,
+            gid: creds.group.effective,
+            umask,
+        };
+        resolved
+            .fs()
+            .create_special(resolved.fs_path(), Special::Socket, attrs, now)
+            .await
+            .map_err(|err| match unix_to_op(err) {
+                FsOpError::Fs(FsError::Exists) => helios_linux::syscall::EADDRINUSE,
+                other => helios_linux::syscall::fs_op_errno(other),
+            })?;
+        let md = resolved
+            .fs()
+            .stat(resolved.fs_path())
+            .await
+            .map_err(|err| helios_linux::syscall::fs_op_errno(err.into()))?;
+        Ok((md.id.device.raw(), md.id.inode))
+    }
+
+    /// Resolves a pathname `AF_UNIX` socket inside this container's VFS
+    /// (following symlinks strictly within the container rootfs), checks that
+    /// the target is `NodeKind::Socket` (returning `ECONNREFUSED` otherwise)
+    /// and that `creds` holds write permission on the socket node, and returns
+    /// its stable `(device, inode)` key.
+    pub async fn lookup_unix_socket_at(
+        &self,
+        base_dir: &str,
+        raw_path: &str,
+        creds: &Credentials,
+    ) -> Result<(u64, u64), u64> {
+        let (resolved, trailing_slash) = self
+            .walk_path_for(base_dir, raw_path, true, creds)
+            .await
+            .map_err(helios_linux::syscall::fs_op_errno)?;
+        if trailing_slash {
+            return Err(helios_linux::syscall::fs_op_errno(
+                FsError::NotDirectory.into(),
+            ));
+        }
+        let md = resolved
+            .fs()
+            .stat(resolved.fs_path())
+            .await
+            .map_err(|err| helios_linux::syscall::fs_op_errno(err.into()))?;
+        if md.kind != NodeKind::Socket {
+            return Err(helios_linux::syscall::ECONNREFUSED);
+        }
+        resolved
+            .check_permission(creds, permissions::MAY_WRITE)
+            .await
+            .map_err(helios_linux::syscall::fs_op_errno)?;
+        Ok((md.id.device.raw(), md.id.inode))
+    }
+
     /// Unlinks a file (`remove_dir == false`) or removes an empty directory
     /// (`remove_dir == true`) at `raw_path` relative to `base_dir`.
     pub async fn unlink_at(
@@ -5243,6 +5341,36 @@ impl<S: Storage> LinuxContainer<S> {
     /// normalized container socket path `path`.
     pub fn socket_bridge(&self, path: &str) -> Option<&crate::IpcConnector> {
         self.socket_bridges.get(path)
+    }
+
+    /// Creates a pathname `AF_UNIX` socket node (`S_IFSOCK`) in this
+    /// container's VFS with `0o777 & !umask` permissions, honoring mount
+    /// isolation, `EROFS`, permissions, and refusing to shadow configured
+    /// cross-ABI `socket_bridges`.
+    pub async fn bind_unix_socket_at(
+        &self,
+        base_dir: &str,
+        raw_path: &str,
+        umask: u32,
+        creds: &Credentials,
+        now: u64,
+    ) -> Result<(u64, u64), u64> {
+        self.filesystem
+            .create_unix_socket_at(base_dir, raw_path, umask, creds, now, &self.socket_bridges)
+            .await
+    }
+
+    /// Resolves a pathname `AF_UNIX` socket in this container's VFS and returns
+    /// its stable `(device, inode)` key.
+    pub async fn lookup_unix_socket_at(
+        &self,
+        base_dir: &str,
+        raw_path: &str,
+        creds: &Credentials,
+    ) -> Result<(u64, u64), u64> {
+        self.filesystem
+            .lookup_unix_socket_at(base_dir, raw_path, creds)
+            .await
     }
 
     /// Per-container table of active cross-ABI `AF_UNIX` bridge streams.
