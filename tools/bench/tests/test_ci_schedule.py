@@ -390,6 +390,8 @@ def test_virtio_surface_selects_miri_virtio_without_triggering_on_unrelated_crat
     assert "virtio" not in kernel_changed
     kernel_lanes = json.loads(select_lanes(ci_jobs, tmp_path, kernel_changed)["lanes"])
     assert "miri-virtio" not in kernel_lanes
+
+
 def test_helios_cli_producer_covers_every_selected_consumer_and_consumers_only_download(ci_jobs, tmp_path):
     assert ci_jobs["build-helios-cli-x64"]["runs-on"] == "ubuntu-24.04"
     assert ci_jobs["build-helios-cli-arm64"]["runs-on"] == "ubuntu-24.04-arm"
