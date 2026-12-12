@@ -497,6 +497,7 @@ impl Stdio for TestHost {
 
 impl Tty for TestHost {}
 impl helios_linux::syscall::Drm<TestRes> for TestHost {}
+impl helios_linux::syscall::UnixBridge<TestRes> for TestHost {}
 
 impl System for TestHost {
     fn realtime_nanos(&self) -> u64 {

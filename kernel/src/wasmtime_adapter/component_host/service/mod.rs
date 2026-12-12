@@ -768,7 +768,10 @@ fn map_container_error(error: crate::ContainerError) -> ProgramExecError {
         | crate::ContainerError::InvalidMountTarget(_)
         | crate::ContainerError::DuplicateMountTarget(_)
         | crate::ContainerError::NotADirectory { .. }
-        | crate::ContainerError::TooManyMounts => ProgramExecErrorKind::InvalidPath,
+        | crate::ContainerError::TooManyMounts
+        | crate::ContainerError::InvalidSocketBridgePath(_)
+        | crate::ContainerError::DuplicateSocketBridgePath(_)
+        | crate::ContainerError::TooManySocketBridges => ProgramExecErrorKind::InvalidPath,
         crate::ContainerError::Authority { .. }
         | crate::ContainerError::MountSharingMismatch { .. }
         | crate::ContainerError::PrivateMountBusy { .. }

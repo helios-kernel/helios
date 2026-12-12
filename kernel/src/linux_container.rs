@@ -216,6 +216,15 @@ pub struct ContainerMountSpec {
     pub sharing: ContainerMountSharing,
 }
 
+/// One explicit cross-ABI `AF_UNIX` socket bridge granted to a container.
+#[derive(Clone, Debug)]
+pub struct ContainerSocketBridge {
+    /// Normalized absolute socket path inside the container (e.g. `"/run/wayland-0"`).
+    pub path: String,
+    /// Client-connect capability targeting the peer listener.
+    pub connector: crate::IpcConnector,
+}
+
 /// Configuration used to create a [`LinuxContainer`].
 #[derive(Clone, Debug)]
 pub struct ContainerConfig {
@@ -231,6 +240,8 @@ pub struct ContainerConfig {
     pub hostname: UtsField,
     /// Initial UTS domain name (`uname().domainname`).
     pub domainname: UtsField,
+    /// Explicit cross-ABI `AF_UNIX` bridge endpoints exposed inside this container.
+    pub socket_bridges: Vec<ContainerSocketBridge>,
 }
 
 /// Why creating a [`LinuxContainer`] was refused.
@@ -244,6 +255,17 @@ pub enum ContainerError {
     DuplicateMountTarget(String),
     #[error("container exceeds the limit of {MAX_MOUNTS} additional mounts")]
     TooManyMounts,
+    #[error(
+        "container socket bridge path {0:?} is not a normalized absolute path below \"/\" within 107 bytes"
+    )]
+    InvalidSocketBridgePath(String),
+    #[error("container socket bridge path {0:?} was specified more than once")]
+    DuplicateSocketBridgePath(String),
+    #[error(
+        "container exceeds the limit of {} cross-ABI socket bridges",
+        crate::MAX_CONTAINER_SOCKET_BRIDGES
+    )]
+    TooManySocketBridges,
     #[error("container authority refused mount {path:?}: {source}")]
     Authority {
         path: String,
@@ -3607,6 +3629,106 @@ impl MemfdRegistry {
             .map(|inode| inode.object.clone())
     }
 
+    /// Exports an existing `memfd` descriptor as an attenuated
+    /// [`crate::SharedBuffer`] sharing the same `UserMemoryPool`-backed
+    /// [`crate::SharedPageObject`].
+    ///
+    /// Rights are monotonically bounded by both the open descriptor's access
+    /// flags (`desc_readable` / `desc_writable`) and the inode's active write
+    /// seals (`F_SEAL_WRITE` / `F_SEAL_FUTURE_WRITE`).
+    pub fn export_shared_buffer(
+        &self,
+        id: ObjectIdentity,
+        desc_readable: bool,
+        desc_writable: bool,
+    ) -> Result<crate::SharedBuffer, FsOpError> {
+        let Some(inode) = self.lookup(id) else {
+            return Err(FsOpError::Fs(FsError::NoEntry));
+        };
+        let (size, seals) = {
+            let meta = inode.meta.lock();
+            (meta.size, meta.seals)
+        };
+        let write_sealed = (seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE)) != 0;
+        let mut rights = crate::SharedBufferRights::empty();
+        if desc_readable {
+            rights |= crate::SharedBufferRights::READ;
+        }
+        if desc_writable && !write_sealed {
+            rights |= crate::SharedBufferRights::WRITE;
+        }
+        crate::SharedBuffer::from_object(inode.object.clone(), size, rights, write_sealed)
+            .map_err(|_| FsOpError::Fs(FsError::Invalid))
+    }
+
+    /// Materializes a [`crate::SharedBuffer`] as a container-local `memfd`
+    /// inode backed by the exact same [`crate::SharedPageObject`].
+    ///
+    /// - A read-only or write-sealed buffer produces a read-only descriptor
+    ///   with `F_SEAL_WRITE | F_SEAL_FUTURE_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`
+    ///   so neither direct writes, writable `MAP_SHARED` mappings, nor
+    ///   `/proc/self/fd` reopens can mutate it.
+    /// - A writable buffer carries `F_SEAL_SHRINK | F_SEAL_GROW` to keep its
+    ///   byte length aligned with the peer's [`crate::SharedBuffer::len`].
+    pub fn import_shared_buffer(
+        &self,
+        buffer: &crate::SharedBuffer,
+        name: &str,
+        creds: &Credentials,
+        now_nanos: u64,
+    ) -> (
+        ObjectIdentity,
+        String,
+        MemfdHandle,
+        crate::FsDescriptorFlags,
+    ) {
+        self.reap_unreferenced();
+        let readable = buffer.rights().contains(crate::SharedBufferRights::READ);
+        let writable = buffer.is_writable();
+        let seals = if writable {
+            F_SEAL_SHRINK | F_SEAL_GROW
+        } else {
+            F_SEAL_WRITE | F_SEAL_FUTURE_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL
+        };
+        let mode = match (readable, writable) {
+            (true, true) => 0o600,
+            (true, false) => 0o400,
+            (false, true) => 0o200,
+            (false, false) => 0o000,
+        };
+        let mut flags = crate::FsDescriptorFlags::empty();
+        if readable {
+            flags |= crate::FsDescriptorFlags::READ;
+        }
+        if writable {
+            flags |= crate::FsDescriptorFlags::WRITE;
+        }
+        let path = format!("/memfd:{name} (deleted)");
+        let handle = MemfdHandle::new();
+        let mut guard = self.inner.lock();
+        let ino = guard.next_ino;
+        guard.next_ino = guard.next_ino.wrapping_add(1).max(1);
+        let inode = TriompheArc::new(MemfdInode {
+            ino,
+            path: path.clone(),
+            handle: handle.clone(),
+            object: buffer.shared_object().clone(),
+            meta: spin::Mutex::new(MemfdMeta {
+                size: buffer.len(),
+                seals,
+                mode,
+                uid: creds.user.effective,
+                gid: creds.group.effective,
+                atime_nanos: now_nanos,
+                mtime_nanos: now_nanos,
+                ctime_nanos: now_nanos,
+            }),
+        });
+        guard.entries.insert(ino, inode);
+        let id = ObjectIdentity::new(AuthorityDomain::new(self.device.raw()), ino);
+        (id, path, handle, flags)
+    }
+
     pub fn handle(&self, id: ObjectIdentity) -> Option<MemfdHandle> {
         self.lookup(id).map(|inode| inode.handle.clone())
     }
@@ -4504,6 +4626,12 @@ pub struct LinuxContainer<S: Storage> {
     /// Per-processor active-slice tracker covering every native Linux thread
     /// running inside this container (isolated from all other containers).
     active_slices: crate::memory::ActiveSliceTracker,
+    /// Explicitly granted cross-ABI `AF_UNIX` bridge connectors keyed by
+    /// normalized container socket path. Immutable after creation.
+    socket_bridges: BTreeMap<String, crate::IpcConnector>,
+    /// Active cross-ABI `AF_UNIX` bridge streams owned by descriptors inside
+    /// this container.
+    unix_bridges: crate::UnixBridgeTable,
 }
 
 fn attach_default_pseudo_mounts<S: Storage>(
@@ -4670,6 +4798,24 @@ impl<S: Storage> LinuxContainer<S> {
         if config.mounts.len() > MAX_MOUNTS {
             return Err(ContainerError::TooManyMounts);
         }
+        if config.socket_bridges.len() > crate::MAX_CONTAINER_SOCKET_BRIDGES {
+            return Err(ContainerError::TooManySocketBridges);
+        }
+        let mut socket_bridges = BTreeMap::new();
+        for bridge in config.socket_bridges {
+            if !is_valid_submount_target(&bridge.path)
+                || bridge.path.len() >= 108
+                || bridge.path.contains('\0')
+            {
+                return Err(ContainerError::InvalidSocketBridgePath(bridge.path));
+            }
+            if socket_bridges
+                .insert(bridge.path.clone(), bridge.connector)
+                .is_some()
+            {
+                return Err(ContainerError::DuplicateSocketBridgePath(bridge.path));
+            }
+        }
 
         let mut seen_targets = vec![String::from("/")];
         for spec in &config.mounts {
@@ -4766,6 +4912,8 @@ impl<S: Storage> LinuxContainer<S> {
             drm_render_enabled,
             fs_watch: FsWatchService::default(),
             active_slices: crate::memory::ActiveSliceTracker::for_machine(),
+            socket_bridges,
+            unix_bridges: crate::UnixBridgeTable::new(),
         })
     }
 
@@ -4909,6 +5057,8 @@ impl<S: Storage> LinuxContainer<S> {
             drm_render_enabled,
             fs_watch: FsWatchService::default(),
             active_slices: crate::memory::ActiveSliceTracker::for_machine(),
+            socket_bridges: BTreeMap::new(),
+            unix_bridges: crate::UnixBridgeTable::new(),
         }
     }
 
@@ -5033,6 +5183,8 @@ impl<S: Storage> LinuxContainer<S> {
             drm_render_enabled,
             fs_watch: FsWatchService::default(),
             active_slices: crate::memory::ActiveSliceTracker::for_machine(),
+            socket_bridges: BTreeMap::new(),
+            unix_bridges: crate::UnixBridgeTable::new(),
         })
     }
 
@@ -5085,6 +5237,17 @@ impl<S: Storage> LinuxContainer<S> {
     /// Container-scoped bounded filesystem watch service (`inotify(7)`).
     pub fn fs_watch(&self) -> &FsWatchService {
         &self.fs_watch
+    }
+
+    /// Looks up an explicitly granted cross-ABI `AF_UNIX` bridge connector at
+    /// normalized container socket path `path`.
+    pub fn socket_bridge(&self, path: &str) -> Option<&crate::IpcConnector> {
+        self.socket_bridges.get(path)
+    }
+
+    /// Per-container table of active cross-ABI `AF_UNIX` bridge streams.
+    pub fn unix_bridges(&self) -> &crate::UnixBridgeTable {
+        &self.unix_bridges
     }
 
     /// The authority ceiling of every process running in this container.
@@ -5702,6 +5865,7 @@ mod tests {
                 credentials: Credentials::for_ids(0, 0, Vec::new()),
                 hostname: UtsField::from_configured("alpha").unwrap(),
                 domainname: UtsField::from_configured("a.local").unwrap(),
+                socket_bridges: Vec::new(),
             },
         ))
         .expect("container A creates");
@@ -5731,6 +5895,7 @@ mod tests {
                 credentials: Credentials::for_ids(1001, 1001, vec![10]),
                 hostname: UtsField::from_configured("beta").unwrap(),
                 domainname: UtsField::from_configured("b.local").unwrap(),
+                socket_bridges: Vec::new(),
             },
         ))
         .expect("container B creates");
@@ -5853,6 +6018,7 @@ mod tests {
                 credentials: Credentials::root(),
                 hostname: UtsField::UNSET,
                 domainname: UtsField::UNSET,
+                socket_bridges: Vec::new(),
             },
         ));
         assert!(matches!(
@@ -5881,6 +6047,7 @@ mod tests {
                 credentials: Credentials::root(),
                 hostname: UtsField::UNSET,
                 domainname: UtsField::UNSET,
+                socket_bridges: Vec::new(),
             },
         ));
         assert!(reclaimed.is_ok());
@@ -5916,6 +6083,7 @@ mod tests {
                 credentials: Credentials::root(),
                 hostname: UtsField::UNSET,
                 domainname: UtsField::UNSET,
+                socket_bridges: Vec::new(),
             },
         ));
         assert!(matches!(
@@ -5941,6 +6109,7 @@ mod tests {
                 credentials: Credentials::root(),
                 hostname: UtsField::UNSET,
                 domainname: UtsField::UNSET,
+                socket_bridges: Vec::new(),
             },
         ));
         assert!(matches!(
@@ -5966,6 +6135,7 @@ mod tests {
                 credentials: Credentials::root(),
                 hostname: UtsField::UNSET,
                 domainname: UtsField::UNSET,
+                socket_bridges: Vec::new(),
             },
         ));
         assert!(matches!(
@@ -5993,6 +6163,7 @@ mod tests {
                 credentials: Credentials::root(),
                 hostname: UtsField::UNSET,
                 domainname: UtsField::UNSET,
+                socket_bridges: Vec::new(),
             },
         ));
         assert!(matches!(widened, Err(ContainerError::Authority { .. })));
@@ -6023,6 +6194,7 @@ mod tests {
                 credentials: Credentials::root(),
                 hostname: UtsField::from_configured("narrow").unwrap(),
                 domainname: UtsField::UNSET,
+                socket_bridges: Vec::new(),
             },
         ))
         .unwrap();
@@ -6124,6 +6296,7 @@ mod tests {
                 credentials: Credentials::root(),
                 hostname: UtsField::UNSET,
                 domainname: UtsField::UNSET,
+                socket_bridges: Vec::new(),
             },
         ))
         .expect("container creates");
@@ -6406,6 +6579,7 @@ mod tests {
             credentials: Credentials::root(),
             hostname: UtsField::from_configured(host_name).unwrap(),
             domainname: UtsField::UNSET,
+            socket_bridges: Vec::new(),
         };
 
         // Two containers concurrently mount the exact same read-only lower tree.
@@ -6899,6 +7073,7 @@ mod private_btrfs_tests {
     }
     impl Tty for ContainerHost<'_> {}
     impl helios_linux::syscall::Drm<TestRes> for ContainerHost<'_> {}
+    impl helios_linux::syscall::UnixBridge<TestRes> for ContainerHost<'_> {}
     impl helios_linux::syscall::Network<NoNetwork> for ContainerHost<'_> {
         fn to_ip(&self, a: core::convert::Infallible) -> helios_linux::syscall::IpAddr {
             match a {}
@@ -7669,6 +7844,7 @@ mod private_btrfs_tests {
                         credentials: Credentials::root(),
                         hostname: UtsField::UNSET,
                         domainname: UtsField::UNSET,
+                        socket_bridges: Vec::new(),
                     },
                 )
                 .await
@@ -9875,6 +10051,7 @@ mod private_btrfs_tests {
             }
         }
         impl helios_linux::syscall::Drm<MemBacking> for PseudoHost<'_> {}
+        impl helios_linux::syscall::UnixBridge<MemBacking> for PseudoHost<'_> {}
         impl Filesystem<MemBacking> for PseudoHost<'_> {
             fn file_access(&self, file: &(String, NodeKind, FileAccess)) -> FileAccess {
                 file.2
@@ -10155,6 +10332,7 @@ mod private_btrfs_tests {
                 credentials: Credentials::root(),
                 hostname: UtsField::from_bytes(b"helios-box").unwrap(),
                 domainname: UtsField::from_bytes(b"local").unwrap(),
+                socket_bridges: Vec::new(),
             },
         ))
         .expect("container create");
@@ -10518,6 +10696,7 @@ mod private_btrfs_tests {
                 credentials: Credentials::root(),
                 hostname: UtsField::from_bytes(b"pty-box").unwrap(),
                 domainname: UtsField::UNSET,
+                socket_bridges: Vec::new(),
             },
         ))
         .expect("container create");
@@ -10791,6 +10970,7 @@ mod private_btrfs_tests {
                 credentials: Credentials::root(),
                 hostname: UtsField::from_bytes(b"node-a").unwrap(),
                 domainname: UtsField::from_bytes(b"domain-a").unwrap(),
+                socket_bridges: Vec::new(),
             },
         ))
         .unwrap();
@@ -10812,6 +10992,7 @@ mod private_btrfs_tests {
                 credentials: Credentials::root(),
                 hostname: UtsField::from_bytes(b"node-b").unwrap(),
                 domainname: UtsField::UNSET,
+                socket_bridges: Vec::new(),
             },
         ))
         .unwrap();

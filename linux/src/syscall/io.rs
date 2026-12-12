@@ -1406,6 +1406,7 @@ mod tests {
     }
     struct TestIo;
     impl super::drm::Drm<NoBacking> for TestIo {}
+    impl super::socket::UnixBridge<NoBacking> for TestIo {}
     impl super::Clock for TestIo {
         fn now_nanos(&self) -> u64 {
             0

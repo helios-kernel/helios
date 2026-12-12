@@ -850,7 +850,7 @@ pub(super) async fn copy_file_range<R: Resources, M: VirtualMemory, F: Filesyste
 pub(super) async fn splice<
     R: Resources,
     M: VirtualMemory,
-    O: super::Stdio + Filesystem<R> + Network<R::Network>,
+    O: super::Stdio + Filesystem<R> + Network<R::Network> + super::UnixBridge<R>,
 >(
     process: &Process<R>,
     args: [u64; 6],
@@ -1002,7 +1002,7 @@ pub(super) async fn splice<
             } else {
                 0
             };
-            match socket_recv(sock, max_step, msg_flags, output).await {
+            match socket_recv::<R, _>(sock, max_step, msg_flags, output).await {
                 Ok(result) if result.data.is_empty() => return SyscallOutcome::Return(0),
                 Ok(result) => (result.data, None),
                 Err(err) => return SyscallOutcome::Return(errno(err)),
@@ -1090,7 +1090,7 @@ pub(super) async fn splice<
             } else {
                 0
             };
-            match socket_send(
+            match socket_send::<R, _>(
                 sock,
                 data.to_vec(),
                 msg_flags,
