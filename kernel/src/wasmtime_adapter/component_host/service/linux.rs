@@ -482,6 +482,15 @@ fn native_error(error: NativeError) -> ProgramExecError {
     }
 }
 
+/// Container-scoped `AF_UNIX` named/abstract socket registry for native Linux processes.
+pub(super) type LinuxUnixSocketRegistry<Net, VsockImpl = crate::NoVsock> =
+    helios_unix::UnixSocketRegistry<
+        crate::UnixNetwork<Net, VsockImpl>,
+        FsDescriptor,
+        EpollUserData,
+        crate::FsWatcher,
+    >;
+
 /// The objects a Linux process's descriptors share with WASIX programs.
 pub(super) struct LinuxResources<Net, VsockImpl = crate::NoVsock>(
     core::marker::PhantomData<fn() -> (Net, VsockImpl)>,
@@ -1793,6 +1802,7 @@ where
     launched_instance: crate::RegisteredInstance,
     signal_state: WasixSignalState,
     container: Arc<crate::LinuxContainer<StorageImpl>>,
+    unix_sockets: LinuxUnixSocketRegistry<Net, VsockImpl>,
     grants: LinuxGrants,
     pid: NonZeroU32,
     ppid: u32,
@@ -6278,6 +6288,10 @@ where
         })
     }
 
+    fn has_unix_bridge(&self, path: &str) -> bool {
+        self.shared.container.socket_bridge(path).is_some()
+    }
+
     async fn unix_bridge_connect(
         &self,
         path: &str,
@@ -6479,6 +6493,36 @@ where
             });
         }
         Ok((message.bytes, false, passed_rights))
+    }
+
+    fn unix_socket_registry(&self) -> Option<&LinuxUnixSocketRegistry<Net, VsockImpl>> {
+        Some(&self.shared.unix_sockets)
+    }
+
+    async fn bind_unix_socket_path(
+        &self,
+        cwd: &str,
+        path: &str,
+        umask: u32,
+        creds: &syscall::Credentials,
+    ) -> Result<(u64, u64), u64> {
+        let now = self.shared.clock.lock().system_time_nanos();
+        self.shared
+            .container
+            .bind_unix_socket_at(cwd, path, umask, creds, now)
+            .await
+    }
+
+    async fn lookup_unix_socket_path(
+        &self,
+        cwd: &str,
+        path: &str,
+        creds: &syscall::Credentials,
+    ) -> Result<(u64, u64), u64> {
+        self.shared
+            .container
+            .lookup_unix_socket_at(cwd, path, creds)
+            .await
     }
 }
 
@@ -7113,6 +7157,7 @@ where
             launched_instance: child_instance,
             signal_state: child_signal_state,
             container: self.shared.container.clone(),
+            unix_sockets: self.shared.unix_sockets.clone(),
             grants: LinuxGrants::derive(self.shared.container.authority()),
             pid: spawned.child.pid(),
             ppid: self.shared.pid.get(),
@@ -9336,6 +9381,7 @@ where
                         launched_instance: shared.launched_instance.clone(),
                         signal_state: shared.signal_state.clone(),
                         container: shared.container.clone(),
+                        unix_sockets: shared.unix_sockets.clone(),
                         grants: LinuxGrants::derive(shared.container.authority()),
                         pid: exec_proc.pid(),
                         ppid: shared.ppid,
@@ -9645,6 +9691,7 @@ where
     pub(super) argv: ProgramArgv,
     pub(super) env: Vec<(String, String)>,
     pub(super) container: Arc<crate::LinuxContainer<StorageImpl>>,
+    pub(super) unix_sockets: LinuxUnixSocketRegistry<Net, VsockImpl>,
     pub(super) credentials: Option<syscall::Credentials>,
     pub(super) cwd: Option<String>,
     pub(super) inherited_sockets: crate::InheritedSockets,
@@ -9676,6 +9723,7 @@ where
         argv,
         env,
         container,
+        unix_sockets,
         credentials,
         cwd,
         inherited_sockets,
@@ -9818,9 +9866,9 @@ where
             .into_slots(),
         DescriptorOrigin::SameProcess(table) => table.into_slots(),
     };
-    let unix_sockets =
+    let inherited_unix_sockets =
         inherited_sockets_to_unix_sockets(&exec_context.runtime_state, inherited_sockets)?;
-    for (index, socket) in unix_sockets.into_iter().enumerate() {
+    for (index, socket) in inherited_unix_sockets.into_iter().enumerate() {
         let fd = 3 + index;
         if table.entries.len() <= fd {
             table.entries.resize(fd + 1, None);
@@ -9886,6 +9934,7 @@ where
         launched_instance,
         signal_state,
         container,
+        unix_sockets,
         grants,
         pid,
         ppid: 0,
@@ -13754,6 +13803,7 @@ mod tests {
             launched_instance,
             signal_state: WasixSignalState::new(),
             container: Arc::clone(&container),
+            unix_sockets: LinuxUnixSocketRegistry::new(),
             grants: LinuxGrants::derive(&root_auth),
             pid,
             ppid: 0,
@@ -14712,6 +14762,690 @@ mod tests {
             0
         );
         assert!(container.unix_bridges().is_empty());
+        drop(executor);
+    }
+
+    #[test]
+    fn named_unix_sockets_container_vfs_isolation_permissions_and_bridge_precedence() {
+        use crate::test_support::UnsupportedStorage;
+        use crate::vfs::{MountGrant, MountSharing, MountedFs};
+        use crate::{
+            BOOT_DEVICE, BootFs, ContainerConfig, ContainerId, ContainerMountSharing,
+            ContainerMountSpec, EmbeddedBootFs, GuestIsa, LinuxContainer, MemoryFs, MountTable,
+            Namespace, SharedOwner,
+        };
+        use helios_hal::cpu::ProcessorId;
+        use helios_hal::fs::{FileSystem, FileSystemRights, FsPath, NodeKind};
+        use helios_hal::watchdog::ProgressCounter;
+        use helios_linux::syscall::{Credentials, Start, UtsField};
+
+        let _pool_turn = crate::memory::test_pool::serialise();
+
+        // Host namespace with isolated writable MemoryFs roots for Container A and Container B,
+        // plus a read-only MemoryFs mounted at `/ro`.
+        let boot_fs = BootFs::new(EmbeddedBootFs::new(&[], &[]), BOOT_DEVICE);
+        let host_ns = Namespace::<UnsupportedStorage>::new(MountTable::new(boot_fs, 8));
+        let root_auth = ProcessAuthority::root();
+        let rw = FileSystemRights::READ | FileSystemRights::WRITE;
+
+        let mount_mem =
+            |point: &str, rights: FileSystemRights, sharing: MountSharing| -> MemoryFs {
+                let fs = MemoryFs::new(host_ns.table().allocate_device());
+                let cap = root_auth.derive_mount_cap(point).unwrap();
+                poll_ready(host_ns.mount(
+                    &cap,
+                    MountedFs::Memory(fs.clone()),
+                    MountGrant { rights, sharing },
+                ))
+                .expect("mount memory fs");
+                fs
+            };
+
+        let fs_a = mount_mem("/root_a", rw, MountSharing::Private);
+        let fs_b = mount_mem("/root_b", rw, MountSharing::Private);
+        let _fs_ro = mount_mem("/ro_src", FileSystemRights::READ, MountSharing::Shared);
+
+        let payer = crate::StoragePayer::for_test();
+        poll_ready(fs_a.create_directory(FsPath::new("tmp").unwrap(), 0, &payer)).unwrap();
+        poll_ready(fs_a.create_directory(FsPath::new("run").unwrap(), 0, &payer)).unwrap();
+        poll_ready(fs_a.create_directory(FsPath::new("ro").unwrap(), 0, &payer)).unwrap();
+        poll_ready(fs_a.open(
+            FsPath::new("tmp/regular").unwrap(),
+            helios_hal::fs::OpenFlags::CREATE,
+            0,
+            &payer,
+        ))
+        .unwrap();
+        poll_ready(fs_a.symlink(
+            "/tmp/SingletonSocket",
+            FsPath::new("tmp/link.sock").unwrap(),
+            0,
+            &payer,
+        ))
+        .unwrap();
+        poll_ready(fs_b.create_directory(FsPath::new("tmp").unwrap(), 0, &payer)).unwrap();
+
+        let (_bridge_listener, bridge_connector) = crate::ipc_listener(4);
+        let rwx = DirectoryAuthorityRights::all();
+        let container_a = Arc::new(
+            poll_ready(LinuxContainer::create(
+                ContainerId::new(core::num::NonZeroU64::new(101).unwrap()),
+                &root_auth,
+                &host_ns,
+                ProcessAuthority::root(),
+                ContainerConfig {
+                    root: ContainerMountSpec {
+                        source_path: String::from("/root_a"),
+                        target_path: String::from("/"),
+                        rights: rwx,
+                        sharing: ContainerMountSharing::Private,
+                    },
+                    mounts: alloc::vec![ContainerMountSpec {
+                        source_path: String::from("/ro_src"),
+                        target_path: String::from("/ro"),
+                        rights: DirectoryAuthorityRights::READ | DirectoryAuthorityRights::EXECUTE,
+                        sharing: ContainerMountSharing::Shared,
+                    }],
+                    shared_owner: SharedOwner { uid: 0, gid: 0 },
+                    credentials: Credentials::root(),
+                    hostname: UtsField::from_bytes(b"box-a").unwrap(),
+                    domainname: UtsField::from_bytes(b"").unwrap(),
+                    socket_bridges: alloc::vec![crate::ContainerSocketBridge {
+                        path: String::from("/run/wayland-0"),
+                        connector: bridge_connector,
+                    }],
+                },
+            ))
+            .expect("create container A"),
+        );
+        let container_b = Arc::new(
+            poll_ready(LinuxContainer::create(
+                ContainerId::new(core::num::NonZeroU64::new(102).unwrap()),
+                &root_auth,
+                &host_ns,
+                ProcessAuthority::root(),
+                ContainerConfig {
+                    root: ContainerMountSpec {
+                        source_path: String::from("/root_b"),
+                        target_path: String::from("/"),
+                        rights: rwx,
+                        sharing: ContainerMountSharing::Private,
+                    },
+                    mounts: Vec::new(),
+                    shared_owner: SharedOwner { uid: 0, gid: 0 },
+                    credentials: Credentials::root(),
+                    hostname: UtsField::from_bytes(b"box-b").unwrap(),
+                    domainname: UtsField::from_bytes(b"").unwrap(),
+                    socket_bridges: Vec::new(),
+                },
+            ))
+            .expect("create container B"),
+        );
+
+        let cpu = NativeTestCpu {
+            isa: helios_hal::native::InstructionSet::X86_64,
+            user_end: 1usize << 32,
+        };
+        let executor = crate::Executor::new(
+            crate::ExecutorGroup::new(crate::test_support::single_node_pool(1)),
+            ProgressCounter::new(),
+            ProcessorId::new(0),
+        );
+        let spawner = executor.spawner(cpu.clone());
+        let timer = executor.timer(cpu.clone());
+        let runtime_state: HostRuntimeState<
+            NativeTestCpu,
+            crate::test_support::TestNetworkService,
+            UnsupportedStorage,
+            crate::NoVsock,
+        > = crate::RuntimeState::new(
+            cpu.timebase(),
+            1,
+            0,
+            crate::BootPayload::for_tests(),
+            GuestIsa::for_build_target(
+                crate::test_support::TestCpu::with_entropy(0).native_feature_probe(),
+            ),
+        );
+        runtime_state.install_root_entropy(triomphe::Arc::new(
+            crate::RootEntropy::from_platform(
+                &cpu,
+                None,
+                None,
+                crate::MachineGeneration::new(None),
+            )
+            .expect("test CPU has entropy"),
+        ));
+        let instance_registry = crate::InstanceRegistry::new();
+
+        let make_proc_env = |name: &str,
+                             pid_num: u32,
+                             container: Arc<LinuxContainer<UnsupportedStorage>>,
+                             unix_sockets: LinuxUnixSocketRegistry<
+            crate::test_support::TestNetworkService,
+            crate::NoVsock,
+        >,
+                             creds: Credentials,
+                             cwd: Option<&str>| {
+            let launched = instance_registry.register(name, 1);
+            let iid = launched.id();
+            let inst_spawner = spawner.instance_spawner(crate::TaskFunding::Instance, &launched);
+            let space = Arc::new(cpu.create_space().expect("create space"));
+            let scratch = 0x20_0000u64;
+            space
+                .map(
+                    VirtRange::new(VirtAddr::new(scratch as usize), 4 * PhysFrame::SIZE),
+                    &[],
+                    PageFlags::READ | PageFlags::WRITE,
+                )
+                .expect("map scratch");
+            let native_spaces = crate::NativeSpaceRegistry::new();
+            let swap_registration = Arc::new(native_spaces.register(
+                Arc::clone(&space),
+                crate::MemoryOwner::new(iid.raw()),
+                0,
+            ));
+            let pid = NonZeroU32::new(pid_num).unwrap();
+            let proc = Process::<
+                LinuxResources<crate::test_support::TestNetworkService, crate::NoVsock>,
+            >::with_descriptors(
+                Abi::X86_64,
+                pid,
+                0x10_0000,
+                syscall::standard_streams::<
+                    LinuxResources<crate::test_support::TestNetworkService, crate::NoVsock>,
+                >(),
+                Start {
+                    credentials: creds,
+                    cwd: cwd.map(String::from),
+                    ..Start::default()
+                },
+            );
+            let exec_context = ProgramExecContext {
+                cpu: cpu.clone(),
+                timer: timer.clone(),
+                spawner: spawner.clone(),
+                runtime_state: runtime_state.clone(),
+                instance_registry: instance_registry.clone(),
+                parent_instance_id: None,
+                read_serial: |_, _| {},
+                write_serial: crate::DebugSerialWriter::of::<super::test_store::DiscardPort>(),
+            };
+            let output_mode = OutputMode::Serial;
+            let tty = LinuxTtyState::new(&root_auth, &output_mode, iid);
+            let shared = Arc::new(LinuxShared {
+                cpu: cpu.clone(),
+                timer: timer.clone(),
+                spawner: inst_spawner,
+                runtime_state: runtime_state.clone(),
+                exec_runtime: LinuxExecRuntime {
+                    exec_context,
+                    native_spaces,
+                    wasm: None,
+                },
+                read_serial: |_, _| {},
+                write_serial: crate::DebugSerialWriter::of::<super::test_store::DiscardPort>(),
+                output_mode,
+                launched_instance: launched,
+                signal_state: WasixSignalState::new(),
+                container,
+                unix_sockets,
+                grants: LinuxGrants::derive(&root_auth),
+                pid,
+                ppid: 0,
+                exe_path: String::from("/bin/test"),
+                argv: alloc::vec![String::from("/bin/test")],
+                env: Vec::new(),
+                auxv: Vec::new(),
+                cwd_handle: proc.cwd_handle(),
+                descriptors_handle: proc.descriptors_handle(),
+                credentials_handle: proc.credentials_handle(),
+                maps_source: proc.maps_source(),
+                proc_signals: proc.process_signals(),
+                tty: spin::Mutex::new(tty),
+                serial_peek: spin::Mutex::new(Vec::new()),
+                clock: spin::Mutex::new(crate::KernelClock::new(
+                    cpu.clone(),
+                    runtime_state.clone(),
+                )),
+                abi: Abi::X86_64,
+                registers: Abi::X86_64.system_call_registers(),
+                user: cpu.user_range(),
+                stack_top: 0x80_0000,
+                stack_base: 0x70_0000,
+                image_end: 0x10_0000,
+                sigreturn_trampoline: 0,
+                maps: spin::Mutex::new(Vec::new()),
+                space: Arc::clone(&space),
+                swap_registration,
+                shared_mem: Arc::new(spin::Mutex::new(SharedMemoryTable::new())),
+                process_cpu_ticks: AtomicU64::new(0),
+                process_sys_ticks: AtomicU64::new(0),
+                peak_rss_kib: AtomicU64::new(0),
+                syslog_cursor: spin::Mutex::new(0),
+                syslog_clear_after: AtomicU64::new(0),
+                fatal_error: spin::Mutex::new(None),
+                exec_handoff: spin::Mutex::new(None),
+                running_tasks: AtomicUsize::new(0),
+                tasks_drained: helios_sync::Notify::new(),
+            });
+            let platform = LinuxThreadPlatform::new(Arc::clone(&shared), pid);
+            (proc, shared, platform, space, scratch)
+        };
+
+        let reg_a = LinuxUnixSocketRegistry::new();
+        let reg_b = LinuxUnixSocketRegistry::new();
+
+        let (mut proc_a, shared_a, mut plat_a, space_a, scratch_a) = make_proc_env(
+            "srv-a",
+            1,
+            Arc::clone(&container_a),
+            reg_a.clone(),
+            Credentials::root(),
+            Some("/tmp"),
+        );
+        let unpriv = Credentials::for_ids(1000, 1000, Vec::new());
+        let (mut proc_a_unpriv, shared_a_u, mut plat_a_u, space_a_u, scratch_a_u) = make_proc_env(
+            "cli-a-unpriv",
+            2,
+            Arc::clone(&container_a),
+            reg_a.clone(),
+            unpriv,
+            Some("/tmp"),
+        );
+        let (mut proc_b, shared_b, mut plat_b, space_b, scratch_b) = make_proc_env(
+            "cli-b",
+            1,
+            Arc::clone(&container_b),
+            reg_b,
+            Credentials::root(),
+            Some("/tmp"),
+        );
+        let mut thread = DummyThread;
+
+        const SYS_CLOSE: u64 = 3;
+        const SYS_SOCKET: u64 = 41;
+        const SYS_CONNECT: u64 = 42;
+        const SYS_ACCEPT4: u64 = 288;
+        const SYS_BIND: u64 = 49;
+        const SYS_LISTEN: u64 = 50;
+        const SYS_GETPEERNAME: u64 = 52;
+        const SYS_UMASK: u64 = 95;
+        const SYS_UNLINKAT: u64 = 263;
+        const SYS_FCHMODAT: u64 = 268;
+        const AT_FDCWD: u64 = (-100i64) as u64;
+        const AF_UNIX: u64 = 1;
+        const SOCK_STREAM: u64 = 1;
+        const SOCK_NONBLOCK: u64 = 0o4000;
+
+        let neg = |e: u64| e.wrapping_neg();
+        let run_sys = |proc: &mut Process<
+            LinuxResources<crate::test_support::TestNetworkService, crate::NoVsock>,
+        >,
+                       shared: &Arc<
+            LinuxShared<
+                NativeTestCpu,
+                crate::test_support::TestNetworkService,
+                UnsupportedStorage,
+                crate::NoVsock,
+                NativeSpace<DummyTables>,
+            >,
+        >,
+                       plat: &mut LinuxThreadPlatform<
+            NativeTestCpu,
+            crate::test_support::TestNetworkService,
+            UnsupportedStorage,
+            crate::NoVsock,
+            NativeSpace<DummyTables>,
+        >,
+                       thr: &mut DummyThread,
+                       number: u64,
+                       arguments: [u64; 6]|
+         -> u64 {
+            let mut memory = shared.linux_memory(None);
+            match poll_ready(syscall::dispatch(
+                proc,
+                Call { number, arguments },
+                &mut memory,
+                thr,
+                plat,
+            )) {
+                ControlFlow::Continue(SyscallOutcome::Return(v)) => v,
+                other => panic!("unexpected outcome for #{number}: {other:?}"),
+            }
+        };
+        let write_sa_path =
+            |space: &Arc<NativeSpace<DummyTables>>, addr: u64, path: &[u8]| -> u64 {
+                let mut raw = alloc::vec![0u8; 2 + path.len() + 1];
+                raw[0..2].copy_from_slice(&(AF_UNIX as u16).to_le_bytes());
+                raw[2..2 + path.len()].copy_from_slice(path);
+                space.write(VirtAddr::new(addr as usize), &raw).unwrap();
+                raw.len() as u64
+            };
+        let write_sa_abs = |space: &Arc<NativeSpace<DummyTables>>, addr: u64, name: &[u8]| -> u64 {
+            let mut raw = alloc::vec![0u8; 3 + name.len()];
+            raw[0..2].copy_from_slice(&(AF_UNIX as u16).to_le_bytes());
+            raw[2] = 0;
+            raw[3..3 + name.len()].copy_from_slice(name);
+            space.write(VirtAddr::new(addr as usize), &raw).unwrap();
+            raw.len() as u64
+        };
+
+        // 1. umask(0o077) -> bind("/tmp/SingletonSocket") creates S_IFSOCK with mode 0o700.
+        assert_eq!(
+            run_sys(
+                &mut proc_a,
+                &shared_a,
+                &mut plat_a,
+                &mut thread,
+                SYS_UMASK,
+                [0o077, 0, 0, 0, 0, 0],
+            ),
+            0o022
+        );
+        let srv_fd = run_sys(
+            &mut proc_a,
+            &shared_a,
+            &mut plat_a,
+            &mut thread,
+            SYS_SOCKET,
+            [AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, 0, 0, 0],
+        );
+        let sock_path_len = write_sa_path(&space_a, scratch_a, b"/tmp/SingletonSocket");
+        assert_eq!(
+            run_sys(
+                &mut proc_a,
+                &shared_a,
+                &mut plat_a,
+                &mut thread,
+                SYS_BIND,
+                [srv_fd, scratch_a, sock_path_len, 0, 0, 0],
+            ),
+            0
+        );
+        let meta = poll_ready(fs_a.stat(FsPath::new("tmp/SingletonSocket").unwrap())).unwrap();
+        assert_eq!(meta.kind, NodeKind::Socket);
+        let posix = fs_a
+            .unix_metadata(FsPath::new("tmp/SingletonSocket").unwrap())
+            .unwrap();
+        assert_eq!(posix.attributes.permissions & 0o7777, 0o700);
+        assert_eq!(
+            run_sys(
+                &mut proc_a,
+                &shared_a,
+                &mut plat_a,
+                &mut thread,
+                SYS_LISTEN,
+                [srv_fd, 4, 0, 0, 0, 0],
+            ),
+            0
+        );
+
+        // 2. Read-only mount refuses bind with EROFS; cross-ABI bridge path refuses bind with EADDRINUSE.
+        let tmp_sock = run_sys(
+            &mut proc_a,
+            &shared_a,
+            &mut plat_a,
+            &mut thread,
+            SYS_SOCKET,
+            [AF_UNIX, SOCK_STREAM, 0, 0, 0, 0],
+        );
+        let ro_len = write_sa_path(&space_a, scratch_a + 0x100, b"/ro/denied.sock");
+        assert_eq!(
+            run_sys(
+                &mut proc_a,
+                &shared_a,
+                &mut plat_a,
+                &mut thread,
+                SYS_BIND,
+                [tmp_sock, scratch_a + 0x100, ro_len, 0, 0, 0],
+            ),
+            neg(30), // EROFS
+        );
+        let bridge_len = write_sa_path(&space_a, scratch_a + 0x100, b"/run/wayland-0");
+        assert_eq!(
+            run_sys(
+                &mut proc_a,
+                &shared_a,
+                &mut plat_a,
+                &mut thread,
+                SYS_BIND,
+                [tmp_sock, scratch_a + 0x100, bridge_len, 0, 0, 0],
+            ),
+            neg(98), // EADDRINUSE (cannot spoof configured cross-ABI bridge)
+        );
+        // Connecting to a regular file returns ECONNREFUSED.
+        let reg_len = write_sa_path(&space_a, scratch_a + 0x100, b"/tmp/regular");
+        assert_eq!(
+            run_sys(
+                &mut proc_a,
+                &shared_a,
+                &mut plat_a,
+                &mut thread,
+                SYS_CONNECT,
+                [tmp_sock, scratch_a + 0x100, reg_len, 0, 0, 0],
+            ),
+            neg(111), // ECONNREFUSED
+        );
+
+        // 3. Unprivileged client in Container A gets EACCES on 0o700 socket; chmod 0o777 allows connect
+        //    via relative path AND via symlink, and getpeername returns listener's bound `/tmp/SingletonSocket`.
+        let u_cli = run_sys(
+            &mut proc_a_unpriv,
+            &shared_a_u,
+            &mut plat_a_u,
+            &mut thread,
+            SYS_SOCKET,
+            [AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, 0, 0, 0],
+        );
+        let rel_len = write_sa_path(&space_a_u, scratch_a_u, b"SingletonSocket");
+        assert_eq!(
+            run_sys(
+                &mut proc_a_unpriv,
+                &shared_a_u,
+                &mut plat_a_u,
+                &mut thread,
+                SYS_CONNECT,
+                [u_cli, scratch_a_u, rel_len, 0, 0, 0],
+            ),
+            neg(13), // EACCES
+        );
+        space_a
+            .write(
+                VirtAddr::new((scratch_a + 0x200) as usize),
+                b"/tmp/SingletonSocket\0",
+            )
+            .unwrap();
+        assert_eq!(
+            run_sys(
+                &mut proc_a,
+                &shared_a,
+                &mut plat_a,
+                &mut thread,
+                SYS_FCHMODAT,
+                [AT_FDCWD, scratch_a + 0x200, 0o777, 0, 0, 0],
+            ),
+            0
+        );
+        let link_len = write_sa_path(&space_a_u, scratch_a_u + 0x100, b"/tmp/link.sock");
+        assert_eq!(
+            run_sys(
+                &mut proc_a_unpriv,
+                &shared_a_u,
+                &mut plat_a_u,
+                &mut thread,
+                SYS_CONNECT,
+                [u_cli, scratch_a_u + 0x100, link_len, 0, 0, 0],
+            ),
+            0
+        );
+        // getpeername returns `/tmp/SingletonSocket` (server's bound address, not symlink path).
+        space_a_u
+            .write(
+                VirtAddr::new((scratch_a_u + 0x200) as usize),
+                &110u32.to_le_bytes(),
+            )
+            .unwrap();
+        assert_eq!(
+            run_sys(
+                &mut proc_a_unpriv,
+                &shared_a_u,
+                &mut plat_a_u,
+                &mut thread,
+                SYS_GETPEERNAME,
+                [u_cli, scratch_a_u + 0x204, scratch_a_u + 0x200, 0, 0, 0],
+            ),
+            0
+        );
+        let mut peer_len_b = [0u8; 4];
+        space_a_u
+            .read(
+                VirtAddr::new((scratch_a_u + 0x200) as usize),
+                &mut peer_len_b,
+            )
+            .unwrap();
+        let peer_len = u32::from_le_bytes(peer_len_b) as usize;
+        let mut peer_raw = alloc::vec![0u8; peer_len];
+        space_a_u
+            .read(VirtAddr::new((scratch_a_u + 0x204) as usize), &mut peer_raw)
+            .unwrap();
+        assert_eq!(&peer_raw[2..], b"/tmp/SingletonSocket\0");
+
+        let acc_fd = run_sys(
+            &mut proc_a,
+            &shared_a,
+            &mut plat_a,
+            &mut thread,
+            SYS_ACCEPT4,
+            [srv_fd, 0, 0, SOCK_NONBLOCK, 0, 0],
+        );
+        assert!((acc_fd as i64) >= 0);
+
+        // 4. Container isolation: Container A binds abstract `\0shared-svc`, Container B cannot
+        //    connect to Container A's abstract socket OR pathname socket, and can bind `\0shared-svc` itself.
+        let abs_srv_a = run_sys(
+            &mut proc_a,
+            &shared_a,
+            &mut plat_a,
+            &mut thread,
+            SYS_SOCKET,
+            [AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, 0, 0, 0],
+        );
+        let abs_len_a = write_sa_abs(&space_a, scratch_a + 0x300, b"shared-svc");
+        assert_eq!(
+            run_sys(
+                &mut proc_a,
+                &shared_a,
+                &mut plat_a,
+                &mut thread,
+                SYS_BIND,
+                [abs_srv_a, scratch_a + 0x300, abs_len_a, 0, 0, 0],
+            ),
+            0
+        );
+        assert_eq!(
+            run_sys(
+                &mut proc_a,
+                &shared_a,
+                &mut plat_a,
+                &mut thread,
+                SYS_LISTEN,
+                [abs_srv_a, 4, 0, 0, 0, 0],
+            ),
+            0
+        );
+
+        let cli_b = run_sys(
+            &mut proc_b,
+            &shared_b,
+            &mut plat_b,
+            &mut thread,
+            SYS_SOCKET,
+            [AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, 0, 0, 0],
+        );
+        let abs_len_b = write_sa_abs(&space_b, scratch_b, b"shared-svc");
+        assert_eq!(
+            run_sys(
+                &mut proc_b,
+                &shared_b,
+                &mut plat_b,
+                &mut thread,
+                SYS_CONNECT,
+                [cli_b, scratch_b, abs_len_b, 0, 0, 0],
+            ),
+            neg(111), // ECONNREFUSED: isolated from Container A's abstract namespace
+        );
+        let path_len_b = write_sa_path(&space_b, scratch_b + 0x100, b"/tmp/SingletonSocket");
+        assert_eq!(
+            run_sys(
+                &mut proc_b,
+                &shared_b,
+                &mut plat_b,
+                &mut thread,
+                SYS_CONNECT,
+                [cli_b, scratch_b + 0x100, path_len_b, 0, 0, 0],
+            ),
+            neg(2), // ENOENT: isolated from Container A's VFS
+        );
+        // Container B can bind the same abstract name in its own isolated namespace.
+        assert_eq!(
+            run_sys(
+                &mut proc_b,
+                &shared_b,
+                &mut plat_b,
+                &mut thread,
+                SYS_BIND,
+                [cli_b, scratch_b, abs_len_b, 0, 0, 0],
+            ),
+            0
+        );
+
+        // 5. Closing listener leaves pathname node on disk (stale -> ECONNREFUSED) until unlink().
+        assert_eq!(
+            run_sys(
+                &mut proc_a,
+                &shared_a,
+                &mut plat_a,
+                &mut thread,
+                SYS_CLOSE,
+                [srv_fd, 0, 0, 0, 0, 0],
+            ),
+            0
+        );
+        assert_eq!(
+            run_sys(
+                &mut proc_a,
+                &shared_a,
+                &mut plat_a,
+                &mut thread,
+                SYS_CONNECT,
+                [tmp_sock, scratch_a, sock_path_len, 0, 0, 0],
+            ),
+            neg(111), // ECONNREFUSED on stale socket file
+        );
+        assert_eq!(
+            run_sys(
+                &mut proc_a,
+                &shared_a,
+                &mut plat_a,
+                &mut thread,
+                SYS_UNLINKAT,
+                [AT_FDCWD, scratch_a + 0x200, 0, 0, 0, 0],
+            ),
+            0
+        );
+        assert_eq!(
+            run_sys(
+                &mut proc_a,
+                &shared_a,
+                &mut plat_a,
+                &mut thread,
+                SYS_BIND,
+                [tmp_sock, scratch_a, sock_path_len, 0, 0, 0],
+            ),
+            0
+        );
+
         drop(executor);
     }
 }

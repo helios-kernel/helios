@@ -17,7 +17,8 @@ use helios_unix::{
     OwnedUdpSocket, OwnedUnixBridge, OwnedVsockStream, PairRecvError, PairSendError,
     PassedDescriptor, SCM_MAX_FD, Socket, SocketFamily, SocketFlag, SocketKind, SocketNetwork,
     SocketOptionError, SocketSize, SocketTime, TcpSocket, TransportProtocol, UdpSocket,
-    UnixAncillary, UnixCredentials, UnixSocket, VsockSocket,
+    UnixAcceptError, UnixAddress, UnixAncillary, UnixBindError, UnixConnectError, UnixCredentials,
+    UnixDgramSendError, UnixListenError, UnixSocketKey, UnixSocketRegistry, VsockSocket,
 };
 
 use super::icmp::{self, IPPROTO_ICMP, IPPROTO_ICMPV6, IcmpDatagram};
@@ -748,6 +749,13 @@ pub trait Network<N: SocketNetwork> {
         core::future::ready(Err(ENETDOWN))
     }
 
+    /// Whether normalized container path `path` is backed by an explicitly
+    /// granted cross-ABI `AF_UNIX` bridge.
+    fn has_unix_bridge(&self, path: &str) -> bool {
+        let _ = path;
+        false
+    }
+
     /// Connects an unbound `AF_UNIX` stream socket to an explicitly granted
     /// cross-ABI bridge at normalized container path `path`.
     fn unix_bridge_connect<'a>(
@@ -794,6 +802,14 @@ pub type PassedRights<R> = Vec<
 /// Result of one [`UnixBridge::unix_bridge_recv`] call: `(bytes, eof, rights)`.
 pub type UnixBridgeRecv<R> = (Bytes, bool, PassedRights<R>);
 
+/// Container-scoped `AF_UNIX` socket registry typed for [`Resources`] `R`.
+pub type ResourceUnixRegistry<R> = UnixSocketRegistry<
+    <R as Resources>::Network,
+    <R as Resources>::File,
+    <R as Resources>::Data,
+    <R as Resources>::Inotify,
+>;
+
 /// Cross-ABI `AF_UNIX` bridge payload and `SCM_RIGHTS` translation boundary.
 ///
 /// Separate from [`Network`] because translating `SCM_RIGHTS` descriptors
@@ -823,6 +839,40 @@ pub trait UnixBridge<R: Resources> {
         let _ = (stream, max_bytes, nonblocking, peek, accept_rights, creds);
         core::future::ready(Err(EOPNOTSUPP))
     }
+
+    /// Container-scoped registry for named (pathname) and abstract-namespace
+    /// `AF_UNIX` sockets.
+    fn unix_socket_registry(&self) -> Option<&ResourceUnixRegistry<R>> {
+        None
+    }
+
+    /// Creates a `NodeKind::Socket` (`S_IFSOCK`) node at `path` (resolved
+    /// relative to `cwd`) inside the container VFS with `0o777 & !umask`
+    /// permissions, returning its stable `(device, inode)` key.
+    fn bind_unix_socket_path<'a>(
+        &'a self,
+        cwd: &'a str,
+        path: &'a str,
+        umask: u32,
+        creds: &'a super::Credentials,
+    ) -> impl Future<Output = Result<(u64, u64), u64>> + Send + 'a {
+        let _ = (cwd, path, umask, creds);
+        core::future::ready(Err(EOPNOTSUPP))
+    }
+
+    /// Resolves `path` (relative to `cwd`, following symlinks inside the
+    /// container VFS) for `AF_UNIX` `connect`/`sendto`, checking write
+    /// permission and `NodeKind::Socket` (`ECONNREFUSED` for non-socket nodes),
+    /// returning its stable `(device, inode)` key.
+    fn lookup_unix_socket_path<'a>(
+        &'a self,
+        cwd: &'a str,
+        path: &'a str,
+        creds: &'a super::Credentials,
+    ) -> impl Future<Output = Result<(u64, u64), u64>> + Send + 'a {
+        let _ = (cwd, path, creds);
+        core::future::ready(Err(ENOENT))
+    }
 }
 
 type ResourceSocket<R> = Socket<
@@ -851,15 +901,28 @@ fn get_socket<R: Resources>(
     }
 }
 
+/// Decoded `struct sockaddr_un` (`include/uapi/linux/un.h`).
+pub(crate) enum ParsedUnixAddr {
+    /// `AF_UNSPEC` (`connect(AF_UNSPEC)` to dissolve a `SOCK_DGRAM` association).
+    Unspec,
+    /// `AF_UNIX` with `addrlen == 2` (autobind in `bind`, invalid elsewhere).
+    Unnamed,
+    /// Filesystem pathname socket (`raw` preserves caller path; `normalized`
+    /// resolves against `cwd` for cross-ABI bridge matching).
+    Pathname { raw: String, normalized: String },
+    /// Abstract-namespace socket (`\0<bytes>`).
+    Abstract(Vec<u8>),
+}
+
 /// Parses `struct sockaddr_un` (`include/uapi/linux/un.h`, Linux v6.12
-/// `net/unix/af_unix.c:unix_mkname`) and resolves relative paths against `cwd`
-/// into a normalized absolute container path.
+/// `net/unix/af_unix.c:unix_mkname`).
 async fn parse_sockaddr_un<M: UserMemory>(
     memory: &M,
     addr: u64,
     addrlen: u32,
     cwd: &str,
-) -> Result<String, u64> {
+    allow_unspec: bool,
+) -> Result<ParsedUnixAddr, u64> {
     let addrlen = addrlen as usize;
     if !(2..=2 + UNIX_PATH_MAX).contains(&addrlen) {
         return Err(EINVAL);
@@ -870,17 +933,18 @@ async fn parse_sockaddr_un<M: UserMemory>(
         .await
         .map_err(|_| EFAULT)?;
     let family = u16::from_le_bytes([raw[0], raw[1]]);
+    if family == AF_UNSPEC && allow_unspec {
+        return Ok(ParsedUnixAddr::Unspec);
+    }
     if family != AF_UNIX {
         return Err(EAFNOSUPPORT);
     }
     if addrlen == 2 {
-        return Err(EINVAL);
+        return Ok(ParsedUnixAddr::Unnamed);
     }
     let path_bytes = &raw[2..addrlen];
-    // Leading NUL names an abstract-namespace socket, never a granted
-    // filesystem bridge path.
     if path_bytes[0] == 0 {
-        return Err(ECONNREFUSED);
+        return Ok(ParsedUnixAddr::Abstract(path_bytes[1..].to_vec()));
     }
     let nul_pos = path_bytes
         .iter()
@@ -890,7 +954,45 @@ async fn parse_sockaddr_un<M: UserMemory>(
         return Err(EINVAL);
     }
     let raw_path = core::str::from_utf8(&path_bytes[..nul_pos]).map_err(|_| EINVAL)?;
-    Ok(normalize_unix_path(cwd, raw_path))
+    Ok(ParsedUnixAddr::Pathname {
+        raw: String::from(raw_path),
+        normalized: normalize_unix_path(cwd, raw_path),
+    })
+}
+
+fn encode_sockaddr_un(addr: Option<&UnixAddress>, out: &mut [u8; 2 + UNIX_PATH_MAX]) -> usize {
+    out.fill(0);
+    out[0..2].copy_from_slice(&AF_UNIX.to_le_bytes());
+    match addr {
+        None => 2,
+        Some(UnixAddress::Pathname(path)) => {
+            let copy_len = path.len().min(UNIX_PATH_MAX);
+            out[2..2 + copy_len].copy_from_slice(&path[..copy_len]);
+            if copy_len < UNIX_PATH_MAX {
+                out[2 + copy_len] = 0;
+                2 + copy_len + 1
+            } else {
+                2 + UNIX_PATH_MAX
+            }
+        }
+        Some(UnixAddress::Abstract(name)) => {
+            out[2] = 0;
+            let copy_len = name.len().min(UNIX_PATH_MAX - 1);
+            out[3..3 + copy_len].copy_from_slice(&name[..copy_len]);
+            3 + copy_len
+        }
+    }
+}
+
+async fn write_sockaddr_un<M: UserMemory>(
+    memory: &mut M,
+    addr_ptr: u64,
+    addrlen_ptr: u64,
+    addr: Option<&UnixAddress>,
+) -> Result<(), u64> {
+    let mut encoded = [0u8; 2 + UNIX_PATH_MAX];
+    let total = encode_sockaddr_un(addr, &mut encoded);
+    write_sockaddr_bytes(memory, addr_ptr, addrlen_ptr, &encoded[..total]).await
 }
 
 fn normalize_unix_path(cwd: &str, path: &str) -> String {
@@ -1342,8 +1444,15 @@ pub(crate) async fn socketpair<R: Resources, M: UserMemory>(
     0
 }
 
-pub(crate) async fn bind<R: Resources, M: UserMemory, Net: Network<R::Network>>(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "bind takes descriptors, cwd, umask, credentials, syscall args, socket context, memory, and network"
+)]
+pub(crate) async fn bind<R: Resources, M: UserMemory, Net: Network<R::Network> + UnixBridge<R>>(
     descriptors: &spin::Mutex<Descriptors<R>>,
+    cwd: &str,
+    umask: u32,
+    creds: &super::Credentials,
     args: [u64; 6],
     ctx: SocketContext,
     memory: &M,
@@ -1356,6 +1465,55 @@ pub(crate) async fn bind<R: Resources, M: UserMemory, Net: Network<R::Network>>(
         Ok(sock) => sock,
         Err(err) => return errno(err),
     };
+    if sock.is_unix() {
+        let parsed = match parse_sockaddr_un(memory, addr_ptr, addrlen, cwd, false).await {
+            Ok(parsed) => parsed,
+            Err(err) => return errno(err),
+        };
+        if sock.is_unix_bound_or_connected() {
+            return errno(EINVAL);
+        }
+        let Some(registry) = net.unix_socket_registry() else {
+            return errno(EOPNOTSUPP);
+        };
+        let ucred = ctx.effective_ucred();
+        let bind_err = |err: UnixBindError| match err {
+            UnixBindError::AlreadyBound => errno(EINVAL),
+            UnixBindError::AddressInUse => errno(EADDRINUSE),
+            UnixBindError::Exhausted => errno(ENOBUFS),
+        };
+        return match parsed {
+            ParsedUnixAddr::Unspec => errno(EAFNOSUPPORT),
+            ParsedUnixAddr::Unnamed => match sock.unix_autobind(registry, ucred) {
+                Ok(_) => 0,
+                Err(err) => bind_err(err),
+            },
+            ParsedUnixAddr::Abstract(name) => {
+                let key = UnixSocketKey::Abstract(name.clone());
+                let address = UnixAddress::Abstract(name);
+                match sock.unix_bind(registry, key, address, ucred) {
+                    Ok(()) => 0,
+                    Err(err) => bind_err(err),
+                }
+            }
+            ParsedUnixAddr::Pathname { raw, normalized } => {
+                if net.has_unix_bridge(&normalized) {
+                    return errno(EADDRINUSE);
+                }
+                let (device, inode) = match net.bind_unix_socket_path(cwd, &raw, umask, creds).await
+                {
+                    Ok(id) => id,
+                    Err(err) => return errno(err),
+                };
+                let key = UnixSocketKey::Inode { device, inode };
+                let address = UnixAddress::Pathname(raw.into_bytes());
+                match sock.unix_bind(registry, key, address, ucred) {
+                    Ok(()) => 0,
+                    Err(err) => bind_err(err),
+                }
+            }
+        };
+    }
     if sock.is_netlink() {
         return match netlink::bind(&sock, addr_ptr, addrlen, ctx, memory).await {
             Ok(()) => 0,
@@ -1448,6 +1606,7 @@ pub(crate) async fn bind<R: Resources, M: UserMemory, Net: Network<R::Network>>(
 pub(crate) async fn listen<R: Resources, Net: Network<R::Network>>(
     descriptors: &spin::Mutex<Descriptors<R>>,
     args: [u64; 6],
+    ctx: SocketContext,
     net: &Net,
 ) -> u64 {
     let fd = args[0] as u32 as i32;
@@ -1456,6 +1615,19 @@ pub(crate) async fn listen<R: Resources, Net: Network<R::Network>>(
         Ok(sock) => sock,
         Err(err) => return errno(err),
     };
+    if sock.is_unix() {
+        let backlog = if raw_backlog <= 0 {
+            1
+        } else {
+            raw_backlog as usize
+        };
+        return match sock.unix_listen(backlog, ctx.effective_ucred()) {
+            Ok(()) => 0,
+            Err(UnixListenError::UnsupportedKind) => errno(EOPNOTSUPP),
+            Err(UnixListenError::NotBound | UnixListenError::AlreadyConnected) => errno(EINVAL),
+            Err(UnixListenError::NotUnix) => errno(EOPNOTSUPP),
+        };
+    }
     let Some(tcp) = sock.tcp_state() else {
         return errno(EOPNOTSUPP);
     };
@@ -1533,6 +1705,31 @@ pub(crate) async fn accept<R: Resources, M: UserMemory, Net: Network<R::Network>
         Ok(sock) => sock,
         Err(err) => return errno(err),
     };
+    if sock.is_unix() {
+        let accepted = match sock.unix_accept(sock.is_nonblocking()).await {
+            Ok(accepted) => accepted,
+            Err(UnixAcceptError::UnsupportedKind) => return errno(EOPNOTSUPP),
+            Err(UnixAcceptError::NotListening | UnixAcceptError::Shutdown) => return errno(EINVAL),
+            Err(UnixAcceptError::WouldBlock) => return errno(EAGAIN),
+        };
+        if let Err(err) =
+            write_sockaddr_un(memory, addr_ptr, addrlen_ptr, accepted.peer_addr.as_ref()).await
+        {
+            return errno(err);
+        }
+        if flags & SOCK_NONBLOCK != 0 {
+            accepted.socket.set_nonblocking(true);
+        }
+        let cloexec = flags & SOCK_CLOEXEC != 0;
+        let entry = Entry::<R>::new(Descriptor::<R>::Socket(accepted.socket), cloexec);
+        if flags & SOCK_NONBLOCK != 0 {
+            entry.set_fdflags(helios_unix::FDFLAG_NONBLOCK);
+        }
+        return match descriptors.lock().insert_entry(entry) {
+            Ok(new_fd) => u64::from(new_fd),
+            Err(err) => descriptor_errno(err),
+        };
+    }
     if let Some(vsock) = sock.vsock_state() {
         let VsockSocket::Listening {
             listener, options, ..
@@ -1654,10 +1851,16 @@ fn install_udp_lazy_bind<N: SocketNetwork, F: Clone, D: Clone, W: InotifyWatcher
     .unwrap_or_else(|| pending.expect("socket was not moved when not UDP"))
 }
 
-pub(crate) async fn connect<R: Resources, M: UserMemory, Net: Network<R::Network>>(
+pub(crate) async fn connect<
+    R: Resources,
+    M: UserMemory,
+    Net: Network<R::Network> + UnixBridge<R>,
+>(
     descriptors: &spin::Mutex<Descriptors<R>>,
     cwd: &str,
+    creds: &super::Credentials,
     args: [u64; 6],
+    ctx: SocketContext,
     memory: &M,
     net: &Net,
 ) -> u64 {
@@ -1671,37 +1874,65 @@ pub(crate) async fn connect<R: Resources, M: UserMemory, Net: Network<R::Network
     if sock.is_pair() {
         return errno(EISCONN);
     }
-    if let Some(unix) = sock.unix_state() {
-        if matches!(unix, UnixSocket::Bridge { .. }) {
+    if sock.is_unix_domain() {
+        if sock.has_pair_transport() || sock.is_unix_bridge() {
             return errno(EISCONN);
         }
-        let path = match parse_sockaddr_un(memory, addr_ptr, addrlen, cwd).await {
-            Ok(path) => path,
-            Err(err) => return errno(err),
-        };
-        if sock.kind() != SocketKind::Stream {
-            return errno(EPROTOTYPE);
+        if sock.is_unix_listening() {
+            return errno(EINVAL);
         }
-        let (stream, peer_credentials) =
-            match net.unix_bridge_connect(&path, sock.is_nonblocking()).await {
-                Ok(connected) => connected,
+        let parsed =
+            match parse_sockaddr_un(memory, addr_ptr, addrlen, cwd, sock.is_unix_dgram()).await {
+                Ok(parsed) => parsed,
                 Err(err) => return errno(err),
             };
-        return sock
-            .with_unix_mut(|slot| match slot {
-                UnixSocket::Unbound { options } => {
-                    let options = *options;
-                    *slot = UnixSocket::Bridge {
-                        stream,
-                        peer_path: path,
-                        peer_credentials,
-                        options,
+        if matches!(parsed, ParsedUnixAddr::Unspec) {
+            let _ = sock.unix_dgram_disconnect();
+            return 0;
+        }
+        let key = match parsed {
+            ParsedUnixAddr::Unspec => unreachable!(),
+            ParsedUnixAddr::Unnamed => return errno(EINVAL),
+            ParsedUnixAddr::Abstract(name) => UnixSocketKey::Abstract(name),
+            ParsedUnixAddr::Pathname { raw, normalized } => {
+                if net.has_unix_bridge(&normalized) {
+                    if sock.kind() != SocketKind::Stream {
+                        return errno(EPROTOTYPE);
+                    }
+                    let (stream, peer_credentials) = match net
+                        .unix_bridge_connect(&normalized, sock.is_nonblocking())
+                        .await
+                    {
+                        Ok(connected) => connected,
+                        Err(err) => return errno(err),
                     };
-                    0
+                    return match sock.unix_connect_bridge(stream, normalized, peer_credentials) {
+                        Ok(()) => 0,
+                        Err(UnixConnectError::AlreadyConnected) => errno(EISCONN),
+                        Err(_) => errno(EINVAL),
+                    };
                 }
-                UnixSocket::Bridge { .. } => errno(EISCONN),
-            })
-            .unwrap_or_else(|| errno(EINVAL));
+                let (device, inode) = match net.lookup_unix_socket_path(cwd, &raw, creds).await {
+                    Ok(id) => id,
+                    Err(err) => return errno(err),
+                };
+                UnixSocketKey::Inode { device, inode }
+            }
+        };
+        let Some(registry) = net.unix_socket_registry() else {
+            return errno(ECONNREFUSED);
+        };
+        return match sock
+            .unix_connect(registry, &key, ctx.effective_ucred(), sock.is_nonblocking())
+            .await
+        {
+            Ok(()) => 0,
+            Err(UnixConnectError::Refused) => errno(ECONNREFUSED),
+            Err(UnixConnectError::WrongType) => errno(EPROTOTYPE),
+            Err(UnixConnectError::WouldBlock) => errno(EAGAIN),
+            Err(UnixConnectError::AlreadyConnected) => errno(EISCONN),
+            Err(UnixConnectError::InvalidState) => errno(EINVAL),
+        };
     }
     let parsed = match parse_sockaddr(memory, addr_ptr, addrlen).await {
         Ok(parsed) => parsed,
@@ -1881,10 +2112,9 @@ pub(crate) async fn getsockname<R: Resources, M: UserMemory, Net: Network<R::Net
         Ok(sock) => sock,
         Err(err) => return errno(err),
     };
-    if sock.is_pair() || sock.is_unix_unbound() || sock.is_unix_bridge() {
-        return match write_sockaddr_bytes(memory, addr_ptr, addrlen_ptr, &AF_UNIX.to_le_bytes())
-            .await
-        {
+    if sock.is_unix() {
+        let addr = sock.unix_local_address();
+        return match write_sockaddr_un(memory, addr_ptr, addrlen_ptr, addr.as_ref()).await {
             Ok(()) => 0,
             Err(err) => errno(err),
         };
@@ -1997,23 +2227,11 @@ pub(crate) async fn getpeername<R: Resources, M: UserMemory, Net: Network<R::Net
         Ok(sock) => sock,
         Err(err) => return errno(err),
     };
-    if sock.is_pair() {
-        return match write_sockaddr_bytes(memory, addr_ptr, addrlen_ptr, &AF_UNIX.to_le_bytes())
-            .await
-        {
-            Ok(()) => 0,
-            Err(err) => errno(err),
+    if sock.is_unix() {
+        let Some(peer_addr) = sock.unix_peer_address() else {
+            return errno(ENOTCONN);
         };
-    }
-    if let Some(UnixSocket::Bridge { peer_path, .. }) = sock.unix_state() {
-        let path_bytes = peer_path.as_bytes();
-        let copy_len = path_bytes.len().min(UNIX_PATH_MAX - 1);
-        let mut encoded = [0u8; 2 + UNIX_PATH_MAX];
-        encoded[0..2].copy_from_slice(&AF_UNIX.to_le_bytes());
-        encoded[2..2 + copy_len].copy_from_slice(&path_bytes[..copy_len]);
-        encoded[2 + copy_len] = 0;
-        let total = 2 + copy_len + 1;
-        return match write_sockaddr_bytes(memory, addr_ptr, addrlen_ptr, &encoded[..total]).await {
+        return match write_sockaddr_un(memory, addr_ptr, addrlen_ptr, peer_addr.as_ref()).await {
             Ok(()) => 0,
             Err(err) => errno(err),
         };
@@ -2067,7 +2285,7 @@ pub(crate) async fn getpeername<R: Resources, M: UserMemory, Net: Network<R::Net
             },
             _ => return errno(ENOTCONN),
         }
-    } else if sock.is_unix_unbound() || sock.raw_ip_protocol().is_some() {
+    } else if sock.raw_ip_protocol().is_some() {
         return errno(ENOTCONN);
     } else {
         return errno(ENOTSOCK);
@@ -2085,6 +2303,11 @@ pub(crate) enum SendDest {
     Inet(SocketAddr),
     Netlink,
     Packet(SockaddrLl),
+    Unix {
+        addr: ParsedUnixAddr,
+        cwd: String,
+        creds: super::Credentials,
+    },
 }
 
 pub(crate) async fn socket_send<R: Resources, Net: Network<R::Network> + UnixBridge<R>>(
@@ -2129,17 +2352,7 @@ async fn socket_send_with_ancillary<R: Resources, Net: Network<R::Network> + Uni
         return packet::send(sock, &data, sll, net).await;
     }
 
-    let dest = match dest {
-        Some(SendDest::Inet(addr)) => Some(addr),
-        Some(_) => return Err(EAFNOSUPPORT),
-        None => None,
-    };
-
-    if sock.is_icmp() {
-        return icmp::send(sock, &data, dest, net).await;
-    }
-
-    if sock.is_pair() {
+    if sock.has_pair_transport() {
         if dest.is_some() {
             return Err(EISCONN);
         }
@@ -2174,6 +2387,66 @@ async fn socket_send_with_ancillary<R: Resources, Net: Network<R::Network> + Uni
                 nonblocking,
             )
             .await;
+    }
+
+    if sock.is_unix_dgram() {
+        let dest_key = match dest {
+            None => None,
+            Some(SendDest::Unix { addr, cwd, creds }) => {
+                if sock.unix_peer_address().is_some() {
+                    return Err(EISCONN);
+                }
+                match addr {
+                    ParsedUnixAddr::Unspec => return Err(EAFNOSUPPORT),
+                    ParsedUnixAddr::Unnamed => return Err(EINVAL),
+                    ParsedUnixAddr::Abstract(name) => Some(UnixSocketKey::Abstract(name)),
+                    ParsedUnixAddr::Pathname { raw, normalized } => {
+                        if net.has_unix_bridge(&normalized) {
+                            return Err(EPROTOTYPE);
+                        }
+                        let (device, inode) =
+                            net.lookup_unix_socket_path(&cwd, &raw, &creds).await?;
+                        Some(UnixSocketKey::Inode { device, inode })
+                    }
+                }
+            }
+            Some(_) => return Err(EAFNOSUPPORT),
+        };
+        return match sock
+            .send_unix_dgram(
+                net.unix_socket_registry(),
+                dest_key.as_ref(),
+                data,
+                ancillary,
+                ctx.effective_ucred(),
+                nonblocking,
+            )
+            .await
+        {
+            Ok(sent) => Ok(sent),
+            Err(UnixDgramSendError::NotDgram) => Err(ENOTSOCK),
+            Err(UnixDgramSendError::NotConnected) => Err(ENOTCONN),
+            Err(UnixDgramSendError::AlreadyConnected) => Err(EISCONN),
+            Err(UnixDgramSendError::Refused) => Err(ECONNREFUSED),
+            Err(UnixDgramSendError::WrongType) => Err(EPROTOTYPE),
+            Err(UnixDgramSendError::WouldBlock) => Err(EAGAIN),
+            Err(UnixDgramSendError::MessageTooLarge) => Err(EMSGSIZE),
+            Err(UnixDgramSendError::TooManyRights) => Err(EINVAL),
+        };
+    }
+
+    if sock.is_unix_domain() {
+        return Err(ENOTCONN);
+    }
+
+    let dest = match dest {
+        Some(SendDest::Inet(addr)) => Some(addr),
+        Some(_) => return Err(EAFNOSUPPORT),
+        None => None,
+    };
+
+    if sock.is_icmp() {
+        return icmp::send(sock, &data, dest, net).await;
     }
 
     if sock.is_tcp() {
@@ -2271,15 +2544,6 @@ async fn socket_send_with_ancillary<R: Resources, Net: Network<R::Network> + Uni
         };
     }
 
-    if sock.is_unix_unbound() {
-        return Err(
-            if matches!(sock.kind(), SocketKind::Stream | SocketKind::SeqPacket) {
-                ENOTCONN
-            } else {
-                EOPNOTSUPP
-            },
-        );
-    }
     if sock.raw_ip_protocol().is_some() {
         return Err(EOPNOTSUPP);
     }
@@ -2293,6 +2557,7 @@ pub(crate) enum RecvPeer {
     Inet(SocketAddr),
     Netlink { pid: u32, groups: u32 },
     Packet(SockaddrLl),
+    Unix(UnixAddress),
 }
 
 pub(crate) struct RecvResult<F: Clone, N: SocketNetwork, D: Clone, W: InotifyWatcher> {
@@ -2406,7 +2671,7 @@ async fn socket_recv_bounded<R: Resources, Net: Network<R::Network> + UnixBridge
         });
     }
 
-    if sock.is_pair() {
+    if sock.has_pair_transport() {
         if sock.kind().is_packet_oriented() {
             let received = match sock
                 .recv_pair_with_ancillary(max_len, nonblocking, peek)
@@ -2729,14 +2994,29 @@ async fn socket_recv_bounded<R: Resources, Net: Network<R::Network> + UnixBridge
         }
     }
 
-    if sock.is_unix_unbound() {
-        return Err(
-            if matches!(sock.kind(), SocketKind::Stream | SocketKind::SeqPacket) {
-                ENOTCONN
-            } else {
-                EOPNOTSUPP
-            },
-        );
+    if sock.is_unix_dgram() {
+        let received = match sock.recv_unix_dgram(max_len, nonblocking, peek).await {
+            Ok(received) => received,
+            Err(PairRecvError::WouldBlock) => return Err(EAGAIN),
+            Err(PairRecvError::NotPair) => return Err(ENOTSOCK),
+        };
+        return Ok(RecvResult {
+            data: received.data,
+            peer: received.sender_addr.map(RecvPeer::Unix),
+            full_len: received.full_len,
+            truncated: received.truncated,
+            eof: received.eof,
+            icmp_ttl: None,
+            ancillary: received.ancillary,
+        });
+    }
+
+    if sock.is_unix_listening() {
+        return Err(EINVAL);
+    }
+
+    if sock.is_unix_domain() {
+        return Err(ENOTCONN);
     }
     if sock.raw_ip_protocol().is_some() {
         return Err(EOPNOTSUPP);
@@ -2747,12 +3027,22 @@ async fn socket_recv_bounded<R: Resources, Net: Network<R::Network> + UnixBridge
 
 async fn parse_send_dest<N: SocketNetwork, F: Clone, D: Clone, W: InotifyWatcher, M: UserMemory>(
     sock: &Socket<N, F, D, W>,
+    cwd: &str,
+    creds: &super::Credentials,
     memory: &M,
     addr: u64,
     addrlen: u32,
 ) -> Result<Option<SendDest>, u64> {
     if addr == 0 || addrlen == 0 {
         return Ok(None);
+    }
+    if sock.is_unix() {
+        let parsed = parse_sockaddr_un(memory, addr, addrlen, cwd, false).await?;
+        return Ok(Some(SendDest::Unix {
+            addr: parsed,
+            cwd: String::from(cwd),
+            creds: creds.clone(),
+        }));
     }
     if sock.is_netlink() {
         let _ = netlink::read_sockaddr_nl(memory, addr, addrlen).await?;
@@ -2780,6 +3070,9 @@ async fn write_recv_peer<M: UserMemory>(
             netlink::write_sockaddr_nl(memory, addr, addrlen_ptr, pid, groups).await
         }
         RecvPeer::Packet(sll) => packet::write_sockaddr_ll(memory, addr, addrlen_ptr, sll).await,
+        RecvPeer::Unix(unix_addr) => {
+            write_sockaddr_un(memory, addr, addrlen_ptr, Some(&unix_addr)).await
+        }
     }
 }
 
@@ -2789,6 +3082,8 @@ pub(crate) async fn sendto<
     Net: Network<R::Network> + UnixBridge<R>,
 >(
     descriptors: &spin::Mutex<Descriptors<R>>,
+    cwd: &str,
+    creds: &super::Credentials,
     args: [u64; 6],
     ctx: SocketContext,
     memory: &M,
@@ -2805,7 +3100,7 @@ pub(crate) async fn sendto<
         Ok(sock) => sock,
         Err(err) => return errno(err),
     };
-    let dest = match parse_send_dest(&sock, memory, dest_ptr, addrlen).await {
+    let dest = match parse_send_dest(&sock, cwd, creds, memory, dest_ptr, addrlen).await {
         Ok(dest) => dest,
         Err(err) => return errno(err),
     };
@@ -2850,8 +3145,14 @@ pub(crate) async fn recvfrom<
     if !result.data.is_empty() && memory.write(buf_ptr, &result.data).await.is_err() {
         return errno(EFAULT);
     }
-    if let Some(peer) = result.peer
-        && let Err(err) = write_recv_peer(memory, src_ptr, addrlen_ptr, peer).await
+    if let Some(peer) = result.peer {
+        if let Err(err) = write_recv_peer(memory, src_ptr, addrlen_ptr, peer).await {
+            return errno(err);
+        }
+    } else if src_ptr != 0
+        && addrlen_ptr != 0
+        && sock.is_unix_dgram()
+        && let Err(err) = write_sockaddr_bytes(memory, src_ptr, addrlen_ptr, &[]).await
     {
         return errno(err);
     }
@@ -2985,9 +3286,15 @@ fn parse_send_cmsgs<R: Resources>(
     Ok(ancillary)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "sends one msghdr with descriptor table, socket, cwd, credentials, user pointer, flags, context, memory, and network"
+)]
 async fn sendmsg_one<R: Resources, M: UserMemory, Net: Network<R::Network> + UnixBridge<R>>(
     descriptors: &spin::Mutex<Descriptors<R>>,
     sock: &ResourceSocket<R>,
+    cwd: &str,
+    creds: &super::Credentials,
     msg_ptr: u64,
     flags: u32,
     ctx: SocketContext,
@@ -2995,7 +3302,7 @@ async fn sendmsg_one<R: Resources, M: UserMemory, Net: Network<R::Network> + Uni
     net: &Net,
 ) -> Result<usize, u64> {
     let hdr = read_msghdr(memory, msg_ptr).await?;
-    let dest = parse_send_dest(sock, memory, hdr.msg_name, hdr.msg_namelen).await?;
+    let dest = parse_send_dest(sock, cwd, creds, memory, hdr.msg_name, hdr.msg_namelen).await?;
     let iovecs = read_iovecs(memory, hdr.msg_iov, hdr.msg_iovlen).await?;
     let ancillary = if hdr.msg_controllen > 0 {
         let ctl_len = usize::try_from(hdr.msg_controllen).map_err(|_| ENOBUFS)?;
@@ -3010,7 +3317,7 @@ async fn sendmsg_one<R: Resources, M: UserMemory, Net: Network<R::Network> + Uni
             .read(hdr.msg_control, &mut control)
             .await
             .map_err(|_| EFAULT)?;
-        if sock.is_pair() || sock.is_unix_unbound() || sock.is_unix_bridge() {
+        if sock.is_unix() {
             parse_send_cmsgs::<R>(descriptors, &control, ctx)?
         } else {
             UnixAncillary::new()
@@ -3089,9 +3396,14 @@ async fn recvmsg_one<R: Resources, M: UserMemory, Net: Network<R::Network> + Uni
     }
     let out_namelen = if let Some(peer) = result.peer {
         if hdr.msg_name != 0 {
-            let mut encoded = [0u8; SOCKADDR_IN6_LEN];
+            let mut encoded = [0u8; 2 + UNIX_PATH_MAX];
             let full = match peer {
-                RecvPeer::Inet(addr) => encode_sockaddr(addr, &mut encoded),
+                RecvPeer::Inet(addr) => {
+                    let mut inet_buf = [0u8; SOCKADDR_IN6_LEN];
+                    let len = encode_sockaddr(addr, &mut inet_buf);
+                    encoded[..len].copy_from_slice(&inet_buf[..len]);
+                    len
+                }
                 RecvPeer::Netlink { pid, groups } => {
                     encoded[0..2].copy_from_slice(&AF_NETLINK.to_ne_bytes());
                     encoded[4..8].copy_from_slice(&pid.to_ne_bytes());
@@ -3108,6 +3420,7 @@ async fn recvmsg_one<R: Resources, M: UserMemory, Net: Network<R::Network> + Uni
                     encoded[12..20].copy_from_slice(&sll.addr);
                     packet::SOCKADDR_LL_LEN
                 }
+                RecvPeer::Unix(unix_addr) => encode_sockaddr_un(Some(&unix_addr), &mut encoded),
             };
             let copy = (hdr.msg_namelen as usize).min(full);
             if copy > 0 {
@@ -3152,7 +3465,7 @@ async fn recvmsg_one<R: Resources, M: UserMemory, Net: Network<R::Network> + Uni
         } else {
             out_flags |= MSG_CTRUNC;
         }
-    } else if sock.is_pair() || sock.is_unix_bridge() {
+    } else if sock.is_unix() {
         // Linux `include/net/scm.h:scm_recv_unix`: emit `SCM_CREDENTIALS`
         // first (when `SO_PASSCRED` is set on the receiving socket), then
         // `SCM_RIGHTS`.
@@ -3301,6 +3614,8 @@ pub(crate) async fn sendmsg<
     Net: Network<R::Network> + UnixBridge<R>,
 >(
     descriptors: &spin::Mutex<Descriptors<R>>,
+    cwd: &str,
+    creds: &super::Credentials,
     args: [u64; 6],
     ctx: SocketContext,
     memory: &M,
@@ -3313,7 +3628,19 @@ pub(crate) async fn sendmsg<
         Ok(sock) => sock,
         Err(err) => return errno(err),
     };
-    match sendmsg_one::<R, _, _>(descriptors, &sock, msg_ptr, flags, ctx, memory, net).await {
+    match sendmsg_one::<R, _, _>(
+        descriptors,
+        &sock,
+        cwd,
+        creds,
+        msg_ptr,
+        flags,
+        ctx,
+        memory,
+        net,
+    )
+    .await
+    {
         Ok(sent) => sent as u64,
         Err(err) => errno(err),
     }
@@ -3362,6 +3689,8 @@ pub(crate) async fn sendmmsg<
     Net: Network<R::Network> + UnixBridge<R>,
 >(
     descriptors: &spin::Mutex<Descriptors<R>>,
+    cwd: &str,
+    creds: &super::Credentials,
     args: [u64; 6],
     ctx: SocketContext,
     memory: &mut M,
@@ -3387,7 +3716,19 @@ pub(crate) async fn sendmmsg<
                 errno(EFAULT)
             };
         };
-        match sendmsg_one::<R, _, _>(descriptors, &sock, entry_ptr, flags, ctx, memory, net).await {
+        match sendmsg_one::<R, _, _>(
+            descriptors,
+            &sock,
+            cwd,
+            creds,
+            entry_ptr,
+            flags,
+            ctx,
+            memory,
+            net,
+        )
+        .await
+        {
             Ok(bytes) => {
                 if memory
                     .write(entry_ptr + 56, &(bytes as u32).to_le_bytes())
@@ -3634,7 +3975,11 @@ pub(crate) async fn shutdown<R: Resources, Net: Network<R::Network>>(
         return 0;
     }
 
-    if sock.is_unix_unbound() || sock.raw_ip_protocol().is_some() {
+    if sock.unix_shutdown_local(shut_rd, shut_wr) {
+        return 0;
+    }
+
+    if sock.is_unix_domain() || sock.raw_ip_protocol().is_some() {
         return errno(ENOTCONN);
     }
 
@@ -4392,7 +4737,8 @@ pub(crate) async fn getsockopt<R: Resources, M: UserMemory, Net: Network<R::Netw
         (SOL_SOCKET, SO_ACCEPTCONN) => {
             let listening: i32 = i32::from(
                 matches!(sock.tcp_state(), Some(TcpSocket::Listening { .. }))
-                    || matches!(sock.vsock_state(), Some(VsockSocket::Listening { .. })),
+                    || matches!(sock.vsock_state(), Some(VsockSocket::Listening { .. }))
+                    || sock.is_unix_listening(),
             );
             match write_opt_bytes(memory, optval, optlen_ptr, &listening.to_le_bytes()).await {
                 Ok(()) => 0,
@@ -4537,6 +4883,28 @@ pub(crate) async fn socket_epoll_ready<
         return ready & (interest | EPOLLERR | EPOLLHUP);
     }
 
+    if let Some((has_pending, is_shutdown)) = sock.unix_listener_ready() {
+        let mut ready = 0;
+        if has_pending {
+            ready |= EPOLLIN;
+        }
+        if is_shutdown {
+            ready |= EPOLLIN | EPOLLHUP;
+        }
+        return ready & (interest | EPOLLERR | EPOLLHUP);
+    }
+
+    if let Some((readable, writable)) = sock.unix_dgram_ready() {
+        let mut ready = 0;
+        if readable {
+            ready |= EPOLLIN;
+        }
+        if writable {
+            ready |= EPOLLOUT;
+        }
+        return ready & (interest | EPOLLERR | EPOLLHUP);
+    }
+
     if let Some(stream) = sock.unix_bridge_stream() {
         let ready = match net.unix_bridge_readiness(stream.id()).await {
             Ok(state) => {
@@ -4561,6 +4929,10 @@ pub(crate) async fn socket_epoll_ready<
             Err(_) => EPOLLERR | EPOLLHUP,
         };
         return ready & (interest | EPOLLERR | EPOLLHUP);
+    }
+
+    if sock.is_unix_domain() {
+        return (EPOLLOUT | EPOLLHUP) & (interest | EPOLLERR | EPOLLHUP);
     }
 
     if let Some(res) = poll_connecting(sock, net).await {

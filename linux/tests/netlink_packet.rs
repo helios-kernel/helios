@@ -1761,7 +1761,7 @@ fn unix_dgram_and_inet_raw_sockets_support_interface_ioctls_and_cap_net_raw() {
             SYS_SENDTO,
             [unix_fd, 0x240, 2, 0, 0, 0]
         ),
-        -(EOPNOTSUPP as i64)
+        -(ENOTCONN as i64)
     );
     assert_eq!(
         call(

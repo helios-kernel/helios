@@ -1,4 +1,5 @@
 #![no_std]
+#![recursion_limit = "256"]
 #![cfg_attr(target_os = "none", feature(alloc_error_handler))]
 extern crate alloc;
 extern crate self as helios_kernel;
