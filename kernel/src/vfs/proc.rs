@@ -29,8 +29,9 @@ use helios_hal::fs::{
     WritePosition, WriteProgress,
 };
 use helios_linux::syscall::{
-    CAP_SYS_RESOURCE, Credentials, NGROUPS_MAX, RELEASE, ShmStat, UtsField,
+    CAP_SYS_RESOURCE, Credentials, NGROUPS_MAX, RELEASE, ShmStat, UserNamespace, UtsField,
 };
+use helios_unix::{NamespaceKind, NsFd};
 use triomphe::Arc;
 
 use super::{UnixAttributes, UnixFsError, UnixNodeMetadata, delegate_path_handles};
@@ -177,6 +178,47 @@ pub struct ProcThreadRecord {
     pub stime_ticks: u64,
 }
 
+/// Namespace inode IDs exposed under `/proc/<pid>/ns/*` for one process.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProcNsIds {
+    pub user: u64,
+    pub pid: u64,
+    pub pid_for_children: u64,
+    pub mnt: u64,
+    pub net: u64,
+    pub ipc: u64,
+    pub uts: u64,
+}
+
+impl ProcNsIds {
+    /// Returns the namespace inode ID for `(kind, for_children)`.
+    pub const fn id_for(self, kind: NamespaceKind, for_children: bool) -> u64 {
+        match kind {
+            NamespaceKind::User => self.user,
+            NamespaceKind::Pid => {
+                if for_children {
+                    self.pid_for_children
+                } else {
+                    self.pid
+                }
+            }
+            NamespaceKind::Mount => self.mnt,
+            NamespaceKind::Net => self.net,
+            NamespaceKind::Ipc => self.ipc,
+            NamespaceKind::Uts => self.uts,
+        }
+    }
+}
+
+/// Which writable user-namespace configuration file under `/proc/<pid>/` a
+/// path targets (`kernel/user_namespace.c`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UserNsProcFile {
+    UidMap,
+    GidMap,
+    Setgroups,
+}
+
 /// Per-process snapshot owned by one container's [`ProcRegistry`].
 #[derive(Clone)]
 pub struct ProcProcessRecord {
@@ -196,6 +238,8 @@ pub struct ProcProcessRecord {
     pub oom_score_adj: i32,
     pub oom_score_adj_min: i32,
     pub credentials: Credentials,
+    pub user_ns: UserNamespace,
+    pub ns_ids: ProcNsIds,
     pub start_time_ticks: u64,
     pub utime_ticks: u64,
     pub stime_ticks: u64,
@@ -240,6 +284,8 @@ impl ProcProcessRecord {
             oom_score_adj: 0,
             oom_score_adj_min: 0,
             credentials: Credentials::root(),
+            user_ns: UserNamespace::default(),
+            ns_ids: ProcNsIds::default(),
             start_time_ticks: 0,
             utime_ticks: 0,
             stime_ticks: 0,
@@ -323,6 +369,7 @@ pub fn default_proc_limits() -> Vec<ProcLimitEntry> {
 }
 
 struct ProcRegistryInner {
+    pid_ns_id: AtomicU64,
     processes: spin::Mutex<BTreeMap<u32, ProcProcessRecord>>,
     uts: Arc<spin::Mutex<SharedUts>>,
     mounts: spin::Mutex<Vec<ProcMountEntry>>,
@@ -343,8 +390,17 @@ pub struct ProcRegistry {
 
 impl ProcRegistry {
     pub fn new(uts: Arc<spin::Mutex<SharedUts>>, cpu_count: u32) -> Self {
+        Self::with_pid_ns_id(0, uts, cpu_count)
+    }
+
+    pub fn with_pid_ns_id(
+        pid_ns_id: u64,
+        uts: Arc<spin::Mutex<SharedUts>>,
+        cpu_count: u32,
+    ) -> Self {
         Self {
             inner: Arc::new(ProcRegistryInner {
+                pid_ns_id: AtomicU64::new(pid_ns_id),
                 processes: spin::Mutex::new(BTreeMap::new()),
                 uts,
                 mounts: spin::Mutex::new(Vec::new()),
@@ -357,6 +413,14 @@ impl ProcRegistry {
                 overcommit_memory: AtomicU8::new(0),
             }),
         }
+    }
+
+    pub fn pid_ns_id(&self) -> u64 {
+        self.inner.pid_ns_id.load(Ordering::Relaxed)
+    }
+
+    pub fn set_pid_ns_id(&self, id: u64) {
+        self.inner.pid_ns_id.store(id, Ordering::Relaxed);
     }
 
     pub fn overcommit_memory(&self) -> u8 {
@@ -561,6 +625,102 @@ impl ProcFs {
             rec.oom_score_adj_min = val;
         }
         Ok(())
+    }
+
+    /// Parses `/proc/<pid>/{uid_map,gid_map,setgroups}` (or under
+    /// `/proc/<pid>/task/<tid>/...`), returning `(pid, file)`.
+    pub fn parse_userns_file_path(path: FsPath<'_>) -> Option<(u32, UserNsProcFile)> {
+        let mut parts = path.as_str().split('/');
+        let pid = parse_proc_pid(parts.next()?)?;
+        let second = parts.next()?;
+        let leaf = if second == "task" {
+            let _tid = parse_proc_pid(parts.next()?)?;
+            parts.next()?
+        } else {
+            second
+        };
+        if parts.next().is_some() {
+            return None;
+        }
+        match leaf {
+            "uid_map" => Some((pid, UserNsProcFile::UidMap)),
+            "gid_map" => Some((pid, UserNsProcFile::GidMap)),
+            "setgroups" => Some((pid, UserNsProcFile::Setgroups)),
+            _ => None,
+        }
+    }
+
+    /// Writes `/proc/<pid>/{uid_map,gid_map,setgroups}` enforcing Linux v6.12
+    /// `kernel/user_namespace.c` single-write and `setgroups` rules.
+    pub fn write_userns_file(
+        &self,
+        pid: u32,
+        file: UserNsProcFile,
+        bytes: &[u8],
+        writer_creds: &Credentials,
+        writer_user_ns: &UserNamespace,
+    ) -> Result<(), UnixFsError> {
+        let target_user_ns = self
+            .registry
+            .process(pid)
+            .ok_or(UnixFsError::Fs(FsError::NoEntry))?
+            .user_ns;
+        let res = match file {
+            UserNsProcFile::UidMap => {
+                target_user_ns.write_uid_map(bytes, writer_creds, writer_user_ns)
+            }
+            UserNsProcFile::GidMap => {
+                target_user_ns.write_gid_map(bytes, writer_creds, writer_user_ns)
+            }
+            UserNsProcFile::Setgroups => {
+                target_user_ns.write_setgroups(bytes, writer_creds, writer_user_ns)
+            }
+        };
+        res.map_err(|errno| match errno {
+            1 => UnixFsError::PermissionDenied,
+            _ => UnixFsError::Fs(FsError::Invalid),
+        })
+    }
+
+    /// Parses `/proc/<pid>/ns/<name>` (or `/proc/<pid>/task/<tid>/ns/<name>`),
+    /// returning `(pid, NamespaceKind, is_for_children)`.
+    pub fn parse_proc_ns_path(path: FsPath<'_>) -> Option<(u32, NamespaceKind, bool)> {
+        let mut parts = path.as_str().split('/');
+        let pid = parse_proc_pid(parts.next()?)?;
+        let second = parts.next()?;
+        let ns_entry = if second == "ns" {
+            parts.next()?
+        } else if second == "task" {
+            let _tid = parse_proc_pid(parts.next()?)?;
+            if parts.next()? != "ns" {
+                return None;
+            }
+            parts.next()?
+        } else {
+            return None;
+        };
+        if parts.next().is_some() {
+            return None;
+        }
+        if ns_entry == "pid_for_children" {
+            return Some((pid, NamespaceKind::Pid, true));
+        }
+        NamespaceKind::from_proc_name(ns_entry).map(|kind| (pid, kind, false))
+    }
+
+    /// Resolves `/proc/<pid>/ns/<name>` into an open [`NsFd`].
+    pub fn open_proc_ns(
+        &self,
+        pid: u32,
+        kind: NamespaceKind,
+        for_children: bool,
+    ) -> FsResult<NsFd> {
+        let rec = self.registry.process(pid).ok_or(FsError::NoEntry)?;
+        let id = rec.ns_ids.id_for(kind, for_children);
+        if id == 0 {
+            return Err(FsError::NoEntry);
+        }
+        Ok(NsFd::new(kind, id))
     }
 
     /// Parses a magic `/proc/<pid>/fd/<n>` path inside `ProcFs`, returning
@@ -959,6 +1119,11 @@ impl ProcFs {
                     path_ino(&format!("{full_path}/fdinfo")),
                 ),
                 (
+                    String::from("gid_map"),
+                    NodeKind::File,
+                    path_ino(&format!("{full_path}/gid_map")),
+                ),
+                (
                     String::from("limits"),
                     NodeKind::File,
                     path_ino(&format!("{full_path}/limits")),
@@ -979,6 +1144,11 @@ impl ProcFs {
                     path_ino(&format!("{full_path}/mounts")),
                 ),
                 (
+                    String::from("ns"),
+                    NodeKind::Directory,
+                    path_ino(&format!("{full_path}/ns")),
+                ),
+                (
                     String::from("oom_score_adj"),
                     NodeKind::File,
                     path_ino(&format!("{full_path}/oom_score_adj")),
@@ -987,6 +1157,11 @@ impl ProcFs {
                     String::from("root"),
                     NodeKind::Symlink,
                     path_ino(&format!("{full_path}/root")),
+                ),
+                (
+                    String::from("setgroups"),
+                    NodeKind::File,
+                    path_ino(&format!("{full_path}/setgroups")),
                 ),
                 (
                     String::from("smaps"),
@@ -1007,6 +1182,11 @@ impl ProcFs {
                     String::from("status"),
                     NodeKind::File,
                     path_ino(&format!("{full_path}/status")),
+                ),
+                (
+                    String::from("uid_map"),
+                    NodeKind::File,
+                    path_ino(&format!("{full_path}/uid_map")),
                 ),
             ];
             if thread_override.is_none() {
@@ -1037,6 +1217,70 @@ impl ProcFs {
                 gid,
                 content: format!("{}\n", rec.oom_score_adj).into_bytes(),
             }),
+            "uid_map" => Ok(ProcNode::File {
+                ino: path_ino(full_path),
+                mode: 0o644,
+                uid,
+                gid,
+                content: rec.user_ns.read_uid_map().into_bytes(),
+            }),
+            "gid_map" => Ok(ProcNode::File {
+                ino: path_ino(full_path),
+                mode: 0o644,
+                uid,
+                gid,
+                content: rec.user_ns.read_gid_map().into_bytes(),
+            }),
+            "setgroups" => Ok(ProcNode::File {
+                ino: path_ino(full_path),
+                mode: 0o644,
+                uid,
+                gid,
+                content: rec.user_ns.read_setgroups().as_bytes().to_vec(),
+            }),
+            "ns" => {
+                let entries = alloc::vec![
+                    (
+                        String::from("ipc"),
+                        NodeKind::Symlink,
+                        path_ino(&format!("{full_path}/ipc")),
+                    ),
+                    (
+                        String::from("mnt"),
+                        NodeKind::Symlink,
+                        path_ino(&format!("{full_path}/mnt")),
+                    ),
+                    (
+                        String::from("net"),
+                        NodeKind::Symlink,
+                        path_ino(&format!("{full_path}/net")),
+                    ),
+                    (
+                        String::from("pid"),
+                        NodeKind::Symlink,
+                        path_ino(&format!("{full_path}/pid")),
+                    ),
+                    (
+                        String::from("pid_for_children"),
+                        NodeKind::Symlink,
+                        path_ino(&format!("{full_path}/pid_for_children")),
+                    ),
+                    (
+                        String::from("user"),
+                        NodeKind::Symlink,
+                        path_ino(&format!("{full_path}/user")),
+                    ),
+                    (
+                        String::from("uts"),
+                        NodeKind::Symlink,
+                        path_ino(&format!("{full_path}/uts")),
+                    ),
+                ];
+                Ok(ProcNode::Dir {
+                    ino: path_ino(full_path),
+                    entries,
+                })
+            }
             "stat" => Ok(ProcNode::File {
                 ino: path_ino(full_path),
                 mode: 0o444,
@@ -1197,6 +1441,21 @@ impl ProcFs {
                 })
             }
             other => {
+                if let Some(ns_name) = other.strip_prefix("ns/") {
+                    let (kind, for_children) = if ns_name == "pid_for_children" {
+                        (NamespaceKind::Pid, true)
+                    } else {
+                        let k = NamespaceKind::from_proc_name(ns_name).ok_or(FsError::NoEntry)?;
+                        (k, false)
+                    };
+                    let id = rec.ns_ids.id_for(kind, for_children);
+                    return Ok(ProcNode::Symlink {
+                        ino: path_ino(full_path),
+                        uid,
+                        gid,
+                        target: format!("{}:[{id}]", kind.proc_name()),
+                    });
+                }
                 if let Some(fd_str) = other.strip_prefix("fd/") {
                     let fd = parse_proc_fd(fd_str).ok_or(FsError::NoEntry)?;
                     let entry = rec
@@ -1570,20 +1829,19 @@ fn render_pid_status(rec: &ProcProcessRecord, thread: Option<&ProcThreadRecord>)
     let _ = writeln!(out, "Pid:\t{tid}");
     let _ = writeln!(out, "PPid:\t{}", rec.ppid);
     let _ = writeln!(out, "TracerPid:\t0");
-    let _ = writeln!(
-        out,
-        "Uid:\t{}\t{}\t{}\t{}",
-        creds.user.real, creds.user.effective, creds.user.saved, creds.user.effective
-    );
-    let _ = writeln!(
-        out,
-        "Gid:\t{}\t{}\t{}\t{}",
-        creds.group.real, creds.group.effective, creds.group.saved, creds.group.effective
-    );
+    let ruid = rec.user_ns.map_uid_from_root_munged(creds.user.real);
+    let euid = rec.user_ns.map_uid_from_root_munged(creds.user.effective);
+    let suid = rec.user_ns.map_uid_from_root_munged(creds.user.saved);
+    let rgid = rec.user_ns.map_gid_from_root_munged(creds.group.real);
+    let egid = rec.user_ns.map_gid_from_root_munged(creds.group.effective);
+    let sgid = rec.user_ns.map_gid_from_root_munged(creds.group.saved);
+    let _ = writeln!(out, "Uid:\t{ruid}\t{euid}\t{suid}\t{euid}");
+    let _ = writeln!(out, "Gid:\t{rgid}\t{egid}\t{sgid}\t{egid}");
     let _ = writeln!(out, "FDSize:\t{}", rec.fds.len().max(64));
     let _ = write!(out, "Groups:");
-    for g in &creds.supplementary_groups {
-        let _ = write!(out, " {g}");
+    for &g in &creds.supplementary_groups {
+        let mg = rec.user_ns.map_gid_from_root_munged(g);
+        let _ = write!(out, " {mg}");
     }
     let _ = writeln!(out);
     let _ = writeln!(out, "NStgid:\t{}", rec.pid);
