@@ -95,8 +95,8 @@ fn stamp_dgram_icmp_id(family: SocketFamily, local_id: u16, payload: &Bytes) -> 
     Bytes::from(buf)
 }
 
-pub(crate) async fn send<N: SocketNetwork, Net: Network<N>>(
-    sock: &Socket<N>,
+pub(crate) async fn send<N: SocketNetwork, F: Clone, D: Clone, Net: Network<N>>(
+    sock: &Socket<N, F, D>,
     data: &[u8],
     dest: Option<SocketAddr>,
     net: &Net,
@@ -152,8 +152,8 @@ pub(crate) async fn send<N: SocketNetwork, Net: Network<N>>(
     Ok(data.len())
 }
 
-pub(crate) async fn recv<N: SocketNetwork, Net: Network<N>>(
-    sock: &Socket<N>,
+pub(crate) async fn recv<N: SocketNetwork, F: Clone, D: Clone, Net: Network<N>>(
+    sock: &Socket<N, F, D>,
     max_len: usize,
     timeout_nanos: u64,
     peek: bool,
@@ -192,8 +192,8 @@ pub(crate) async fn recv<N: SocketNetwork, Net: Network<N>>(
     Ok((truncated, peer, full_len, ttl))
 }
 
-pub(crate) fn bind<N: SocketNetwork, Net: Network<N>>(
-    sock: &Socket<N>,
+pub(crate) fn bind<N: SocketNetwork, F: Clone, D: Clone, Net: Network<N>>(
+    sock: &Socket<N, F, D>,
     addr: SocketAddr,
     net: &Net,
 ) -> Result<(), u64> {
@@ -217,8 +217,8 @@ pub(crate) fn bind<N: SocketNetwork, Net: Network<N>>(
     Ok(())
 }
 
-pub(crate) fn connect<N: SocketNetwork, Net: Network<N>>(
-    sock: &Socket<N>,
+pub(crate) fn connect<N: SocketNetwork, F: Clone, D: Clone, Net: Network<N>>(
+    sock: &Socket<N, F, D>,
     remote: Option<SocketAddr>,
     net: &Net,
 ) -> Result<(), u64> {
@@ -237,8 +237,8 @@ pub(crate) fn connect<N: SocketNetwork, Net: Network<N>>(
     Ok(())
 }
 
-pub(crate) fn getsockname<N: SocketNetwork, Net: Network<N>>(
-    sock: &Socket<N>,
+pub(crate) fn getsockname<N: SocketNetwork, F: Clone, D: Clone, Net: Network<N>>(
+    sock: &Socket<N, F, D>,
     net: &Net,
 ) -> Result<SocketAddr, u64> {
     let Some(state) = sock.icmp_state() else {
@@ -252,8 +252,8 @@ pub(crate) fn getsockname<N: SocketNetwork, Net: Network<N>>(
     Ok(SocketAddr { ip, port })
 }
 
-pub(crate) fn getpeername<N: SocketNetwork, Net: Network<N>>(
-    sock: &Socket<N>,
+pub(crate) fn getpeername<N: SocketNetwork, F: Clone, D: Clone, Net: Network<N>>(
+    sock: &Socket<N, F, D>,
     net: &Net,
 ) -> Result<SocketAddr, u64> {
     let Some(state) = sock.icmp_state() else {
@@ -268,8 +268,8 @@ pub(crate) fn getpeername<N: SocketNetwork, Net: Network<N>>(
     })
 }
 
-pub(crate) async fn readiness<N: SocketNetwork, Net: Network<N>>(
-    sock: &Socket<N>,
+pub(crate) async fn readiness<N: SocketNetwork, F: Clone, D: Clone, Net: Network<N>>(
+    sock: &Socket<N, F, D>,
     net: &Net,
 ) -> Result<SocketReady, u64> {
     let Some(state) = sock.icmp_state() else {

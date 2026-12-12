@@ -1644,12 +1644,17 @@ pub async fn dispatch<
             };
             if let Some(entry) = closed {
                 let is_memfd = matches!(&entry.descriptor, Descriptor::<R>::File(open) if output.memfd_handle(open.node()).is_some());
+                let is_unix_pair =
+                    matches!(&entry.descriptor, Descriptor::<R>::Socket(sock) if sock.is_pair());
                 fs_extra::release_posix_locks_for_entry(process, &entry, output);
                 drop(entry);
                 if is_memfd {
                     output.reap_memfds();
                     shm::sync_process_memfds(process, output);
                 } else {
+                    if is_unix_pair {
+                        output.reap_memfds();
+                    }
                     output.sync_process_fds(process.pid().get());
                 }
             }
@@ -1680,12 +1685,16 @@ pub async fn dispatch<
                 (res, prev, src_memfd)
             };
             let mut touched_memfd = src_is_memfd && result <= i32::MAX as u64;
+            let mut overwritten_unix_pair = false;
             if result <= i32::MAX as u64
                 && let Some(entry) = overwritten
             {
                 if matches!(&entry.descriptor, Descriptor::<R>::File(open) if output.memfd_handle(open.node()).is_some())
                 {
                     touched_memfd = true;
+                } else if matches!(&entry.descriptor, Descriptor::<R>::Socket(sock) if sock.is_pair())
+                {
+                    overwritten_unix_pair = true;
                 }
                 fs_extra::release_posix_locks_for_entry(process, &entry, output);
                 drop(entry);
@@ -1694,6 +1703,9 @@ pub async fn dispatch<
                 output.reap_memfds();
                 shm::sync_process_memfds(process, output);
             } else if result <= i32::MAX as u64 {
+                if overwritten_unix_pair {
+                    output.reap_memfds();
+                }
                 output.sync_process_fds(process.pid().get());
             }
             SyscallOutcome::Return(result)
@@ -1965,8 +1977,10 @@ async fn dispatch_signal_ipc<
             SyscallOutcome::Return(futex::get_robust_list(process, arguments, memory).await)
         }
         Operation::Socketpair => {
+            let ctx = socket_context(process);
             let res =
-                socket::socketpair::<R, _>(&process.shared.descriptors, arguments, memory).await;
+                socket::socketpair::<R, _>(&process.shared.descriptors, arguments, ctx, memory)
+                    .await;
             if res == 0 {
                 output.sync_process_fds(process.pid().get());
             }
@@ -2661,7 +2675,14 @@ async fn dispatch_socket<
                 ))
                 .await
             {
-                signal::WaitOutcome::Ready(res) => SyscallOutcome::Return(res),
+                signal::WaitOutcome::Ready((res, fds_touched)) => {
+                    if fds_touched {
+                        process.sync_memfds(output);
+                        output.reap_memfds();
+                        output.sync_process_fds(process.pid().get());
+                    }
+                    SyscallOutcome::Return(res)
+                }
                 signal::WaitOutcome::Interrupted => SyscallOutcome::RestartSys,
             }
         }
@@ -2675,10 +2696,17 @@ async fn dispatch_socket<
             )
             .await,
         ),
-        Operation::Recvmmsg => SyscallOutcome::Return(
-            socket::recvmmsg::<R, _, _>(&process.shared.descriptors, arguments, memory, output)
-                .await,
-        ),
+        Operation::Recvmmsg => {
+            let (res, fds_touched) =
+                socket::recvmmsg::<R, _, _>(&process.shared.descriptors, arguments, memory, output)
+                    .await;
+            if fds_touched {
+                process.sync_memfds(output);
+                output.reap_memfds();
+                output.sync_process_fds(process.pid().get());
+            }
+            SyscallOutcome::Return(res)
+        }
         Operation::Shutdown => SyscallOutcome::Return(
             socket::shutdown::<R, _>(&process.shared.descriptors, arguments, output).await,
         ),
@@ -2817,8 +2845,17 @@ fn socket_context<R: Resources>(process: &Process<R>) -> socket::SocketContext {
     let creds = process.credentials.lock();
     socket::SocketContext {
         pid: process.shared.identity.id().get() as u32,
+        ruid: creds.user.real,
+        euid: creds.user.effective,
+        suid: creds.user.saved,
+        rgid: creds.group.real,
+        egid: creds.group.effective,
+        sgid: creds.group.saved,
         cap_net_admin: creds.capabilities.has_effective(CAP_NET_ADMIN),
         cap_net_raw: creds.capabilities.has_effective(CAP_NET_RAW),
+        cap_sys_admin: creds.capabilities.has_effective(CAP_SYS_ADMIN),
+        cap_setuid: creds.capabilities.has_effective(CAP_SETUID),
+        cap_setgid: creds.capabilities.has_effective(CAP_SETGID),
     }
 }
 

@@ -24,11 +24,11 @@
 //! [`SocketTime`] and [`SocketOptionError`] here.
 
 use alloc::collections::VecDeque;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use bytes::Bytes;
 use core::convert::Infallible;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use helios_sync::{
     BYTE_CHANNEL_CAPACITY_BYTES, ByteReader, ByteWriter, ClosedPeer, RawMutex, TryRead, TryWrite,
     TryWriteSlice, byte_channel,
@@ -36,7 +36,17 @@ use helios_sync::{
 use spin::Mutex;
 use thiserror::Error;
 
-use crate::ReadinessEpoch;
+use crate::{FileDescriptor, OpenDescription, PassedDescriptor, ReadinessEpoch};
+
+/// Maximum number of file descriptors allowed in a single `SCM_RIGHTS`
+/// ancillary message (Linux `include/net/scm.h` `SCM_MAX_FD`).
+pub const SCM_MAX_FD: usize = 253;
+/// Maximum number of queued messages or stream ancillary marks per direction
+/// on an `AF_UNIX` socket pair, bounding kernel memory against floods.
+pub const MAX_UNIX_QUEUED_MESSAGES: usize = 512;
+/// Maximum total in-flight `SCM_RIGHTS` descriptors buffered in one direction
+/// of an `AF_UNIX` socket pair.
+pub const MAX_UNIX_INFLIGHT_FDS: usize = 1024;
 
 /// What a platform's network gives the socket objects: its endpoint
 /// handles, its address type, the per-socket limits its stack has, and
@@ -151,12 +161,22 @@ pub enum SocketFamily {
     Ipv6,
 }
 
-/// Whether a socket carries a byte stream, datagrams, or raw link frames.
+/// Whether a socket carries a byte stream, datagrams, raw link frames, or
+/// sequenced message-boundary packets (`SOCK_SEQPACKET`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SocketKind {
     Stream,
     Datagram,
     Raw,
+    SeqPacket,
+}
+
+impl SocketKind {
+    /// True for record-oriented socket types that preserve per-send message
+    /// boundaries and discard unread trailing bytes on short receives.
+    pub const fn is_packet_oriented(self) -> bool {
+        matches!(self, Self::Datagram | Self::SeqPacket)
+    }
 }
 
 /// The transport protocol an IP socket speaks.
@@ -456,7 +476,71 @@ pub enum UdpSocket<Net: SocketNetwork> {
     },
 }
 
-/// Error returned by [`Socket::recv_pair`].
+/// Peer or sender credentials for `AF_UNIX` (`struct ucred`,
+/// `include/uapi/linux/socket.h`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UnixCredentials {
+    pub pid: u32,
+    pub uid: u32,
+    pub gid: u32,
+}
+
+/// Ancillary data attached to one `AF_UNIX` socket-pair send or receive
+/// (`SCM_RIGHTS` and/or `SCM_CREDENTIALS`).
+#[derive(Clone)]
+pub struct UnixAncillary<File: Clone, Net: SocketNetwork, Data: Clone> {
+    pub rights: Vec<PassedDescriptor<File, Net, Data>>,
+    pub creds: Option<UnixCredentials>,
+}
+
+impl<File: Clone, Net: SocketNetwork, Data: Clone> Default for UnixAncillary<File, Net, Data> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<File: Clone, Net: SocketNetwork, Data: Clone> UnixAncillary<File, Net, Data> {
+    pub const fn new() -> Self {
+        Self {
+            rights: Vec::new(),
+            creds: None,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rights.is_empty() && self.creds.is_none()
+    }
+}
+
+/// Result of [`Socket::recv_pair_with_ancillary`].
+pub struct PairRecv<File: Clone, Net: SocketNetwork, Data: Clone> {
+    /// Payload bytes copied into the caller's buffer (truncated to `max_bytes`).
+    pub data: Bytes,
+    /// Full original message length prior to truncation (for `MSG_TRUNC`).
+    pub full_len: usize,
+    /// True when a record-oriented message (`Datagram` / `SeqPacket`) was
+    /// longer than `max_bytes` (`MSG_TRUNC`).
+    pub truncated: bool,
+    /// True when the peer closed without delivering a message (distinct from a
+    /// zero-length `Datagram` / `SeqPacket` message).
+    pub eof: bool,
+    /// Ancillary descriptors and/or credentials delivered with this read.
+    pub ancillary: UnixAncillary<File, Net, Data>,
+}
+
+impl<File: Clone, Net: SocketNetwork, Data: Clone> PairRecv<File, Net, Data> {
+    fn empty(eof: bool) -> Self {
+        Self {
+            data: Bytes::new(),
+            full_len: 0,
+            truncated: false,
+            eof,
+            ancillary: UnixAncillary::new(),
+        }
+    }
+}
+
+/// Error returned by [`Socket::recv_pair`] and [`Socket::recv_pair_with_ancillary`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PairRecvError {
     /// The socket is not a socket pair.
@@ -465,7 +549,7 @@ pub enum PairRecvError {
     WouldBlock,
 }
 
-/// Error returned by [`Socket::send_pair`].
+/// Error returned by [`Socket::send_pair`] and [`Socket::send_pair_with_ancillary`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PairSendError {
     /// The socket is not a socket pair.
@@ -474,22 +558,468 @@ pub enum PairSendError {
     WouldBlock,
     /// The peer end of the pair was closed.
     Closed,
-    /// A single datagram exceeded the pair's maximum message capacity.
+    /// A single datagram or seqpacket message exceeded the pair's maximum
+    /// message capacity.
     MessageTooLarge,
+    /// More than [`SCM_MAX_FD`] file descriptors were attached to one message.
+    TooManyRights,
 }
 
-enum SocketBody<Net: SocketNetwork> {
+/// An in-flight `Socket` stored inside an `AF_UNIX` receive queue.
+///
+/// Tracks `SharedSocket::inflight_count` so unreachable Unix-socket-in-Unix-socket
+/// reference cycles are detected and broken deterministically on drop without
+/// any global mutable state.
+struct InflightSocket<Net: SocketNetwork, File: Clone, Data: Clone> {
+    inner: Option<Arc<SharedSocket<Net, File, Data>>>,
+}
+
+impl<Net: SocketNetwork, File: Clone, Data: Clone> InflightSocket<Net, File, Data> {
+    fn new(socket: Socket<Net, File, Data>) -> Self {
+        let inner = Arc::clone(&socket.0);
+        inner.inflight_count.fetch_add(1, Ordering::AcqRel);
+        drop(socket);
+        Self { inner: Some(inner) }
+    }
+
+    fn as_arc(&self) -> Option<&Arc<SharedSocket<Net, File, Data>>> {
+        self.inner.as_ref()
+    }
+
+    fn clone_as_external(&self) -> Socket<Net, File, Data> {
+        let inner = self
+            .inner
+            .as_ref()
+            .expect("in-flight socket present while queued");
+        Socket(Arc::clone(inner))
+    }
+
+    fn into_external(mut self) -> Socket<Net, File, Data> {
+        let inner = self
+            .inner
+            .take()
+            .expect("in-flight socket present when received");
+        let prev = inner.inflight_count.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(prev > 0, "inflight socket count underflow");
+        Socket(inner)
+    }
+
+    fn disarm_take(&mut self) -> Option<Arc<SharedSocket<Net, File, Data>>> {
+        let inner = self.inner.take()?;
+        let prev = inner.inflight_count.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(prev > 0, "inflight socket count underflow");
+        Some(inner)
+    }
+}
+
+impl<Net: SocketNetwork, File: Clone, Data: Clone> Drop for InflightSocket<Net, File, Data> {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.take() {
+            let prev = inner.inflight_count.fetch_sub(1, Ordering::AcqRel);
+            debug_assert!(prev > 0, "inflight socket count underflow");
+            let remaining_inflight = prev - 1;
+            if remaining_inflight > 0
+                && Arc::strong_count(&inner).saturating_sub(1) == remaining_inflight
+            {
+                collect_unreachable_cycles(inner, 0);
+            }
+        }
+    }
+}
+
+enum InflightBody<File: Clone, Net: SocketNetwork, Data: Clone> {
+    Socket(InflightSocket<Net, File, Data>),
+    Other(FileDescriptor<File, Net, Data>),
+}
+
+struct InflightDescriptor<File: Clone, Net: SocketNetwork, Data: Clone> {
+    body: InflightBody<File, Net, Data>,
+    description: OpenDescription,
+}
+
+impl<File: Clone, Net: SocketNetwork, Data: Clone> InflightDescriptor<File, Net, Data> {
+    fn from_passed(passed: PassedDescriptor<File, Net, Data>) -> Self {
+        let body = match passed.descriptor {
+            FileDescriptor::Socket(sock) => InflightBody::Socket(InflightSocket::new(sock)),
+            other => InflightBody::Other(other),
+        };
+        Self {
+            body,
+            description: passed.description,
+        }
+    }
+
+    fn clone_as_passed(&self) -> PassedDescriptor<File, Net, Data> {
+        let descriptor = match &self.body {
+            InflightBody::Socket(sock) => FileDescriptor::Socket(sock.clone_as_external()),
+            InflightBody::Other(other) => other.clone(),
+        };
+        PassedDescriptor {
+            descriptor,
+            description: self.description.clone(),
+        }
+    }
+
+    fn into_passed(self) -> PassedDescriptor<File, Net, Data> {
+        let descriptor = match self.body {
+            InflightBody::Socket(sock) => FileDescriptor::Socket(sock.into_external()),
+            InflightBody::Other(other) => other,
+        };
+        PassedDescriptor {
+            descriptor,
+            description: self.description,
+        }
+    }
+
+    fn socket_arc(&self) -> Option<&Arc<SharedSocket<Net, File, Data>>> {
+        match &self.body {
+            InflightBody::Socket(sock) => sock.as_arc(),
+            InflightBody::Other(_) => None,
+        }
+    }
+
+    fn disarm_into(
+        mut self,
+        sockets: &mut Vec<Arc<SharedSocket<Net, File, Data>>>,
+        others: &mut Vec<FileDescriptor<File, Net, Data>>,
+    ) {
+        match &mut self.body {
+            InflightBody::Socket(sock) => {
+                if let Some(arc) = sock.disarm_take() {
+                    sockets.push(arc);
+                }
+            }
+            InflightBody::Other(_) => {
+                let InflightBody::Other(other) = self.body else {
+                    unreachable!();
+                };
+                others.push(other);
+            }
+        }
+    }
+}
+
+struct InflightAncillary<File: Clone, Net: SocketNetwork, Data: Clone> {
+    rights: Vec<InflightDescriptor<File, Net, Data>>,
+    creds: Option<UnixCredentials>,
+}
+
+impl<File: Clone, Net: SocketNetwork, Data: Clone> InflightAncillary<File, Net, Data> {
+    fn from_passed(ancillary: UnixAncillary<File, Net, Data>) -> Self {
+        Self {
+            rights: ancillary
+                .rights
+                .into_iter()
+                .map(InflightDescriptor::from_passed)
+                .collect(),
+            creds: ancillary.creds,
+        }
+    }
+
+    fn clone_as_passed(&self) -> UnixAncillary<File, Net, Data> {
+        UnixAncillary {
+            rights: self
+                .rights
+                .iter()
+                .map(InflightDescriptor::clone_as_passed)
+                .collect(),
+            creds: self.creds,
+        }
+    }
+
+    fn into_passed(self) -> UnixAncillary<File, Net, Data> {
+        UnixAncillary {
+            rights: self
+                .rights
+                .into_iter()
+                .map(InflightDescriptor::into_passed)
+                .collect(),
+            creds: self.creds,
+        }
+    }
+
+    fn disarm_into(
+        self,
+        sockets: &mut Vec<Arc<SharedSocket<Net, File, Data>>>,
+        others: &mut Vec<FileDescriptor<File, Net, Data>>,
+    ) {
+        for desc in self.rights {
+            desc.disarm_into(sockets, others);
+        }
+    }
+}
+
+struct PairRecord<File: Clone, Net: SocketNetwork, Data: Clone> {
+    byte_len: usize,
+    ancillary: InflightAncillary<File, Net, Data>,
+}
+
+struct StreamAncillaryMark<File: Clone, Net: SocketNetwork, Data: Clone> {
+    offset: u64,
+    len: usize,
+    ancillary: InflightAncillary<File, Net, Data>,
+}
+
+enum PairQueueKind<File: Clone, Net: SocketNetwork, Data: Clone> {
+    /// Record-oriented queue for `SocketKind::Datagram` and `SocketKind::SeqPacket`.
+    Records(VecDeque<PairRecord<File, Net, Data>>),
+    /// Byte-offset-aligned ancillary marks for `SocketKind::Stream`.
+    StreamMarks(VecDeque<StreamAncillaryMark<File, Net, Data>>),
+}
+
+struct PairQueue<File: Clone, Net: SocketNetwork, Data: Clone> {
+    kind: PairQueueKind<File, Net, Data>,
+    inflight_fds: usize,
+    generation: u64,
+}
+
+impl<File: Clone, Net: SocketNetwork, Data: Clone> PairQueue<File, Net, Data> {
+    fn new(kind: SocketKind) -> Self {
+        let queue_kind = if kind.is_packet_oriented() {
+            PairQueueKind::Records(VecDeque::new())
+        } else {
+            PairQueueKind::StreamMarks(VecDeque::new())
+        };
+        Self {
+            kind: queue_kind,
+            inflight_fds: 0,
+            generation: 0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        match &self.kind {
+            PairQueueKind::Records(records) => records.len(),
+            PairQueueKind::StreamMarks(marks) => marks.len(),
+        }
+    }
+
+    fn has_room(&self, new_fds: usize) -> bool {
+        self.len() < MAX_UNIX_QUEUED_MESSAGES
+            && self.inflight_fds.saturating_add(new_fds) <= MAX_UNIX_INFLIGHT_FDS
+    }
+
+    fn front_record_probe_len(&self) -> usize {
+        match &self.kind {
+            PairQueueKind::Records(records) => records.front().map_or(0, |rec| rec.byte_len.max(1)),
+            PairQueueKind::StreamMarks(_) => 0,
+        }
+    }
+
+    fn visit_inflight_sockets(&self, mut visit: impl FnMut(&Arc<SharedSocket<Net, File, Data>>)) {
+        match &self.kind {
+            PairQueueKind::Records(records) => {
+                for rec in records {
+                    for desc in &rec.ancillary.rights {
+                        if let Some(arc) = desc.socket_arc() {
+                            visit(arc);
+                        }
+                    }
+                }
+            }
+            PairQueueKind::StreamMarks(marks) => {
+                for mark in marks {
+                    for desc in &mark.ancillary.rights {
+                        if let Some(arc) = desc.socket_arc() {
+                            visit(arc);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn drain_for_gc(
+        &mut self,
+        sockets: &mut Vec<Arc<SharedSocket<Net, File, Data>>>,
+        others: &mut Vec<FileDescriptor<File, Net, Data>>,
+    ) {
+        self.inflight_fds = 0;
+        self.generation = self.generation.wrapping_add(1);
+        match &mut self.kind {
+            PairQueueKind::Records(records) => {
+                for rec in records.drain(..) {
+                    rec.ancillary.disarm_into(sockets, others);
+                }
+            }
+            PairQueueKind::StreamMarks(marks) => {
+                for mark in marks.drain(..) {
+                    mark.ancillary.disarm_into(sockets, others);
+                }
+            }
+        }
+    }
+}
+
+struct StreamCarry {
+    bytes: Bytes,
+    offset: u64,
+}
+
+impl StreamCarry {
+    const fn new() -> Self {
+        Self {
+            bytes: Bytes::new(),
+            offset: 0,
+        }
+    }
+}
+
+/// Deterministic, zero-global-state, SMP-safe cycle collector for closed
+/// `AF_UNIX` socket-in-socket reference cycles.
+///
+/// Only invoked when a dropping socket reference leaves `inflight_count > 0`
+/// and zero external references on the root (`Arc::strong_count` equals
+/// `inflight_count`). Performs local trial-deletion over the forward-reachable
+/// receive-queue graph without ever holding two queue locks simultaneously,
+/// re-verifies queue generations and strong counts against concurrent SMP
+/// activity, and drains provably unreachable queues iteratively.
+type SharedSocketArc<Net, File, Data> = Arc<SharedSocket<Net, File, Data>>;
+
+fn collect_unreachable_cycles<Net: SocketNetwork, File: Clone, Data: Clone>(
+    initial_root: SharedSocketArc<Net, File, Data>,
+    initial_dying_refs: usize,
+) {
+    let mut worklist: VecDeque<(SharedSocketArc<Net, File, Data>, usize)> = VecDeque::new();
+    worklist.push_back((initial_root, initial_dying_refs));
+
+    while let Some((root, dying_root_refs)) = worklist.pop_front() {
+        let mut nodes: Vec<SharedSocketArc<Net, File, Data>> = Vec::new();
+        let mut edges: Vec<Vec<usize>> = Vec::new();
+        let mut gens: Vec<u64> = Vec::new();
+        let mut in_r: Vec<usize> = Vec::new();
+
+        nodes.push(root);
+        edges.push(Vec::new());
+        gens.push(0);
+        in_r.push(0);
+
+        let mut scan = 0usize;
+        while scan < nodes.len() {
+            let mut targets: Vec<Arc<SharedSocket<Net, File, Data>>> = Vec::new();
+            let gen_val = match &nodes[scan].body {
+                SocketBody::Pair { read_queue, .. } => {
+                    let guard = read_queue.lock();
+                    guard.visit_inflight_sockets(|target| {
+                        targets.push(Arc::clone(target));
+                    });
+                    guard.generation
+                }
+                _ => 0,
+            };
+            gens[scan] = gen_val;
+            for target in targets {
+                let target_ptr = Arc::as_ptr(&target);
+                let idx = if let Some(pos) = nodes.iter().position(|n| Arc::as_ptr(n) == target_ptr)
+                {
+                    pos
+                } else {
+                    let pos = nodes.len();
+                    nodes.push(target);
+                    edges.push(Vec::new());
+                    gens.push(0);
+                    in_r.push(0);
+                    pos
+                };
+                edges[scan].push(idx);
+                in_r[idx] += 1;
+            }
+            scan += 1;
+        }
+
+        let n = nodes.len();
+        let mut live = alloc::vec![false; n];
+        let mut live_queue: VecDeque<usize> = VecDeque::new();
+        let mut mutated_concurrently = false;
+
+        for i in 0..n {
+            let local_refs = 1 + if i == 0 { dying_root_refs } else { 0 };
+            let strong = Arc::strong_count(&nodes[i]);
+            let Some(outside) = strong.checked_sub(local_refs + in_r[i]) else {
+                mutated_concurrently = true;
+                break;
+            };
+            if outside > 0 {
+                live[i] = true;
+                live_queue.push_back(i);
+            }
+        }
+        if mutated_concurrently {
+            continue;
+        }
+
+        while let Some(u) = live_queue.pop_front() {
+            for &v in &edges[u] {
+                if !live[v] {
+                    live[v] = true;
+                    live_queue.push_back(v);
+                }
+            }
+        }
+
+        let dead_indices: Vec<usize> = (0..n).filter(|&i| !live[i]).collect();
+        if dead_indices.is_empty() {
+            continue;
+        }
+
+        // Re-verify generations and strong counts on dead nodes so a concurrent
+        // SMP mutation between scanning and draining aborts safely.
+        let mut verified = true;
+        for &i in &dead_indices {
+            let local_refs = 1 + if i == 0 { dying_root_refs } else { 0 };
+            let gen_ok = match &nodes[i].body {
+                SocketBody::Pair { read_queue, .. } => read_queue.lock().generation == gens[i],
+                _ => true,
+            };
+            if !gen_ok || Arc::strong_count(&nodes[i]) != local_refs + in_r[i] {
+                verified = false;
+                break;
+            }
+        }
+        if !verified {
+            continue;
+        }
+
+        let mut drained_sockets: Vec<Arc<SharedSocket<Net, File, Data>>> = Vec::new();
+        let mut drained_others: Vec<FileDescriptor<File, Net, Data>> = Vec::new();
+        for &i in &dead_indices {
+            if let SocketBody::Pair { read_queue, .. } = &nodes[i].body {
+                read_queue
+                    .lock()
+                    .drain_for_gc(&mut drained_sockets, &mut drained_others);
+            }
+        }
+        drop(drained_others);
+        drop(nodes);
+
+        // If any live downstream socket lost its last external ref concurrently
+        // while we drained dead queues, sweep it iteratively without recursion.
+        for sock in drained_sockets {
+            let inflight = sock.inflight_count.load(Ordering::Acquire);
+            if inflight > 0 && Arc::strong_count(&sock).saturating_sub(1) == inflight {
+                worklist.push_back((sock, 0));
+            }
+        }
+    }
+}
+
+enum SocketBody<Net: SocketNetwork, File: Clone, Data: Clone> {
     Tcp(Mutex<TcpSocket<Net>>),
     Udp(Mutex<UdpSocket<Net>>),
     Pair {
         reader: ByteReader,
         writer: ByteWriter,
-        carry: Mutex<Bytes>,
+        carry: Mutex<StreamCarry>,
         recv_lock: RawMutex,
-        /// Preserves per-send message lengths for `SocketKind::Datagram` pairs;
-        /// `None` for byte-stream (`SocketKind::Stream`) pairs.
-        read_datagram_lens: Option<Arc<Mutex<VecDeque<usize>>>>,
-        write_datagram_lens: Option<Arc<Mutex<VecDeque<usize>>>>,
+        /// Per-direction receive queue strongly owned only by this end so
+        /// sending one end over itself does not create a peer-queue cycle.
+        read_queue: Arc<Mutex<PairQueue<File, Net, Data>>>,
+        /// Weak handle to the peer end's `read_queue`; upgrades fail with
+        /// `PairSendError::Closed` once the peer end drops.
+        write_queue: Weak<Mutex<PairQueue<File, Net, Data>>>,
+        local_passcred: Arc<AtomicBool>,
+        peer_passcred: Arc<AtomicBool>,
+        peer_credentials: UnixCredentials,
         options: Mutex<SocketOptions>,
     },
     Netlink(Mutex<NetlinkSocket>),
@@ -506,7 +1036,7 @@ enum SocketBody<Net: SocketNetwork> {
     },
 }
 
-struct SharedSocket<Net: SocketNetwork> {
+struct SharedSocket<Net: SocketNetwork, File: Clone, Data: Clone> {
     kind: SocketKind,
     protocol: Option<TransportProtocol>,
     nonblocking: AtomicBool,
@@ -515,14 +1045,17 @@ struct SharedSocket<Net: SocketNetwork> {
     shutdown_write: AtomicBool,
     read_edge_epoch: AtomicU64,
     write_edge_epoch: AtomicU64,
-    body: SocketBody<Net>,
+    /// Number of `InflightSocket` references currently holding this socket
+    /// inside `AF_UNIX` receive queues.
+    inflight_count: AtomicUsize,
+    body: SocketBody<Net, File, Data>,
 }
 
-impl<Net: SocketNetwork> SharedSocket<Net> {
+impl<Net: SocketNetwork, File: Clone, Data: Clone> SharedSocket<Net, File, Data> {
     fn new(
         kind: SocketKind,
         protocol: Option<TransportProtocol>,
-        body: SocketBody<Net>,
+        body: SocketBody<Net, File, Data>,
     ) -> Arc<Self> {
         Arc::new(Self {
             kind,
@@ -533,6 +1066,7 @@ impl<Net: SocketNetwork> SharedSocket<Net> {
             shutdown_write: AtomicBool::new(false),
             read_edge_epoch: AtomicU64::new(0),
             write_edge_epoch: AtomicU64::new(0),
+            inflight_count: AtomicUsize::new(0),
             body,
         })
     }
@@ -547,23 +1081,54 @@ impl<Net: SocketNetwork> SharedSocket<Net> {
 ///
 /// - **Lock-free**: immutable metadata, channel-end clones, and atomic status
 ///   words (`same_description`, `kind`, `protocol`, `is_tcp`, `is_udp`,
-///   `is_pair`, `pair_ends`, `pair_writer`, `is_nonblocking`,
-///   `set_nonblocking`, `take_pending_error`, `set_pending_error`,
-///   `is_shutdown_read`, `mark_shutdown_read`, `is_shutdown_write`,
-///   `mark_shutdown_write`).
+///   `is_pair`, `pair_ends`, `pair_writer`, `pair_peer_credentials`,
+///   `pair_should_attach_creds`, `is_nonblocking`, `set_nonblocking`,
+///   `take_pending_error`, `set_pending_error`, `is_shutdown_read`,
+///   `mark_shutdown_read`, `is_shutdown_write`, `mark_shutdown_write`).
 /// - **Synchronous `spin::Mutex`** (short critical section, never held across
-///   `.await`): state and option reads/transitions (`tcp_state`, `udp_state`,
-///   `with_tcp_mut`, `with_udp_mut`, `options`, `set_flag`, `set_size`,
-///   `set_time`, `handle`, `family`, `pair_read_probe`, and `carry` updates).
-/// - **Async [`helios_sync::RawMutex`]**: `recv_pair` serializes concurrent
-///   socket-pair readers across duplicates (`try_lock` when non-blocking,
-///   `lock().await` when blocking) and acquires the `carry` spin lock only
+///   `.await`, never nesting two queue locks): state and option reads/transitions
+///   (`tcp_state`, `udp_state`, `with_tcp_mut`, `with_udp_mut`, `options`,
+///   `set_flag`, `set_size`, `set_time`, `handle`, `family`, `pair_read_probe`,
+///   `pair_queue`, and `carry` updates).
+/// - **Async [`helios_sync::RawMutex`]**: `recv_pair` / `recv_pair_with_ancillary`
+///   serialize concurrent socket-pair readers across duplicates (`try_lock` when
+///   non-blocking, `lock().await` when blocking) and acquire spin locks only
 ///   synchronously before and after `.await`.
-pub struct Socket<Net: SocketNetwork>(Arc<SharedSocket<Net>>);
+pub struct Socket<Net: SocketNetwork, File: Clone = Infallible, Data: Clone = u64>(
+    Arc<SharedSocket<Net, File, Data>>,
+);
 
-impl<Net: SocketNetwork> Clone for Socket<Net> {
+// SAFETY: `Socket` owns an `Arc<SharedSocket<Net, File, Data>>`. Every field
+// of `SharedSocket` is `Send + Sync` when `Net: SocketNetwork`,
+// `File: Clone + Send + Sync`, and `Data: Clone + Send + Sync`: all mutable
+// state is synchronized behind `spin::Mutex`, `helios_sync::RawMutex`, or
+// atomics, and every handle type on `SocketNetwork` is `Send + Sync + 'static`.
+// Providing explicit `Send`/`Sync` impls breaks the coinductive auto-trait
+// cycle between `Socket` and `FileDescriptor::Socket` in `SCM_RIGHTS` queues.
+unsafe impl<Net: SocketNetwork, File: Clone + Send + Sync, Data: Clone + Send + Sync> Send
+    for Socket<Net, File, Data>
+{
+}
+
+// SAFETY: See the `Send` impl above; shared references to `Socket` only access
+// immutable metadata, atomics, or synchronized interior state.
+unsafe impl<Net: SocketNetwork, File: Clone + Send + Sync, Data: Clone + Send + Sync> Sync
+    for Socket<Net, File, Data>
+{
+}
+
+impl<Net: SocketNetwork, File: Clone, Data: Clone> Clone for Socket<Net, File, Data> {
     fn clone(&self) -> Self {
         Self(Arc::clone(&self.0))
+    }
+}
+
+impl<Net: SocketNetwork, File: Clone, Data: Clone> Drop for Socket<Net, File, Data> {
+    fn drop(&mut self) {
+        let inflight = self.0.inflight_count.load(Ordering::Acquire);
+        if inflight > 0 && Arc::strong_count(&self.0).saturating_sub(1) == inflight {
+            collect_unreachable_cycles(Arc::clone(&self.0), 1);
+        }
     }
 }
 
@@ -649,17 +1214,20 @@ where
     }
 }
 
-fn take_or_peek_carry(carry: &mut Bytes, max_bytes: usize, peek: bool) -> Bytes {
+fn take_or_peek_carry(carry: &mut StreamCarry, max_bytes: usize, peek: bool) -> Bytes {
     if peek {
-        carry.slice(..carry.len().min(max_bytes))
-    } else if carry.len() <= max_bytes {
-        core::mem::take(carry)
+        carry.bytes.slice(..carry.bytes.len().min(max_bytes))
+    } else if carry.bytes.len() <= max_bytes {
+        let len = carry.bytes.len();
+        carry.offset = carry.offset.wrapping_add(len as u64);
+        core::mem::take(&mut carry.bytes)
     } else {
-        carry.split_to(max_bytes)
+        carry.offset = carry.offset.wrapping_add(max_bytes as u64);
+        carry.bytes.split_to(max_bytes)
     }
 }
 
-impl<Net: SocketNetwork> Socket<Net> {
+impl<Net: SocketNetwork, File: Clone, Data: Clone> Socket<Net, File, Data> {
     /// A TCP socket with no endpoint yet.
     pub fn tcp(family: SocketFamily) -> Self {
         Self::from_tcp(TcpSocket::Unconnected {
@@ -733,41 +1301,61 @@ impl<Net: SocketNetwork> Socket<Net> {
         }
     }
 
-    /// Two connected ends of a socket pair.
+    /// Two connected ends of a socket pair with default zero credentials.
     pub fn pair(kind: SocketKind) -> (Self, Self) {
+        Self::pair_with_credentials(kind, UnixCredentials::default())
+    }
+
+    /// Two connected ends of an `AF_UNIX` socket pair, recording the creator's
+    /// credentials for `SO_PEERCRED` (`net/unix/af_unix.c:unix_socketpair`).
+    pub fn pair_with_credentials(kind: SocketKind, creds: UnixCredentials) -> (Self, Self) {
         let (left_writer, right_reader) = byte_channel();
         let (right_writer, left_reader) = byte_channel();
-        let left_to_right_lens =
-            matches!(kind, SocketKind::Datagram).then(|| Arc::new(Mutex::new(VecDeque::new())));
-        let right_to_left_lens =
-            matches!(kind, SocketKind::Datagram).then(|| Arc::new(Mutex::new(VecDeque::new())));
-        let end = |reader, writer, read_datagram_lens, write_datagram_lens| {
+        let left_read_queue = Arc::new(Mutex::new(PairQueue::new(kind)));
+        let right_read_queue = Arc::new(Mutex::new(PairQueue::new(kind)));
+        let left_passcred = Arc::new(AtomicBool::new(false));
+        let right_passcred = Arc::new(AtomicBool::new(false));
+        let end = |reader,
+                   writer,
+                   read_queue: Arc<Mutex<PairQueue<File, Net, Data>>>,
+                   write_queue: Weak<Mutex<PairQueue<File, Net, Data>>>,
+                   local_passcred: Arc<AtomicBool>,
+                   peer_passcred: Arc<AtomicBool>| {
             Self(SharedSocket::new(
                 kind,
                 None,
                 SocketBody::Pair {
                     reader,
                     writer,
-                    carry: Mutex::new(Bytes::new()),
+                    carry: Mutex::new(StreamCarry::new()),
                     recv_lock: RawMutex::new(),
-                    read_datagram_lens,
-                    write_datagram_lens,
+                    read_queue,
+                    write_queue,
+                    local_passcred,
+                    peer_passcred,
+                    peer_credentials: creds,
                     options: Mutex::new(SocketOptions::for_network::<Net>()),
                 },
             ))
         };
+        let left_write_queue = Arc::downgrade(&right_read_queue);
+        let right_write_queue = Arc::downgrade(&left_read_queue);
         (
             end(
                 left_reader,
                 left_writer,
-                right_to_left_lens.clone(),
-                left_to_right_lens.clone(),
+                left_read_queue,
+                left_write_queue,
+                Arc::clone(&left_passcred),
+                Arc::clone(&right_passcred),
             ),
             end(
                 right_reader,
                 right_writer,
-                left_to_right_lens,
-                right_to_left_lens,
+                right_read_queue,
+                right_write_queue,
+                right_passcred,
+                left_passcred,
             ),
         )
     }
@@ -1089,97 +1677,309 @@ impl<Net: SocketNetwork> Socket<Net> {
     }
 
     /// Synchronous probe of a socket pair's reader and currently buffered
-    /// `carry` byte count.
+    /// `carry` byte count (or queued packet indicator for `Datagram` /
+    /// `SeqPacket` pairs, including zero-length messages).
     pub fn pair_read_probe(&self) -> Option<(ByteReader, usize)> {
         match &self.0.body {
-            SocketBody::Pair { reader, carry, .. } => Some((reader.clone(), carry.lock().len())),
+            SocketBody::Pair {
+                reader,
+                carry,
+                read_queue,
+                ..
+            } => {
+                let buffered = if self.0.kind.is_packet_oriented() {
+                    read_queue.lock().front_record_probe_len()
+                } else {
+                    carry.lock().bytes.len()
+                };
+                Some((reader.clone(), buffered))
+            }
             _ => None,
         }
     }
 
-    /// Sends bytes to the peer end of a socket pair, preserving per-send
-    /// message boundaries on `SocketKind::Datagram` pairs.
+    /// Peer credentials recorded when this `AF_UNIX` pair was created
+    /// (`SO_PEERCRED`), or `None` if this is not a connected `AF_UNIX` pair.
+    pub fn pair_peer_credentials(&self) -> Option<UnixCredentials> {
+        match &self.0.body {
+            SocketBody::Pair {
+                peer_credentials, ..
+            } => Some(*peer_credentials),
+            _ => None,
+        }
+    }
+
+    /// Whether sending on this `AF_UNIX` pair should implicitly attach the
+    /// sender's credentials (because either end has `SO_PASSCRED` enabled,
+    /// matching Linux `net/unix/af_unix.c:maybe_add_creds`).
+    pub fn pair_should_attach_creds(&self) -> bool {
+        match &self.0.body {
+            SocketBody::Pair {
+                local_passcred,
+                peer_passcred,
+                ..
+            } => local_passcred.load(Ordering::Acquire) || peer_passcred.load(Ordering::Acquire),
+            _ => false,
+        }
+    }
+
+    /// True if the next unread byte of a `SocketKind::Stream` pair begins an
+    /// ancillary-data mark (used by `MSG_WAITALL` to stop before merging across
+    /// an ancillary boundary).
+    pub fn pair_next_has_ancillary(&self) -> bool {
+        let SocketBody::Pair {
+            carry, read_queue, ..
+        } = &self.0.body
+        else {
+            return false;
+        };
+        if self.0.kind.is_packet_oriented() {
+            return true;
+        }
+        let carry_guard = carry.lock();
+        let queue_guard = read_queue.lock();
+        let PairQueueKind::StreamMarks(marks) = &queue_guard.kind else {
+            return false;
+        };
+        let Some(front) = marks.front() else {
+            return false;
+        };
+        if carry_guard.bytes.is_empty() {
+            true
+        } else {
+            front.offset == carry_guard.offset
+        }
+    }
+
+    /// True when the write direction of a socket pair can accept at least one
+    /// message (both byte channel and bounded ancillary queue have room), or
+    /// when the peer has closed.
+    pub fn pair_is_writable(&self) -> bool {
+        let SocketBody::Pair {
+            writer,
+            write_queue,
+            ..
+        } = &self.0.body
+        else {
+            return false;
+        };
+        if writer.is_reader_closed() {
+            return true;
+        }
+        let Some(queue) = write_queue.upgrade() else {
+            return true;
+        };
+        writer.is_writable() && queue.lock().has_room(0)
+    }
+
+    /// Sends bytes to the peer end of a socket pair without ancillary data,
+    /// preserving per-send message boundaries on `Datagram` and `SeqPacket`.
     pub async fn send_pair(
         &self,
         data: Vec<u8>,
         nonblocking: bool,
     ) -> Result<usize, PairSendError> {
+        self.send_pair_with_ancillary(data, UnixAncillary::new(), nonblocking)
+            .await
+    }
+
+    /// Sends bytes and optional `AF_UNIX` ancillary data (`SCM_RIGHTS` and/or
+    /// `SCM_CREDENTIALS`) to the peer end of a socket pair.
+    pub async fn send_pair_with_ancillary(
+        &self,
+        data: Vec<u8>,
+        ancillary: UnixAncillary<File, Net, Data>,
+        nonblocking: bool,
+    ) -> Result<usize, PairSendError> {
         let SocketBody::Pair {
             writer,
-            write_datagram_lens,
+            write_queue,
             ..
         } = &self.0.body
         else {
             return Err(PairSendError::NotPair);
         };
-        let len = data.len();
-        if len == 0 {
-            return if writer.is_reader_closed() {
-                Err(PairSendError::Closed)
-            } else {
-                Ok(0)
-            };
+        if ancillary.rights.len() > SCM_MAX_FD {
+            return Err(PairSendError::TooManyRights);
         }
+        let len = data.len();
+        let new_fds = ancillary.rights.len();
 
-        let Some(lens) = write_datagram_lens else {
-            if nonblocking {
-                return match writer.try_write_slice(&data) {
-                    TryWriteSlice::Written(n) => Ok(n),
-                    TryWriteSlice::Full => Err(PairSendError::WouldBlock),
-                    TryWriteSlice::Closed => Err(PairSendError::Closed),
+        if !self.0.kind.is_packet_oriented() {
+            // Linux `net/unix/af_unix.c:unix_stream_sendmsg`: zero-byte stream
+            // send queues neither bytes nor ancillary data.
+            if len == 0 {
+                return if writer.is_reader_closed() || write_queue.strong_count() == 0 {
+                    Err(PairSendError::Closed)
+                } else {
+                    Ok(0)
                 };
             }
-            return match writer.write_slice(&data).await {
-                Ok(()) => Ok(len),
-                Err(ClosedPeer) => Err(PairSendError::Closed),
-            };
-        };
+            if ancillary.is_empty() {
+                if nonblocking {
+                    return match writer.try_write_slice(&data) {
+                        TryWriteSlice::Written(n) => Ok(n),
+                        TryWriteSlice::Full => Err(PairSendError::WouldBlock),
+                        TryWriteSlice::Closed => Err(PairSendError::Closed),
+                    };
+                }
+                return match writer.write_slice(&data).await {
+                    Ok(()) => Ok(len),
+                    Err(ClosedPeer) => Err(PairSendError::Closed),
+                };
+            }
 
+            let Some(queue) = write_queue.upgrade() else {
+                return Err(PairSendError::Closed);
+            };
+            let mut pending_ancillary = Some(ancillary);
+            let first_written = loop {
+                let mut wait = writer.wait_state();
+                let outcome = {
+                    let mut guard = queue.lock();
+                    if writer.is_reader_closed() {
+                        Err(PairSendError::Closed)
+                    } else if !guard.has_room(new_fds) {
+                        Err(PairSendError::WouldBlock)
+                    } else {
+                        match writer.try_write_slice_with_offset(&data) {
+                            (TryWriteSlice::Written(n), start_offset) => {
+                                let anc = pending_ancillary
+                                    .take()
+                                    .expect("ancillary present once for first chunk");
+                                let inflight = InflightAncillary::from_passed(anc);
+                                if let PairQueueKind::StreamMarks(marks) = &mut guard.kind {
+                                    marks.push_back(StreamAncillaryMark {
+                                        offset: start_offset,
+                                        len: n,
+                                        ancillary: inflight,
+                                    });
+                                    guard.inflight_fds += new_fds;
+                                    guard.generation = guard.generation.wrapping_add(1);
+                                }
+                                Ok(n)
+                            }
+                            (TryWriteSlice::Closed, _) => Err(PairSendError::Closed),
+                            (TryWriteSlice::Full, _) => Err(PairSendError::WouldBlock),
+                        }
+                    }
+                };
+                match outcome {
+                    Ok(n) => break n,
+                    Err(PairSendError::WouldBlock) if !nonblocking => {
+                        core::future::poll_fn(|cx| writer.poll_changed(cx, &mut wait)).await;
+                    }
+                    Err(err) => return Err(err),
+                }
+            };
+            if first_written < len && !nonblocking {
+                return match writer.write_slice(&data[first_written..]).await {
+                    Ok(()) => Ok(len),
+                    Err(ClosedPeer) => Ok(first_written),
+                };
+            }
+            return Ok(first_written);
+        }
+
+        // Record-oriented (`SocketKind::Datagram` / `SocketKind::SeqPacket`).
         if len > BYTE_CHANNEL_CAPACITY_BYTES {
             return Err(PairSendError::MessageTooLarge);
         }
+        let Some(queue) = write_queue.upgrade() else {
+            return Err(PairSendError::Closed);
+        };
         let mut bytes = Bytes::from(data);
+        let mut pending_ancillary = Some(ancillary);
         loop {
             let mut wait = writer.wait_state();
             let retry = {
-                let mut lens_guard = lens.lock();
-                match writer.try_write(bytes) {
-                    TryWrite::Written => {
-                        lens_guard.push_back(len);
-                        return Ok(len);
+                let mut guard = queue.lock();
+                if writer.is_reader_closed() {
+                    return Err(PairSendError::Closed);
+                }
+                if !guard.has_room(new_fds) {
+                    Some(bytes)
+                } else if len == 0 {
+                    let anc = pending_ancillary
+                        .take()
+                        .expect("ancillary present once for zero-length record");
+                    let inflight = InflightAncillary::from_passed(anc);
+                    if let PairQueueKind::Records(records) = &mut guard.kind {
+                        records.push_back(PairRecord {
+                            byte_len: 0,
+                            ancillary: inflight,
+                        });
+                        guard.inflight_fds += new_fds;
+                        guard.generation = guard.generation.wrapping_add(1);
                     }
-                    TryWrite::Closed => return Err(PairSendError::Closed),
-                    TryWrite::Full(returned) => returned,
+                    drop(guard);
+                    writer.notify_readable();
+                    return Ok(0);
+                } else {
+                    match writer.try_write(bytes) {
+                        TryWrite::Written => {
+                            let anc = pending_ancillary
+                                .take()
+                                .expect("ancillary present once for record");
+                            let inflight = InflightAncillary::from_passed(anc);
+                            if let PairQueueKind::Records(records) = &mut guard.kind {
+                                records.push_back(PairRecord {
+                                    byte_len: len,
+                                    ancillary: inflight,
+                                });
+                                guard.inflight_fds += new_fds;
+                                guard.generation = guard.generation.wrapping_add(1);
+                            }
+                            return Ok(len);
+                        }
+                        TryWrite::Closed => return Err(PairSendError::Closed),
+                        TryWrite::Full(returned) => Some(returned),
+                    }
                 }
             };
             if nonblocking {
                 return Err(PairSendError::WouldBlock);
             }
-            bytes = retry;
+            bytes = retry.expect("retry bytes present on full queue");
             core::future::poll_fn(|cx| writer.poll_changed(cx, &mut wait)).await;
         }
     }
 
-    /// Receives up to `max_bytes` from a socket pair, consuming or peeking
-    /// shared `carry` leftovers across all duplicate descriptors.
+    /// Receives up to `max_bytes` from a socket pair, discarding any attached
+    /// ancillary data (used by `read`/`recvfrom`/WASIX callers).
     pub async fn recv_pair(
         &self,
         max_bytes: usize,
         nonblocking: bool,
         peek: bool,
     ) -> Result<Bytes, PairRecvError> {
+        self.recv_pair_with_ancillary(max_bytes, nonblocking, peek)
+            .await
+            .map(|recv| recv.data)
+    }
+
+    /// Receives up to `max_bytes` and any attached `AF_UNIX` ancillary data
+    /// from a socket pair, preserving message boundaries on `Datagram` /
+    /// `SeqPacket` and ancillary boundaries on `Stream`.
+    pub async fn recv_pair_with_ancillary(
+        &self,
+        max_bytes: usize,
+        nonblocking: bool,
+        peek: bool,
+    ) -> Result<PairRecv<File, Net, Data>, PairRecvError> {
         let SocketBody::Pair {
             reader,
             carry,
             recv_lock,
-            read_datagram_lens,
+            read_queue,
             ..
         } = &self.0.body
         else {
             return Err(PairRecvError::NotPair);
         };
-        if max_bytes == 0 {
-            return Ok(Bytes::new());
+
+        if !self.0.kind.is_packet_oriented() && max_bytes == 0 {
+            return Ok(PairRecv::empty(false));
         }
 
         let _guard = if nonblocking {
@@ -1191,27 +1991,77 @@ impl<Net: SocketNetwork> Socket<Net> {
             recv_lock.lock().await
         };
 
-        {
-            let mut carry_guard = carry.lock();
-            if !carry_guard.is_empty() {
-                return Ok(take_or_peek_carry(&mut carry_guard, max_bytes, peek));
-            }
-        }
-
-        if let Some(lens) = read_datagram_lens {
+        if self.0.kind.is_packet_oriented() {
             loop {
                 let mut wait = reader.wait_state();
-                if let Some(msg_len) = lens.lock().pop_front() {
-                    let bytes = match reader.try_read_limit(msg_len) {
-                        TryRead::Ready(bytes) => bytes,
-                        TryRead::Eof | TryRead::Pending => Bytes::new(),
+                let mut should_notify_writable = false;
+                let maybe_result = {
+                    let mut guard = read_queue.lock();
+                    let PairQueue {
+                        kind,
+                        inflight_fds,
+                        generation,
+                    } = &mut *guard;
+                    let PairQueueKind::Records(records) = kind else {
+                        unreachable!("packet-oriented pair always uses Records queue");
                     };
-                    let mut carry_guard = carry.lock();
-                    *carry_guard = bytes;
-                    return Ok(take_or_peek_carry(&mut carry_guard, max_bytes, peek));
+                    if peek {
+                        records.front().map(|rec| {
+                            let take = max_bytes.min(rec.byte_len);
+                            let data = if take == 0 {
+                                Bytes::new()
+                            } else {
+                                match reader.try_peek_limit(take) {
+                                    TryRead::Ready(bytes) => bytes,
+                                    TryRead::Eof | TryRead::Pending => Bytes::new(),
+                                }
+                            };
+                            PairRecv {
+                                data,
+                                full_len: rec.byte_len,
+                                truncated: rec.byte_len > max_bytes,
+                                eof: false,
+                                ancillary: rec.ancillary.clone_as_passed(),
+                            }
+                        })
+                    } else if let Some(rec) = records.pop_front() {
+                        let fd_count = rec.ancillary.rights.len();
+                        *inflight_fds = inflight_fds.saturating_sub(fd_count);
+                        *generation = generation.wrapping_add(1);
+                        let full_data = if rec.byte_len == 0 {
+                            Bytes::new()
+                        } else {
+                            match reader.try_read_limit(rec.byte_len) {
+                                TryRead::Ready(bytes) => bytes,
+                                TryRead::Eof | TryRead::Pending => Bytes::new(),
+                            }
+                        };
+                        should_notify_writable = true;
+                        let take = max_bytes.min(full_data.len());
+                        let data = if take < full_data.len() {
+                            full_data.slice(..take)
+                        } else {
+                            full_data
+                        };
+                        Some(PairRecv {
+                            data,
+                            full_len: rec.byte_len,
+                            truncated: rec.byte_len > max_bytes,
+                            eof: false,
+                            ancillary: rec.ancillary.into_passed(),
+                        })
+                    } else {
+                        None
+                    }
+                };
+                if should_notify_writable {
+                    reader.notify_writable();
+                }
+                if let Some(result) = maybe_result {
+                    return Ok(result);
                 }
                 if reader.is_writer_closed() || reader.is_reader_closed() {
-                    return Ok(Bytes::new());
+                    return Ok(PairRecv::empty(true));
                 }
                 if nonblocking {
                     return Err(PairRecvError::WouldBlock);
@@ -1220,22 +2070,110 @@ impl<Net: SocketNetwork> Socket<Net> {
             }
         }
 
-        if nonblocking {
-            return match reader.try_read() {
-                TryRead::Ready(bytes) => {
-                    let mut carry_guard = carry.lock();
-                    *carry_guard = bytes;
-                    Ok(take_or_peek_carry(&mut carry_guard, max_bytes, peek))
+        // Byte-stream (`SocketKind::Stream`): fill shared `carry` if empty.
+        let need_fill = carry.lock().bytes.is_empty();
+        if need_fill {
+            loop {
+                let mut wait = reader.wait_state();
+                match reader.try_read_with_offset() {
+                    (TryRead::Ready(bytes), offset) => {
+                        let mut carry_guard = carry.lock();
+                        carry_guard.bytes = bytes;
+                        carry_guard.offset = offset;
+                        break;
+                    }
+                    (TryRead::Eof, _) => return Ok(PairRecv::empty(true)),
+                    (TryRead::Pending, _) => {
+                        if nonblocking {
+                            return Err(PairRecvError::WouldBlock);
+                        }
+                        core::future::poll_fn(|cx| reader.poll_changed(cx, &mut wait)).await;
+                    }
                 }
-                TryRead::Eof => Ok(Bytes::new()),
-                TryRead::Pending => Err(PairRecvError::WouldBlock),
-            };
+            }
         }
 
-        let bytes = reader.read().await.unwrap_or_default();
-        let mut carry_guard = carry.lock();
-        *carry_guard = bytes;
-        Ok(take_or_peek_carry(&mut carry_guard, max_bytes, peek))
+        let mut notify_writable = false;
+        let result = {
+            let mut carry_guard = carry.lock();
+            let carry_start = carry_guard.offset;
+            let carry_end = carry_start.wrapping_add(carry_guard.bytes.len() as u64);
+            let mut queue_guard = read_queue.lock();
+            let PairQueue {
+                kind,
+                inflight_fds,
+                generation,
+            } = &mut *queue_guard;
+            let PairQueueKind::StreamMarks(marks) = kind else {
+                unreachable!("stream pair always uses StreamMarks queue");
+            };
+            while marks.front().is_some_and(|mark| mark.offset < carry_start) {
+                if let Some(stale) = marks.pop_front() {
+                    *inflight_fds = inflight_fds.saturating_sub(stale.ancillary.rights.len());
+                    *generation = generation.wrapping_add(1);
+                    notify_writable = true;
+                }
+            }
+            if let Some(front) = marks.front() {
+                if front.offset == carry_start {
+                    let limit = max_bytes.min(front.len).min(carry_guard.bytes.len());
+                    let data = take_or_peek_carry(&mut carry_guard, limit, peek);
+                    let ancillary = if peek {
+                        front.ancillary.clone_as_passed()
+                    } else {
+                        let popped = marks.pop_front().expect("front mark present");
+                        *inflight_fds = inflight_fds.saturating_sub(popped.ancillary.rights.len());
+                        *generation = generation.wrapping_add(1);
+                        notify_writable = true;
+                        popped.ancillary.into_passed()
+                    };
+                    let len = data.len();
+                    PairRecv {
+                        data,
+                        full_len: len,
+                        truncated: false,
+                        eof: false,
+                        ancillary,
+                    }
+                } else if front.offset < carry_end {
+                    let prefix_len = (front.offset - carry_start) as usize;
+                    let limit = max_bytes.min(prefix_len);
+                    let data = take_or_peek_carry(&mut carry_guard, limit, peek);
+                    let len = data.len();
+                    PairRecv {
+                        data,
+                        full_len: len,
+                        truncated: false,
+                        eof: false,
+                        ancillary: UnixAncillary::new(),
+                    }
+                } else {
+                    let data = take_or_peek_carry(&mut carry_guard, max_bytes, peek);
+                    let len = data.len();
+                    PairRecv {
+                        data,
+                        full_len: len,
+                        truncated: false,
+                        eof: false,
+                        ancillary: UnixAncillary::new(),
+                    }
+                }
+            } else {
+                let data = take_or_peek_carry(&mut carry_guard, max_bytes, peek);
+                let len = data.len();
+                PairRecv {
+                    data,
+                    full_len: len,
+                    truncated: false,
+                    eof: false,
+                    ancillary: UnixAncillary::new(),
+                }
+            }
+        };
+        if notify_writable {
+            reader.notify_writable();
+        }
+        Ok(result)
     }
 
     pub fn options(&self) -> SocketOptions {
@@ -1325,6 +2263,11 @@ impl<Net: SocketNetwork> Socket<Net> {
             return Err(SocketOptionError::Unsupported);
         }
         self.with_options_mut(|options| options.set_flag(flag, value));
+        if flag == SocketFlag::PassCred
+            && let SocketBody::Pair { local_passcred, .. } = &self.0.body
+        {
+            local_passcred.store(value, Ordering::Release);
+        }
         Ok(())
     }
 
@@ -1435,6 +2378,7 @@ pub enum SocketFlag {
     Listening,
     KeepAlive,
     OobInline,
+    PassCred,
 }
 
 impl SocketFlag {
@@ -1599,7 +2543,7 @@ mod tests {
     fn the_endpoint_is_retired_when_the_last_duplicate_drops() {
         let closes = Arc::new(AtomicUsize::new(0));
         let network = CountingNetwork(closes.clone());
-        let socket = Socket::from_tcp(TcpSocket::Connected {
+        let socket = Socket::<CountingNetwork>::from_tcp(TcpSocket::Connected {
             family: SocketFamily::Ipv4,
             stream: OwnedTcpStream::new(network, 7),
             peer_address: [10, 0, 2, 2],
@@ -1733,5 +2677,370 @@ mod tests {
             futures_lite::future::block_on(right.recv_pair(128 * 1024, true, false)).unwrap();
         assert_eq!(got_second.len(), second_msg.len());
         assert_eq!(got_second.as_ref(), second_msg.as_slice());
+    }
+
+    #[test]
+    fn seqpacket_pair_preserves_boundaries_truncates_short_reads_and_zero_len_packets() {
+        let creds = UnixCredentials {
+            pid: 42,
+            uid: 1000,
+            gid: 1000,
+        };
+        let (left, right) =
+            Socket::<NoNetwork>::pair_with_credentials(SocketKind::SeqPacket, creds);
+        assert_eq!(left.kind(), SocketKind::SeqPacket);
+        assert_eq!(right.pair_peer_credentials(), Some(creds));
+
+        // Zero-length packet is queued and delivered distinctly from EOF.
+        assert_eq!(
+            futures_lite::future::block_on(left.send_pair(Vec::new(), true)),
+            Ok(0)
+        );
+        assert_eq!(right.pair_read_probe().unwrap().1, 1);
+        let zero = futures_lite::future::block_on(right.recv_pair_with_ancillary(16, true, false))
+            .unwrap();
+        assert!(zero.data.is_empty());
+        assert_eq!(zero.full_len, 0);
+        assert!(!zero.truncated);
+        assert!(!zero.eof);
+
+        // Two discrete packets: short peek/recv reports truncation and discards tail on consume.
+        assert_eq!(
+            futures_lite::future::block_on(left.send_pair(b"abcdef".to_vec(), true)),
+            Ok(6)
+        );
+        assert_eq!(
+            futures_lite::future::block_on(left.send_pair(b"xy".to_vec(), true)),
+            Ok(2)
+        );
+
+        let peeked =
+            futures_lite::future::block_on(right.recv_pair_with_ancillary(3, true, true)).unwrap();
+        assert_eq!(&peeked.data[..], b"abc");
+        assert_eq!(peeked.full_len, 6);
+        assert!(peeked.truncated);
+        assert!(!peeked.eof);
+
+        let short =
+            futures_lite::future::block_on(right.recv_pair_with_ancillary(3, true, false)).unwrap();
+        assert_eq!(&short.data[..], b"abc");
+        assert_eq!(short.full_len, 6);
+        assert!(short.truncated);
+
+        // Tail "def" was discarded; next recv sees "xy" cleanly.
+        let second =
+            futures_lite::future::block_on(right.recv_pair_with_ancillary(16, true, false))
+                .unwrap();
+        assert_eq!(&second.data[..], b"xy");
+        assert_eq!(second.full_len, 2);
+        assert!(!second.truncated);
+
+        // Empty non-blocking recv returns WouldBlock; closing peer yields EOF.
+        assert_eq!(
+            futures_lite::future::block_on(right.recv_pair_with_ancillary(16, true, false)).err(),
+            Some(PairRecvError::WouldBlock)
+        );
+        drop(left);
+        let eof = futures_lite::future::block_on(right.recv_pair_with_ancillary(16, true, false))
+            .unwrap();
+        assert!(eof.eof);
+        assert!(eof.data.is_empty());
+    }
+
+    #[test]
+    fn scm_rights_stream_boundaries_and_peek_preserve_ancillary_alignment() {
+        use crate::{FileDescriptorEntry, MemfdHandle, OpenFile};
+
+        let (left, right) = Socket::<NoNetwork, u32, u64>::pair(SocketKind::Stream);
+        let memfd_a = MemfdHandle::new();
+        let memfd_b = MemfdHandle::new();
+        let entry_a = FileDescriptorEntry::<u32, NoNetwork, u64>::new(
+            FileDescriptor::File(OpenFile::with_memfd_hold(1, memfd_a.acquire_hold())),
+            true,
+        );
+        let entry_b = FileDescriptorEntry::<u32, NoNetwork, u64>::new(
+            FileDescriptor::File(OpenFile::with_memfd_hold(2, memfd_b.acquire_hold())),
+            false,
+        );
+
+        assert_eq!(
+            futures_lite::future::block_on(left.send_pair(b"aaa".to_vec(), true)),
+            Ok(3)
+        );
+        let anc_a = UnixAncillary {
+            rights: alloc::vec![entry_a.to_passed()],
+            creds: Some(UnixCredentials {
+                pid: 10,
+                uid: 100,
+                gid: 200,
+            }),
+        };
+        assert_eq!(
+            futures_lite::future::block_on(left.send_pair_with_ancillary(
+                b"bbb".to_vec(),
+                anc_a,
+                true
+            )),
+            Ok(3)
+        );
+        let anc_b = UnixAncillary {
+            rights: alloc::vec![entry_b.to_passed()],
+            creds: None,
+        };
+        assert_eq!(
+            futures_lite::future::block_on(left.send_pair_with_ancillary(
+                b"ccc".to_vec(),
+                anc_b,
+                true
+            )),
+            Ok(3)
+        );
+        assert_eq!(
+            futures_lite::future::block_on(left.send_pair(b"ddd".to_vec(), true)),
+            Ok(3)
+        );
+        // Drop sender's originals; in-flight holds keep both memfds alive.
+        drop(entry_a);
+        drop(entry_b);
+        assert_eq!(memfd_a.live_holds(), 1);
+        assert_eq!(memfd_b.live_holds(), 1);
+
+        // Plain prefix stops before ancillary mark A.
+        let r1 = futures_lite::future::block_on(right.recv_pair_with_ancillary(16, true, false))
+            .unwrap();
+        assert_eq!(&r1.data[..], b"aaa");
+        assert!(r1.ancillary.is_empty());
+
+        // Peek delivers A without consuming it.
+        let p2 =
+            futures_lite::future::block_on(right.recv_pair_with_ancillary(16, true, true)).unwrap();
+        assert_eq!(&p2.data[..], b"bbb");
+        assert_eq!(p2.ancillary.rights.len(), 1);
+        assert_eq!(
+            p2.ancillary.creds,
+            Some(UnixCredentials {
+                pid: 10,
+                uid: 100,
+                gid: 200
+            })
+        );
+        drop(p2);
+        assert_eq!(memfd_a.live_holds(), 1);
+
+        // Consuming read gets A and stops before B.
+        let r2 = futures_lite::future::block_on(right.recv_pair_with_ancillary(16, true, false))
+            .unwrap();
+        assert_eq!(&r2.data[..], b"bbb");
+        assert_eq!(r2.ancillary.rights.len(), 1);
+        drop(r2);
+        assert_eq!(memfd_a.live_holds(), 0);
+
+        // Partial 1-byte read of "ccc" delivers B once; remaining "cc" has no rights.
+        let r3 =
+            futures_lite::future::block_on(right.recv_pair_with_ancillary(1, true, false)).unwrap();
+        assert_eq!(&r3.data[..], b"c");
+        assert_eq!(r3.ancillary.rights.len(), 1);
+        drop(r3);
+        assert_eq!(memfd_b.live_holds(), 0);
+
+        let r4 = futures_lite::future::block_on(right.recv_pair_with_ancillary(16, true, false))
+            .unwrap();
+        assert_eq!(&r4.data[..], b"ccddd");
+        assert!(r4.ancillary.is_empty());
+    }
+
+    #[test]
+    fn scm_rights_enforces_max_fd_and_queue_bounds() {
+        use crate::FileDescriptorEntry;
+
+        let (left, right) = Socket::<NoNetwork, u32, u64>::pair(SocketKind::SeqPacket);
+        let null_entry =
+            FileDescriptorEntry::<u32, NoNetwork, u64>::new(FileDescriptor::NullDevice, false);
+
+        let too_many = UnixAncillary {
+            rights: (0..=SCM_MAX_FD).map(|_| null_entry.to_passed()).collect(),
+            creds: None,
+        };
+        assert_eq!(
+            futures_lite::future::block_on(left.send_pair_with_ancillary(
+                b"x".to_vec(),
+                too_many,
+                true
+            )),
+            Err(PairSendError::TooManyRights)
+        );
+
+        let max_ok = UnixAncillary {
+            rights: (0..SCM_MAX_FD).map(|_| null_entry.to_passed()).collect(),
+            creds: None,
+        };
+        assert_eq!(
+            futures_lite::future::block_on(left.send_pair_with_ancillary(
+                b"x".to_vec(),
+                max_ok,
+                true
+            )),
+            Ok(1)
+        );
+
+        let rec = futures_lite::future::block_on(right.recv_pair_with_ancillary(16, true, false))
+            .unwrap();
+        assert_eq!(rec.ancillary.rights.len(), SCM_MAX_FD);
+    }
+
+    #[test]
+    fn unix_socket_cycle_collector_reclaims_self_mutual_and_feeder_cycles_without_leaks() {
+        use crate::{FileDescriptorEntry, MemfdHandle, OpenFile};
+
+        let make_memfd_passed = |handle: &MemfdHandle| {
+            FileDescriptorEntry::<u32, NoNetwork, u64>::new(
+                FileDescriptor::File(OpenFile::with_memfd_hold(1, handle.acquire_hold())),
+                false,
+            )
+            .to_passed()
+        };
+        let make_sock_passed = |sock: &Socket<NoNetwork, u32, u64>| {
+            FileDescriptorEntry::<u32, NoNetwork, u64>::new(
+                FileDescriptor::Socket(sock.clone()),
+                false,
+            )
+            .to_passed()
+        };
+
+        // 1. Self-cycle: s1 queued inside s1's own receive queue alongside a memfd.
+        {
+            let m = MemfdHandle::new();
+            let (s0, s1) = Socket::<NoNetwork, u32, u64>::pair(SocketKind::SeqPacket);
+            let anc = UnixAncillary {
+                rights: alloc::vec![make_sock_passed(&s1), make_memfd_passed(&m)],
+                creds: None,
+            };
+            assert_eq!(
+                futures_lite::future::block_on(s0.send_pair_with_ancillary(
+                    b"self".to_vec(),
+                    anc,
+                    true
+                )),
+                Ok(4)
+            );
+            assert_eq!(m.live_holds(), 1);
+            drop(s0);
+            assert_eq!(m.live_holds(), 1);
+            drop(s1);
+            assert_eq!(m.live_holds(), 0, "self-cycle must not leak memfd");
+        }
+
+        // 2. Mutual 2-cycle: s0 in s1's queue and s1 in s0's queue.
+        {
+            let m0 = MemfdHandle::new();
+            let m1 = MemfdHandle::new();
+            let (s0, s1) = Socket::<NoNetwork, u32, u64>::pair(SocketKind::Datagram);
+            assert_eq!(
+                futures_lite::future::block_on(s0.send_pair_with_ancillary(
+                    b"a".to_vec(),
+                    UnixAncillary {
+                        rights: alloc::vec![make_sock_passed(&s0), make_memfd_passed(&m0)],
+                        creds: None,
+                    },
+                    true,
+                )),
+                Ok(1)
+            );
+            assert_eq!(
+                futures_lite::future::block_on(s1.send_pair_with_ancillary(
+                    b"b".to_vec(),
+                    UnixAncillary {
+                        rights: alloc::vec![make_sock_passed(&s1), make_memfd_passed(&m1)],
+                        creds: None,
+                    },
+                    true,
+                )),
+                Ok(1)
+            );
+            // Closing only s0 must NOT reclaim yet because s1 can still recv s0.
+            drop(s0);
+            assert_eq!(m0.live_holds(), 1);
+            assert_eq!(m1.live_holds(), 1);
+            // Closing s1 leaves an isolated 2-cycle; GC reclaims both immediately.
+            drop(s1);
+            assert_eq!(m0.live_holds(), 0, "mutual cycle must reclaim m0");
+            assert_eq!(m1.live_holds(), 0, "mutual cycle must reclaim m1");
+        }
+
+        // 3. Cycle with an outgoing live socket L: closing the cycle frees its
+        //    own resources while leaving L intact and usable.
+        {
+            let m_dead = MemfdHandle::new();
+            let (s0, s1) = Socket::<NoNetwork, u32, u64>::pair(SocketKind::SeqPacket);
+            let (live_w, live_r) = Socket::<NoNetwork, u32, u64>::pair(SocketKind::SeqPacket);
+            assert_eq!(
+                futures_lite::future::block_on(s0.send_pair_with_ancillary(
+                    b"a".to_vec(),
+                    UnixAncillary {
+                        rights: alloc::vec![
+                            make_sock_passed(&s1),
+                            make_sock_passed(&live_r),
+                            make_memfd_passed(&m_dead),
+                        ],
+                        creds: None,
+                    },
+                    true,
+                )),
+                Ok(1)
+            );
+            drop(s0);
+            drop(s1);
+            assert_eq!(
+                m_dead.live_holds(),
+                0,
+                "cycle with live outgoing ref must reclaim"
+            );
+            assert_eq!(
+                futures_lite::future::block_on(live_w.send_pair(b"ok".to_vec(), true)),
+                Ok(2)
+            );
+            let got = futures_lite::future::block_on(live_r.recv_pair(8, true, false)).unwrap();
+            assert_eq!(&got[..], b"ok");
+        }
+
+        // 4. Cycle fed by an external socket X: stays alive while X is open,
+        //    then reclaims completely when X drops.
+        {
+            let m = MemfdHandle::new();
+            let (s0, s1) = Socket::<NoNetwork, u32, u64>::pair(SocketKind::SeqPacket);
+            let (x_w, x_r) = Socket::<NoNetwork, u32, u64>::pair(SocketKind::SeqPacket);
+            assert_eq!(
+                futures_lite::future::block_on(s0.send_pair_with_ancillary(
+                    b"c".to_vec(),
+                    UnixAncillary {
+                        rights: alloc::vec![make_sock_passed(&s1), make_memfd_passed(&m)],
+                        creds: None,
+                    },
+                    true,
+                )),
+                Ok(1)
+            );
+            assert_eq!(
+                futures_lite::future::block_on(x_w.send_pair_with_ancillary(
+                    b"f".to_vec(),
+                    UnixAncillary {
+                        rights: alloc::vec![make_sock_passed(&s1)],
+                        creds: None,
+                    },
+                    true,
+                )),
+                Ok(1)
+            );
+            drop(s0);
+            drop(s1);
+            drop(x_w);
+            assert_eq!(m.live_holds(), 1, "still reachable via x_r");
+            drop(x_r);
+            assert_eq!(
+                m.live_holds(),
+                0,
+                "dropping feeder x_r must reclaim downstream cycle"
+            );
+        }
     }
 }

@@ -171,8 +171,8 @@ pub(crate) async fn write_sockaddr_nl<M: UserMemory>(
 }
 
 /// Handles `bind()` on an `AF_NETLINK` socket.
-pub(crate) async fn bind<N: SocketNetwork, M: UserMemory>(
-    sock: &Socket<N>,
+pub(crate) async fn bind<N: SocketNetwork, F: Clone, D: Clone, M: UserMemory>(
+    sock: &Socket<N, F, D>,
     addr: u64,
     addrlen: u32,
     ctx: SocketContext,
@@ -188,8 +188,8 @@ pub(crate) async fn bind<N: SocketNetwork, M: UserMemory>(
 }
 
 /// Handles `getsockname()` on an `AF_NETLINK` socket.
-pub(crate) async fn getsockname<N: SocketNetwork, M: UserMemory>(
-    sock: &Socket<N>,
+pub(crate) async fn getsockname<N: SocketNetwork, F: Clone, D: Clone, M: UserMemory>(
+    sock: &Socket<N, F, D>,
     addr: u64,
     addrlen_ptr: u64,
     memory: &mut M,
@@ -199,8 +199,8 @@ pub(crate) async fn getsockname<N: SocketNetwork, M: UserMemory>(
 }
 
 /// Processes a `NETLINK_ROUTE` request datagram and queues the reply on `sock`.
-pub(crate) async fn send<N: SocketNetwork, Net: Network<N>>(
-    sock: &Socket<N>,
+pub(crate) async fn send<N: SocketNetwork, F: Clone, D: Clone, Net: Network<N>>(
+    sock: &Socket<N, F, D>,
     data: &[u8],
     ctx: SocketContext,
     net: &Net,
@@ -253,8 +253,8 @@ pub(crate) async fn send<N: SocketNetwork, Net: Network<N>>(
 /// Pops (or peeks) one queued `NETLINK_ROUTE` reply datagram.
 ///
 /// Returns `(copied_bytes, original_len)` so callers can honour `MSG_TRUNC`.
-pub(crate) fn recv<N: SocketNetwork>(
-    sock: &Socket<N>,
+pub(crate) fn recv<N: SocketNetwork, F: Clone, D: Clone>(
+    sock: &Socket<N, F, D>,
     max_len: usize,
     flags: u32,
 ) -> Result<(Vec<u8>, usize), u64> {
@@ -288,7 +288,9 @@ pub(crate) fn recv<N: SocketNetwork>(
 }
 
 /// Non-destructive readiness of a netlink socket.
-pub(crate) fn readiness<N: SocketNetwork>(sock: &Socket<N>) -> SocketReady {
+pub(crate) fn readiness<N: SocketNetwork, F: Clone, D: Clone>(
+    sock: &Socket<N, F, D>,
+) -> SocketReady {
     let readable = sock
         .netlink_state()
         .is_some_and(|nl| !nl.rx_queue.is_empty());

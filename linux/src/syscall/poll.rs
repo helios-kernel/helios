@@ -437,7 +437,7 @@ pub(super) fn arm_entry_wait<R: Resources, O: Stdio + Clock + System + Drm<R>>(
                         wait_set
                             .waits
                             .push(Wait::WriteChanged(writer.clone(), writer.wait_state()));
-                    } else if !writer.is_writable() {
+                    } else if !sock.pair_is_writable() {
                         wait_set
                             .waits
                             .push(Wait::Write(writer.clone(), writer.wait_state()));

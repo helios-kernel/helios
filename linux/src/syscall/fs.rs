@@ -3794,11 +3794,14 @@ pub(super) fn close_range<R: Resources, F: Filesystem<R>>(
         }
     }
     let mut closed_memfd = false;
+    let mut closed_unix_pair = false;
     for entry in &closed_entries {
         if let Some(open) = entry_file::<R>(entry)
             && fs.memfd_handle(open.node()).is_some()
         {
             closed_memfd = true;
+        } else if matches!(&entry.descriptor, Descriptor::<R>::Socket(sock) if sock.is_pair()) {
+            closed_unix_pair = true;
         }
         super::fs_extra::release_posix_locks_for_entry(process, entry, fs);
     }
@@ -3808,6 +3811,9 @@ pub(super) fn close_range<R: Resources, F: Filesystem<R>>(
         fs.reap_memfds();
         super::shm::sync_process_memfds(process, fs);
     } else if closed_any {
+        if closed_unix_pair {
+            fs.reap_memfds();
+        }
         fs.sync_process_fds(process.pid().get());
     }
     0
