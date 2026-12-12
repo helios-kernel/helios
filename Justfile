@@ -277,7 +277,8 @@ tsan-sync:
     #!/usr/bin/env bash
     set -euo pipefail
     host_triple="$(rustc -vV | sed -n 's/^host: //p')"
-    CARGO_PROFILE_DEV_PANIC=unwind RUSTFLAGS="-Z sanitizer=thread" \
+    CARGO_PROFILE_DEV_PANIC=unwind CARGO_PROFILE_DEV_DEBUG=1 CARGO_PROFILE_DEV_STRIP=none \
+        RUSTFLAGS="-Z sanitizer=thread --cfg tsan" \
         cargo nextest run -Z build-std --target "${host_triple}" -p helios-sync --features runtime
 
 test-libraries-user:
