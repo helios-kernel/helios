@@ -3162,6 +3162,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "helios-chunked-slab"
+version = "0.1.0"
+
+[[package]]
 name = "helios-cli"
 version = "0.1.0"
 dependencies = [
@@ -3679,6 +3683,7 @@ dependencies = [
  "divan",
  "fearless_simd",
  "heapless",
+ "helios-chunked-slab",
  "helios-hal",
  "num-integer",
  "siphasher",

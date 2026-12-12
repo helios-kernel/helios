@@ -157,6 +157,11 @@
     "rust-cache": true,
     "surfaces": ["paged_bytes"]
   },
+  "miri-chunked-slab": {
+    "command": "just miri-chunked-slab",
+    "rust-cache": true,
+    "surfaces": ["chunked_slab"]
+  },
   "loom-sync": {
     "command": "just loom-sync",
     "rust-cache": true,
