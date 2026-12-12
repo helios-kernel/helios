@@ -1,3 +1,6 @@
+use fearless_simd::prelude::*;
+use fearless_simd::{Simd, u8x16, u32x4, u64x2};
+
 use crate::{IpProtocol, Ipv4Address, Ipv6Address};
 
 const SIMD_CHECKSUM_MIN_BYTES: usize = 64;
@@ -227,17 +230,7 @@ fn sum_words(bytes: &[u8]) -> u32 {
     if bytes.len() < SIMD_CHECKSUM_MIN_BYTES {
         return sum_words_scalar(bytes);
     }
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-    {
-        // SAFETY: aarch64 + neon target feature guarantees the
-        // intrinsics below are available; the routine reads only the
-        // input slice and never goes past `bytes.len()`.
-        unsafe { sum_words_neon(bytes) }
-    }
-    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
-    {
-        sum_words_wide(bytes)
-    }
+    sum_words_simd(bytes)
 }
 
 fn sum_words_scalar(bytes: &[u8]) -> u32 {
@@ -252,126 +245,103 @@ fn sum_words_scalar(bytes: &[u8]) -> u32 {
     sum
 }
 
-/// # Safety
+/// Computes the one's-complement word sum using safe, aligned 16-byte SIMD
+/// loads and `fearless_simd` widening pairwise adds (`u32x4` -> `u64x2`).
 ///
-/// The caller must guarantee the `aarch64` `neon` target feature is enabled
-/// at runtime on the executing CPU.
-#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-#[inline(always)]
-unsafe fn sum_words_neon(bytes: &[u8]) -> u32 {
-    use core::arch::aarch64::{
-        uint32x4_t, vaddvq_u32, vdupq_n_u32, vld1q_u8, vpadalq_u16, vreinterpretq_u16_u8,
-        vrev16q_u8,
-    };
-
-    // Process 16 bytes per iteration as 8 big-endian u16 lanes.
-    //
-    // `vrev16q_u8` swaps each adjacent byte pair inside the vector,
-    // turning the LE view of memory into the BE u16 view we need:
-    //   memory:  [b0 b1 b2 b3 ... b14 b15]
-    //   reversed -> reinterpret as u16x8:
-    //            [(b0<<8)|b1, (b2<<8)|b3, ..., (b14<<8)|b15]
-    //
-    // `vpadalq_u16` does pairwise add-long-accumulate: it adds adjacent
-    // u16 lanes and adds the resulting u32x4 into the accumulator. So
-    // per iteration we issue exactly three NEON ops — load, byte
-    // reverse, pair-add — vs five-plus in the swizzle/shift path.
-    //
-    // The u32x4 lanes can each absorb up to ~2 * 0xFFFF per iteration.
-    // The pseudo-header length cap is u16::MAX, so the maximum number
-    // of 16-byte iterations is 4096, giving each lane a worst case of
-    // about 0x2_0000 * 4096 ≈ 2^30 — well inside u32 headroom.
-    //
-    // Two-way unroll keeps two independent vpadalq dependency chains
-    // in flight so Apple/Arm cores with multiple NEON pipes do not
-    // stall on a single accumulator.
-    // SAFETY: `+neon` is enabled by the `cfg` gate; `vdupq_n_u32` is a pure register init.
-    let mut acc0: uint32x4_t = unsafe { vdupq_n_u32(0) };
-    // SAFETY: `+neon` is enabled by the `cfg` gate; `vdupq_n_u32` is a pure register init.
-    let mut acc1: uint32x4_t = unsafe { vdupq_n_u32(0) };
-    let mut offset = 0usize;
-    let unroll_limit = bytes.len() & !31;
-    while offset < unroll_limit {
-        // SAFETY: `offset < (bytes.len() & !31)`, so `offset + 16 <= bytes.len()`
-        // and all 16 bytes are within `bytes`; `+neon` is enabled by the `cfg` gate.
-        let v0 = unsafe { vld1q_u8(bytes.as_ptr().wrapping_add(offset)) };
-        // SAFETY: `offset < (bytes.len() & !31)`, so `offset + 32 <= bytes.len()`
-        // and all 16 bytes at `offset + 16` are within `bytes`; `+neon` is enabled by the `cfg` gate.
-        let v1 = unsafe { vld1q_u8(bytes.as_ptr().wrapping_add(offset + 16)) };
-        // SAFETY: `+neon` is enabled by the `cfg` gate; `vrev16q_u8` is a pure register op.
-        let r0 = unsafe { vrev16q_u8(v0) };
-        // SAFETY: `+neon` is enabled by the `cfg` gate; `vreinterpretq_u16_u8` is a pure register cast.
-        let w0 = unsafe { vreinterpretq_u16_u8(r0) };
-        // SAFETY: `+neon` is enabled by the `cfg` gate; `vrev16q_u8` is a pure register op.
-        let r1 = unsafe { vrev16q_u8(v1) };
-        // SAFETY: `+neon` is enabled by the `cfg` gate; `vreinterpretq_u16_u8` is a pure register cast.
-        let w1 = unsafe { vreinterpretq_u16_u8(r1) };
-        // SAFETY: `+neon` is enabled by the `cfg` gate; `vpadalq_u16` is a pure register accumulate.
-        acc0 = unsafe { vpadalq_u16(acc0, w0) };
-        // SAFETY: `+neon` is enabled by the `cfg` gate; `vpadalq_u16` is a pure register accumulate.
-        acc1 = unsafe { vpadalq_u16(acc1, w1) };
-        offset += 32;
+/// The token is chosen statically from [`fearless_simd::Level::baseline`] rather
+/// than via `fearless_simd::dispatch!`: `dispatch!` monomorphizes AVX2 and AVX-512
+/// paths on x86-64, which would violate the kernel image's zero-VEX/EVEX
+/// invariant.
+fn sum_words_simd(bytes: &[u8]) -> u32 {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        let neon = fearless_simd::Level::baseline()
+            .as_neon()
+            .expect("aarch64 +neon baseline provides Neon token");
+        sum_words_simd_with(neon, bytes)
     }
-    let limit = bytes.len() & !15;
-    while offset < limit {
-        // SAFETY: `offset < (bytes.len() & !15)`, so `offset + 16 <= bytes.len()`
-        // and all 16 bytes are within `bytes`; `+neon` is enabled by the `cfg` gate.
-        let v = unsafe { vld1q_u8(bytes.as_ptr().wrapping_add(offset)) };
-        // SAFETY: `+neon` is enabled by the `cfg` gate; `vrev16q_u8` is a pure register op.
-        let reversed = unsafe { vrev16q_u8(v) };
-        // SAFETY: `+neon` is enabled by the `cfg` gate; `vreinterpretq_u16_u8` is a pure register cast.
-        let words = unsafe { vreinterpretq_u16_u8(reversed) };
-        // SAFETY: `+neon` is enabled by the `cfg` gate; `vpadalq_u16` is a pure register accumulate.
-        acc0 = unsafe { vpadalq_u16(acc0, words) };
-        offset += 16;
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "sse2",
+        target_feature = "fxsr"
+    ))]
+    {
+        let sse2 = fearless_simd::Level::baseline()
+            .as_sse2()
+            .expect("x86_64 +sse2 +fxsr baseline provides Sse2 token");
+        sum_words_simd_with(sse2, bytes)
     }
-    // SAFETY: `+neon` is enabled by the `cfg` gate; `vaddvq_u32` is a pure register reduction.
-    let sum0 = unsafe { vaddvq_u32(acc0) };
-    // SAFETY: `+neon` is enabled by the `cfg` gate; `vaddvq_u32` is a pure register reduction.
-    let sum1 = unsafe { vaddvq_u32(acc1) };
-    let mut sum = sum0.wrapping_add(sum1);
-
-    let tail = &bytes[offset..];
-    let (words, remainder) = tail.as_chunks::<2>();
-    for &word in words {
-        sum += u32::from(u16::from_be_bytes(word));
+    #[cfg(not(any(
+        all(target_arch = "aarch64", target_feature = "neon"),
+        all(
+            target_arch = "x86_64",
+            target_feature = "sse2",
+            target_feature = "fxsr"
+        )
+    )))]
+    {
+        sum_words_simd_with(fearless_simd::Fallback::new(), bytes)
     }
-    if let [last] = remainder {
-        sum += u32::from(*last) << 8;
-    }
-    sum
 }
 
-#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
-fn sum_words_wide(bytes: &[u8]) -> u32 {
-    use wide::{u8x16, u16x8, u32x8};
+#[inline(always)]
+fn sum_words_simd_with<S: Simd>(simd: S, bytes: &[u8]) -> u32 {
+    // Split into an unaligned prefix, 16-byte-aligned SIMD middle, and tail.
+    // Aligned loads let aarch64 `+strict-align` emit `ldp` + `uadalp` and
+    // x86-64 legacy SSE2 emit `movdqa` without byte-by-byte lowering.
+    let (prefix, middle, suffix) = bytes.as_simd::<16>();
+    let mut acc0 = u64x2::splat(simd, 0);
+    let mut acc1 = u64x2::splat(simd, 0);
 
-    let mut offset = 0usize;
-    let mut lanes = u32x8::default();
-    let high_byte_indices = u8x16::new([
-        0, 2, 4, 6, 8, 10, 12, 14, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
-    ]);
-    let low_byte_indices = u8x16::new([
-        1, 3, 5, 7, 9, 11, 13, 15, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
-    ]);
-    while offset + 16 <= bytes.len() {
-        let vector = u8x16::from(&bytes[offset..offset + 16]);
-        let high_bytes = vector.shuffle(high_byte_indices);
-        let low_bytes = vector.shuffle(low_byte_indices);
-        let words = (u16x8::from_u8x16_low(high_bytes) << 8u8) | u16x8::from_u8x16_low(low_bytes);
-        lanes += u32x8::from(words);
-        offset += 16;
+    // Two-way unroll keeps two independent accumulator chains in flight.
+    // By RFC 1071 §2(B), one's-complement addition is endianness-invariant up
+    // to a single final byte swap, so we accumulate native-endian 32-bit words
+    // via `pairwise_widening_add` (`u32x4` -> `u64x2`) with no inner-loop
+    // byte shuffles.
+    let (pairs, rem) = middle.as_chunks::<2>();
+    for &[v0, v1] in pairs {
+        let d0: u32x4<S> = u8x16::from_slice(simd, v0.as_array()).bitcast();
+        let d1: u32x4<S> = u8x16::from_slice(simd, v1.as_array()).bitcast();
+        acc0 += d0.pairwise_widening_add();
+        acc1 += d1.pairwise_widening_add();
+    }
+    for &v in rem {
+        let d: u32x4<S> = u8x16::from_slice(simd, v.as_array()).bitcast();
+        acc0 += d.pairwise_widening_add();
     }
 
-    let mut sum = lanes.to_array().into_iter().sum::<u32>();
-    let (words, remainder) = bytes[offset..].as_chunks::<2>();
-    for &word in words {
-        sum += u32::from(u16::from_be_bytes(word));
-    }
-    if let [last] = remainder {
-        sum += u32::from(*last) << 8;
-    }
-    sum
+    let acc = acc0 + acc1;
+    let lanes = acc.as_slice();
+    let middle_folded =
+        fold_sum(u32::from(fold_u64_to_u16(lanes[0])) + u32::from(fold_u64_to_u16(lanes[1])));
+
+    // An odd-length prefix shifts `middle` and `suffix` by one byte relative to
+    // big-endian 16-bit word boundaries, flipping whether `middle` needs a byte
+    // swap and making `suffix[0]` the low byte of the straddling word.
+    let odd_prefix = (prefix.len() & 1) != 0;
+    let middle_be = if cfg!(target_endian = "little") ^ odd_prefix {
+        middle_folded.swap_bytes()
+    } else {
+        middle_folded
+    };
+    let suffix_sum = if odd_prefix {
+        match suffix.split_first() {
+            Some((&first, rest)) => u32::from(first) + sum_words_scalar(rest),
+            None => 0,
+        }
+    } else {
+        sum_words_scalar(suffix)
+    };
+
+    u32::from(fold_sum(
+        sum_words_scalar(prefix) + u32::from(middle_be) + suffix_sum,
+    ))
+}
+
+fn fold_u64_to_u16(sum: u64) -> u16 {
+    let folded = (sum & 0xffff_ffff) + (sum >> 32);
+    let reduced = ((folded & 0xffff_ffff) + (folded >> 32)) as u32;
+    fold_sum(reduced)
 }
 
 fn finish_checksum(sum: u32) -> u16 {
@@ -400,6 +370,49 @@ mod tests {
             super::finish_checksum(super::sum_words(&bytes)),
             super::finish_checksum(super::sum_words_scalar(&bytes))
         );
+    }
+
+    #[test]
+    fn simd_checksum_matches_scalar_across_alignments_lengths_and_extremes() {
+        let mut storage = alloc::vec![0u8; 4097 + 16];
+        for (index, byte) in storage.iter_mut().enumerate() {
+            *byte = index.wrapping_mul(37).wrapping_add(19) as u8;
+        }
+
+        for align in [0usize, 1, 2, 3, 7, 15] {
+            for len in (0..=257).chain([1500, 1501, 4096, 4097]) {
+                let slice = &storage[align..align + len];
+                let expected = super::finish_checksum(super::sum_words_scalar(slice));
+                assert_eq!(
+                    super::internet_checksum(slice),
+                    expected,
+                    "internet_checksum mismatch for align={align} len={len}"
+                );
+                assert_eq!(
+                    super::finish_checksum(super::sum_words_simd(slice)),
+                    expected,
+                    "sum_words_simd mismatch for align={align} len={len}"
+                );
+            }
+        }
+
+        for fill in [0x00u8, 0xffu8] {
+            for len in [64usize, 65, 1500, 65535, 131_072] {
+                let buf = alloc::vec![fill; len];
+                let expected = super::finish_checksum(super::sum_words_scalar(&buf));
+                assert_eq!(
+                    super::internet_checksum(&buf),
+                    expected,
+                    "fill={fill:#x} len={len}"
+                );
+                assert_eq!(
+                    super::internet_checksum(&buf[1..]),
+                    super::finish_checksum(super::sum_words_scalar(&buf[1..])),
+                    "odd align fill={fill:#x} len={}",
+                    len - 1
+                );
+            }
+        }
     }
 
     /// The closed form
