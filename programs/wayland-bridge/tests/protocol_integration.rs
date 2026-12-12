@@ -2,22 +2,30 @@
 
 //! End-to-end host protocol integration tests for `helios-wayland-bridge`.
 //!
-//! Exercises the full Wayland 1.22+ and `xdg-shell` wire protocol without a
-//! live compositor: handshake, `wl_shm` + `SharedBuffer` pixel blitting and
-//! damage tracking, `wl_subsurface` alpha compositing, `xdg_toplevel` &
-//! `xdg_popup` lifecycle, `evdev` -> `wl_keyboard`/`wl_pointer` translation,
-//! clipboard (`wl_data_device`), and malformed-client error isolation.
+//! Exercises the full Wayland 1.22+, `xdg-shell`, `zwp_linux_dmabuf_v1`, and
+//! `wp_linux_drm_syncobj_v1` wire protocol without a live compositor:
+//! handshake, `wl_shm` + `SharedBuffer` pixel blitting and damage tracking,
+//! `wl_subsurface` alpha compositing, `xdg_toplevel` & `xdg_popup` lifecycle,
+//! `evdev` -> `wl_keyboard`/`wl_pointer` translation, clipboard
+//! (`wl_data_device`), zero-copy `dma-buf` GPU presentation, explicit timeline
+//! synchronization (`wp_linux_drm_syncobj_v1`), and malformed-client error
+//! isolation.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use futures_lite::future::block_on;
 use helios_api::channel::Sender;
+use helios_api::image::{ImageLayout, PixelFormat};
 use helios_api::input::codes;
-use helios_api::surface::BYTES_PER_PIXEL;
+use helios_api::surface::{BYTES_PER_PIXEL, SurfaceError};
+use helios_api::sync::TimelineError;
 use helios_wayland_bridge::backend::{
-    DisplayBackend, OutputMode, SharedBufferHandle, SurfaceHandle, SurfaceInputBatch,
+    BackendAttachment, DisplayBackend, GpuBufferHandle, GpuImageHandle, ImageSurfaceHandle,
+    OutputMode, SharedBufferHandle, SignalSourceHandle, SurfaceHandle, SurfaceInputBatch,
+    TimelineHandle, WireAttachment,
 };
+use helios_wayland_bridge::dmabuf::{FORMAT_TABLE_ENTRY_BYTES, SUPPORTED_DMABUF_FORMATS};
 use helios_wayland_bridge::error::{BackendError, WireError};
 use helios_wayland_bridge::input::EvdevEvent;
 use helios_wayland_bridge::keymap::{MOD_LOCK, MOD_SHIFT, US_QWERTY_XKB};
@@ -25,10 +33,13 @@ use helios_wayland_bridge::parse_args;
 use helios_wayland_bridge::protocol::{
     ADVERTISED_GLOBALS, FIRST_SERVER_OBJECT_ID, GLOBAL_WL_COMPOSITOR,
     GLOBAL_WL_DATA_DEVICE_MANAGER, GLOBAL_WL_OUTPUT, GLOBAL_WL_SEAT, GLOBAL_WL_SHM,
-    GLOBAL_WL_SUBCOMPOSITOR, GLOBAL_XDG_WM_BASE, wl_buffer, wl_callback, wl_compositor,
-    wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source, wl_display, wl_keyboard,
-    wl_output, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_subcompositor,
-    wl_subsurface, wl_surface, xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
+    GLOBAL_WL_SUBCOMPOSITOR, GLOBAL_WP_LINUX_DRM_SYNCOBJ_MANAGER_V1, GLOBAL_XDG_WM_BASE,
+    GLOBAL_ZWP_LINUX_DMABUF_V1, drm_fourcc, wl_buffer, wl_callback, wl_compositor, wl_data_device,
+    wl_data_device_manager, wl_data_offer, wl_data_source, wl_display, wl_keyboard, wl_output,
+    wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_subcompositor, wl_subsurface,
+    wl_surface, wp_linux_drm_syncobj_manager_v1, wp_linux_drm_syncobj_surface_v1,
+    wp_linux_drm_syncobj_timeline_v1, xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel,
+    xdg_wm_base, zwp_linux_buffer_params_v1, zwp_linux_dmabuf_feedback_v1, zwp_linux_dmabuf_v1,
 };
 use helios_wayland_bridge::shm::{
     BlitOptions, BlitTarget, DamageRect, ShmBufferSpec, ShmFormat, blit_shm_to_bgrx8888,
@@ -134,10 +145,356 @@ struct RecordedSurface {
     commits: Vec<DamageRect>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MockSyncEvent {
+    AcquireWait {
+        timeline_id: u64,
+        point: u64,
+        observed_value: u64,
+    },
+    PresentImage {
+        surface_id: u32,
+        buffer_id: u64,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        offset: u32,
+        stride: u32,
+    },
+    FrameRetired {
+        surface_id: u32,
+        buffer_id: u64,
+    },
+    ReleaseSignaled {
+        timeline_id: u64,
+        point: u64,
+    },
+}
+
+#[derive(Debug)]
+struct MockTimelineInner {
+    id: u64,
+    value: u64,
+    failed: bool,
+    event_log: Option<Arc<Mutex<Vec<MockSyncEvent>>>>,
+}
+
+#[derive(Debug, Clone)]
+struct MockTimeline {
+    inner: Arc<Mutex<MockTimelineInner>>,
+}
+
+impl MockTimeline {
+    fn id(&self) -> u64 {
+        self.inner.lock().expect("lock").id
+    }
+
+    fn is_failed(&self) -> bool {
+        self.inner.lock().expect("lock").failed
+    }
+}
+
+impl TimelineHandle for MockTimeline {
+    fn value(&self) -> Result<u64, BackendError> {
+        let guard = self.inner.lock().expect("lock");
+        if guard.failed {
+            return Err(BackendError::Timeline(TimelineError::Failed));
+        }
+        Ok(guard.value)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct MockSignalSource {
+    inner: Arc<Mutex<MockTimelineInner>>,
+}
+
+impl MockSignalSource {
+    fn new(id: u64, initial: u64, event_log: Option<Arc<Mutex<Vec<MockSyncEvent>>>>) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(MockTimelineInner {
+                id,
+                value: initial,
+                failed: false,
+                event_log,
+            })),
+        }
+    }
+
+    fn value(&self) -> u64 {
+        self.inner.lock().expect("lock").value
+    }
+
+    fn is_failed(&self) -> bool {
+        self.inner.lock().expect("lock").failed
+    }
+}
+
+impl SignalSourceHandle for MockSignalSource {
+    type Timeline = MockTimeline;
+
+    fn reader(&self) -> Self::Timeline {
+        MockTimeline {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+
+    fn signal(&self, value: u64) -> Result<(), BackendError> {
+        let mut guard = self.inner.lock().expect("lock");
+        if guard.failed {
+            return Err(BackendError::Timeline(TimelineError::Failed));
+        }
+        if value > guard.value {
+            guard.value = value;
+        }
+        let id = guard.id;
+        if let Some(log) = &guard.event_log {
+            log.lock()
+                .expect("lock")
+                .push(MockSyncEvent::ReleaseSignaled {
+                    timeline_id: id,
+                    point: value,
+                });
+        }
+        Ok(())
+    }
+
+    fn fail(&self) {
+        self.inner.lock().expect("lock").failed = true;
+    }
+}
+
+#[derive(Debug)]
+struct MockGpuBufferInner {
+    id: u64,
+    size: u64,
+    fail_create_image: bool,
+    ready: MockSignalSource,
+}
+
+#[derive(Debug, Clone)]
+struct MockGpuBuffer {
+    inner: Arc<MockGpuBufferInner>,
+}
+
+impl MockGpuBuffer {
+    fn new(id: u64, size: u64) -> Self {
+        Self {
+            inner: Arc::new(MockGpuBufferInner {
+                id,
+                size,
+                fail_create_image: false,
+                ready: MockSignalSource::new(10_000 + id, 1, None),
+            }),
+        }
+    }
+
+    fn failing(id: u64, size: u64) -> Self {
+        Self {
+            inner: Arc::new(MockGpuBufferInner {
+                id,
+                size,
+                fail_create_image: true,
+                ready: MockSignalSource::new(10_000 + id, 1, None),
+            }),
+        }
+    }
+
+    fn strong_count(&self) -> usize {
+        Arc::strong_count(&self.inner)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct MockGpuImage {
+    buffer_id: u64,
+    layout: ImageLayout,
+    _hold: Arc<MockGpuBufferInner>,
+}
+
+impl GpuImageHandle for MockGpuImage {
+    fn layout(&self) -> ImageLayout {
+        self.layout
+    }
+}
+
+impl GpuBufferHandle for MockGpuBuffer {
+    type Image = MockGpuImage;
+    type Timeline = MockTimeline;
+
+    fn size(&self) -> u64 {
+        self.inner.size
+    }
+
+    fn create_image(&self, layout: ImageLayout) -> Result<Self::Image, BackendError> {
+        if self.inner.fail_create_image {
+            return Err(BackendError::Other("mock create_image refused".into()));
+        }
+        Ok(MockGpuImage {
+            buffer_id: self.inner.id,
+            layout,
+            _hold: Arc::clone(&self.inner),
+        })
+    }
+
+    fn ready(&self) -> Self::Timeline {
+        self.inner.ready.reader()
+    }
+}
+
+struct MockFrameWatcher {
+    wl_buffer_id: u32,
+    release_sync: Option<(MockSignalSource, u64)>,
+    release_tx: Sender<u32>,
+}
+
+struct MockPresentedFrameInner {
+    surface_id: u32,
+    buffer_id: u64,
+    retired: bool,
+    watcher: Option<MockFrameWatcher>,
+    event_log: Arc<Mutex<Vec<MockSyncEvent>>>,
+}
+
+#[derive(Clone)]
+struct MockPresentedFrame {
+    inner: Arc<Mutex<MockPresentedFrameInner>>,
+}
+
+impl MockPresentedFrame {
+    fn retire(&self) {
+        let watcher = {
+            let mut guard = self.inner.lock().expect("lock");
+            if guard.retired {
+                return;
+            }
+            guard.retired = true;
+            guard
+                .event_log
+                .lock()
+                .expect("lock")
+                .push(MockSyncEvent::FrameRetired {
+                    surface_id: guard.surface_id,
+                    buffer_id: guard.buffer_id,
+                });
+            guard.watcher.take()
+        };
+        if let Some(w) = watcher {
+            if let Some((source, point)) = w.release_sync {
+                let _ = source.signal(point);
+            }
+            let _ = w.release_tx.try_send(w.wl_buffer_id);
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ImageSurfaceSnapshot {
+    width: u32,
+    height: u32,
+    presentations: Vec<(u64, ImageLayout, u64)>,
+}
+
+#[derive(Debug, Default)]
+struct RecordedImageSurface {
+    width: u32,
+    height: u32,
+    presentations: Vec<(u64, ImageLayout, u64)>,
+}
+
+struct MockImageSurface {
+    wl_surface_id: u32,
+    width: u32,
+    height: u32,
+    recorded: Arc<Mutex<RecordedImageSurface>>,
+    active_frame: Mutex<Option<MockPresentedFrame>>,
+    event_log: Arc<Mutex<Vec<MockSyncEvent>>>,
+}
+
+impl Drop for MockImageSurface {
+    fn drop(&mut self) {
+        if let Some(frame) = self.active_frame.lock().expect("lock").take() {
+            frame.retire();
+        }
+    }
+}
+
+impl ImageSurfaceHandle for MockImageSurface {
+    type Image = MockGpuImage;
+    type Timeline = MockTimeline;
+    type Presented = MockPresentedFrame;
+
+    fn width(&self) -> u32 {
+        self.width
+    }
+
+    fn height(&self) -> u32 {
+        self.height
+    }
+
+    async fn present(
+        &self,
+        image: &Self::Image,
+        ready: &Self::Timeline,
+        ready_point: u64,
+    ) -> Result<Self::Presented, BackendError> {
+        let observed = match ready.value() {
+            Ok(v) => v,
+            Err(_) => return Err(BackendError::Surface(SurfaceError::RenderFailed)),
+        };
+        self.event_log
+            .lock()
+            .expect("lock")
+            .push(MockSyncEvent::AcquireWait {
+                timeline_id: ready.id(),
+                point: ready_point,
+                observed_value: observed,
+            });
+        self.event_log
+            .lock()
+            .expect("lock")
+            .push(MockSyncEvent::PresentImage {
+                surface_id: self.wl_surface_id,
+                buffer_id: image.buffer_id,
+                width: image.layout.width,
+                height: image.layout.height,
+                format: image.layout.format,
+                offset: image.layout.offset,
+                stride: image.layout.stride,
+            });
+        self.recorded.lock().expect("lock").presentations.push((
+            image.buffer_id,
+            image.layout,
+            ready_point,
+        ));
+
+        let next = MockPresentedFrame {
+            inner: Arc::new(Mutex::new(MockPresentedFrameInner {
+                surface_id: self.wl_surface_id,
+                buffer_id: image.buffer_id,
+                retired: false,
+                watcher: None,
+                event_log: Arc::clone(&self.event_log),
+            })),
+        };
+        let prev = self
+            .active_frame
+            .lock()
+            .expect("lock")
+            .replace(next.clone());
+        if let Some(prev_frame) = prev {
+            prev_frame.retire();
+        }
+        Ok(next)
+    }
+}
+
 #[derive(Debug, Default)]
 struct MockBackendState {
     now_ms: u32,
     surfaces: BTreeMap<u32, Arc<Mutex<RecordedSurface>>>,
+    image_surfaces: BTreeMap<u32, Vec<Arc<Mutex<RecordedImageSurface>>>>,
+    event_log: Arc<Mutex<Vec<MockSyncEvent>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -158,6 +515,8 @@ impl MockBackend {
             state: Arc::new(Mutex::new(MockBackendState {
                 now_ms: 1000,
                 surfaces: BTreeMap::new(),
+                image_surfaces: BTreeMap::new(),
+                event_log: Arc::new(Mutex::new(Vec::new())),
             })),
         }
     }
@@ -175,6 +534,40 @@ impl MockBackend {
             rec.pixels.clone(),
             rec.commits.clone(),
         ))
+    }
+
+    fn image_surface_snapshots(&self, wl_surface_id: u32) -> Vec<ImageSurfaceSnapshot> {
+        let guard = self.state.lock().expect("lock");
+        guard
+            .image_surfaces
+            .get(&wl_surface_id)
+            .map(|list| {
+                list.iter()
+                    .map(|rec| {
+                        let r = rec.lock().expect("lock");
+                        ImageSurfaceSnapshot {
+                            width: r.width,
+                            height: r.height,
+                            presentations: r.presentations.clone(),
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn event_log_handle(&self) -> Arc<Mutex<Vec<MockSyncEvent>>> {
+        Arc::clone(&self.state.lock().expect("lock").event_log)
+    }
+
+    fn sync_events(&self) -> Vec<MockSyncEvent> {
+        self.state
+            .lock()
+            .expect("lock")
+            .event_log
+            .lock()
+            .expect("lock")
+            .clone()
     }
 }
 
@@ -209,6 +602,12 @@ impl SurfaceHandle for MockSurface {
 impl DisplayBackend for MockBackend {
     type Buffer = MockSharedBuffer;
     type Surface = MockSurface;
+    type GpuBuffer = MockGpuBuffer;
+    type GpuImage = MockGpuImage;
+    type Timeline = MockTimeline;
+    type SignalSource = MockSignalSource;
+    type PresentedFrame = MockPresentedFrame;
+    type ImageSurface = MockImageSurface;
 
     fn output_mode(&self) -> OutputMode {
         self.mode
@@ -248,9 +647,103 @@ impl DisplayBackend for MockBackend {
             recorded,
         })
     }
+
+    async fn create_image_surface(
+        &self,
+        wl_surface_id: u32,
+        width: u32,
+        height: u32,
+        _input_tx: Option<Sender<SurfaceInputBatch>>,
+    ) -> Result<Self::ImageSurface, BackendError> {
+        let recorded = Arc::new(Mutex::new(RecordedImageSurface {
+            width,
+            height,
+            presentations: Vec::new(),
+        }));
+        let event_log = {
+            let mut guard = self.state.lock().expect("lock");
+            guard
+                .image_surfaces
+                .entry(wl_surface_id)
+                .or_default()
+                .push(Arc::clone(&recorded));
+            Arc::clone(&guard.event_log)
+        };
+        Ok(MockImageSurface {
+            wl_surface_id,
+            width,
+            height,
+            recorded,
+            active_frame: Mutex::new(None),
+            event_log,
+        })
+    }
+
+    async fn wait_timeline(
+        &self,
+        timeline: &Self::Timeline,
+        point: u64,
+    ) -> Result<(), BackendError> {
+        let observed = timeline.value()?;
+        self.state
+            .lock()
+            .expect("lock")
+            .event_log
+            .lock()
+            .expect("lock")
+            .push(MockSyncEvent::AcquireWait {
+                timeline_id: timeline.id(),
+                point,
+                observed_value: observed,
+            });
+        Ok(())
+    }
+
+    fn watch_presented_frame(
+        &self,
+        frame: Self::PresentedFrame,
+        wl_buffer_id: u32,
+        release_sync: Option<(Self::SignalSource, u64)>,
+        release_tx: Sender<u32>,
+    ) {
+        let already_retired = {
+            let mut guard = frame.inner.lock().expect("lock");
+            if guard.retired {
+                true
+            } else {
+                guard.watcher = Some(MockFrameWatcher {
+                    wl_buffer_id,
+                    release_sync: release_sync.clone(),
+                    release_tx: release_tx.clone(),
+                });
+                false
+            }
+        };
+        if already_retired {
+            if let Some((source, point)) = release_sync {
+                let _ = source.signal(point);
+            }
+            let _ = release_tx.try_send(wl_buffer_id);
+        }
+    }
 }
 
+type MockAttachment = BackendAttachment<MockBackend>;
+
 fn send(state: &mut ClientState<MockBackend>, builder: MessageBuilder<MockSharedBuffer>) -> bool {
+    let msg = builder.finish().expect("valid test message");
+    let atts = msg
+        .attachments
+        .into_iter()
+        .map(WireAttachment::SharedBuffer)
+        .collect();
+    block_on(state.process_incoming(&msg.bytes, atts))
+}
+
+fn send_with(
+    state: &mut ClientState<MockBackend>,
+    builder: MessageBuilder<MockAttachment>,
+) -> bool {
     let msg = builder.finish().expect("valid test message");
     block_on(state.process_incoming(&msg.bytes, msg.attachments))
 }
@@ -1330,5 +1823,1434 @@ fn xdg_lifecycle_edge_cases_and_subsurface_cycle_protection() {
                 .iter()
                 .any(|e| e.object_id == 13 && e.opcode == wl_keyboard::EVT_LEAVE)
         );
+    }
+}
+
+fn expect_protocol_error(
+    state: &mut ClientState<MockBackend>,
+    expected_obj: u32,
+    expected_code: u32,
+) {
+    assert!(state.is_terminated(), "expected connection termination");
+    let (evs, _) = decode_events(state.drain_outbox());
+    let err_ev = evs
+        .iter()
+        .find(|e| e.object_id == wl_display::OBJECT_ID && e.opcode == wl_display::EVT_ERROR)
+        .expect("expected wl_display.error event");
+    let mut empty = VecDeque::<MockSharedBuffer>::new();
+    let mut r = ArgReader::new(&err_ev.payload, &mut empty);
+    let obj = r.read_u32().unwrap();
+    let code = r.read_u32().unwrap();
+    let _msg = r.read_non_null_string().unwrap();
+    r.finish().unwrap();
+    assert_eq!(obj, expected_obj, "wrong error target object");
+    assert_eq!(code, expected_code, "wrong error code");
+}
+
+fn setup_dmabuf_and_syncobj_client(dmabuf_version: u32) -> (MockBackend, ClientState<MockBackend>) {
+    let backend = MockBackend::new(1280, 800);
+    let mut state = ClientState::new(backend.clone(), None);
+
+    let mut get_reg = MessageBuilder::new(wl_display::OBJECT_ID, wl_display::REQ_GET_REGISTRY);
+    get_reg.put_u32(2);
+    assert!(send(&mut state, get_reg));
+    let _ = state.drain_outbox();
+
+    // Global object IDs:
+    // 3 = wl_compositor, 4 = wl_shm, 5 = xdg_wm_base, 6 = wl_output,
+    // 7 = zwp_linux_dmabuf_v1, 8 = wp_linux_drm_syncobj_manager_v1
+    bind_global(&mut state, 2, GLOBAL_WL_COMPOSITOR, "wl_compositor", 5, 3);
+    bind_global(&mut state, 2, GLOBAL_WL_SHM, "wl_shm", 1, 4);
+    bind_global(&mut state, 2, GLOBAL_XDG_WM_BASE, "xdg_wm_base", 5, 5);
+    bind_global(&mut state, 2, GLOBAL_WL_OUTPUT, "wl_output", 4, 6);
+    bind_global(
+        &mut state,
+        2,
+        GLOBAL_ZWP_LINUX_DMABUF_V1,
+        "zwp_linux_dmabuf_v1",
+        dmabuf_version,
+        7,
+    );
+    bind_global(
+        &mut state,
+        2,
+        GLOBAL_WP_LINUX_DRM_SYNCOBJ_MANAGER_V1,
+        "wp_linux_drm_syncobj_manager_v1",
+        1,
+        8,
+    );
+    let _ = state.drain_outbox();
+    (backend, state)
+}
+
+struct PlaneParams {
+    plane_idx: u32,
+    offset: u32,
+    stride: u32,
+    modifier: u64,
+}
+
+fn send_dmabuf_add(
+    state: &mut ClientState<MockBackend>,
+    params_id: u32,
+    gpu_buf: MockGpuBuffer,
+    plane: PlaneParams,
+) -> bool {
+    let mut add =
+        MessageBuilder::<MockAttachment>::new(params_id, zwp_linux_buffer_params_v1::REQ_ADD);
+    add.put_u32(plane.plane_idx)
+        .put_u32(plane.offset)
+        .put_u32(plane.stride)
+        .put_u32((plane.modifier >> 32) as u32)
+        .put_u32(plane.modifier as u32)
+        .put_fd(WireAttachment::GpuBuffer(gpu_buf));
+    send_with(state, add)
+}
+
+fn create_dmabuf_immed(
+    state: &mut ClientState<MockBackend>,
+    ids: (u32, u32, u32),
+    gpu_buf: MockGpuBuffer,
+    dims: (i32, i32, u32),
+    format: u32,
+) {
+    let (dmabuf_id, params_id, buffer_id) = ids;
+    let (width, height, stride) = dims;
+    let mut cp = MessageBuilder::new(dmabuf_id, zwp_linux_dmabuf_v1::REQ_CREATE_PARAMS);
+    cp.put_u32(params_id);
+    assert!(send(state, cp));
+
+    assert!(send_dmabuf_add(
+        state,
+        params_id,
+        gpu_buf,
+        PlaneParams {
+            plane_idx: 0,
+            offset: 0,
+            stride,
+            modifier: drm_fourcc::DRM_FORMAT_MOD_LINEAR,
+        },
+    ));
+
+    let mut ci = MessageBuilder::new(params_id, zwp_linux_buffer_params_v1::REQ_CREATE_IMMED);
+    ci.put_u32(buffer_id)
+        .put_i32(width)
+        .put_i32(height)
+        .put_u32(format)
+        .put_u32(0);
+    assert!(send(state, ci));
+
+    assert!(send(
+        state,
+        MessageBuilder::new(params_id, zwp_linux_buffer_params_v1::REQ_DESTROY),
+    ));
+}
+
+#[test]
+fn dmabuf_global_discovery_v3_format_modifier_and_v4_feedback() {
+    let backend = MockBackend::new(1280, 800);
+    let mut state = ClientState::new(backend, None);
+
+    // 1. Registry advertises zwp_linux_dmabuf_v1 (v4) and wp_linux_drm_syncobj_manager_v1 (v1).
+    let mut get_reg = MessageBuilder::new(wl_display::OBJECT_ID, wl_display::REQ_GET_REGISTRY);
+    get_reg.put_u32(2);
+    assert!(send(&mut state, get_reg));
+
+    let (events, _) = decode_events(state.drain_outbox());
+    let mut empty = VecDeque::<MockSharedBuffer>::new();
+    let mut globals = BTreeMap::new();
+    for ev in events {
+        if ev.object_id == 2 && ev.opcode == wl_registry::EVT_GLOBAL {
+            let mut r = ArgReader::new(&ev.payload, &mut empty);
+            let name = r.read_u32().unwrap();
+            let iface = r.read_non_null_string().unwrap();
+            let ver = r.read_u32().unwrap();
+            r.finish().unwrap();
+            globals.insert(iface, (name, ver));
+        }
+    }
+    assert_eq!(
+        globals.get("zwp_linux_dmabuf_v1"),
+        Some(&(GLOBAL_ZWP_LINUX_DMABUF_V1, 4))
+    );
+    assert_eq!(
+        globals.get("wp_linux_drm_syncobj_manager_v1"),
+        Some(&(GLOBAL_WP_LINUX_DRM_SYNCOBJ_MANAGER_V1, 1))
+    );
+
+    // 2. Bind zwp_linux_dmabuf_v1 v3 -> receives format + modifier events for all 4 DRM formats.
+    bind_global(
+        &mut state,
+        2,
+        GLOBAL_ZWP_LINUX_DMABUF_V1,
+        "zwp_linux_dmabuf_v1",
+        3,
+        10,
+    );
+    let (v3_evs, _) = decode_events(state.drain_outbox());
+    let mut v3_formats = Vec::new();
+    let mut v3_modifiers = Vec::new();
+    for ev in v3_evs {
+        assert_eq!(ev.object_id, 10);
+        let mut r = ArgReader::new(&ev.payload, &mut empty);
+        match ev.opcode {
+            zwp_linux_dmabuf_v1::EVT_FORMAT => {
+                v3_formats.push(r.read_u32().unwrap());
+                r.finish().unwrap();
+            }
+            zwp_linux_dmabuf_v1::EVT_MODIFIER => {
+                let fmt = r.read_u32().unwrap();
+                let mod_hi = r.read_u32().unwrap();
+                let mod_lo = r.read_u32().unwrap();
+                r.finish().unwrap();
+                let modifier = (u64::from(mod_hi) << 32) | u64::from(mod_lo);
+                v3_modifiers.push((fmt, modifier));
+            }
+            other => panic!("unexpected v3 dmabuf event {other}"),
+        }
+    }
+    let expected_fourccs: Vec<u32> = SUPPORTED_DMABUF_FORMATS
+        .iter()
+        .map(|f| f.fourcc())
+        .collect();
+    assert_eq!(v3_formats, expected_fourccs);
+    assert_eq!(
+        v3_modifiers,
+        expected_fourccs
+            .iter()
+            .map(|&f| (f, drm_fourcc::DRM_FORMAT_MOD_LINEAR))
+            .collect::<Vec<_>>()
+    );
+
+    // 3. Bind zwp_linux_dmabuf_v1 v4 -> must NOT emit deprecated format/modifier on bind.
+    bind_global(
+        &mut state,
+        2,
+        GLOBAL_ZWP_LINUX_DMABUF_V1,
+        "zwp_linux_dmabuf_v1",
+        4,
+        11,
+    );
+    assert!(
+        state.drain_outbox().is_empty(),
+        "v4 bind must not send deprecated format/modifier events"
+    );
+
+    // 4. get_default_feedback(12) emits full v4 feedback sequence + sealed RO format_table fd.
+    let mut get_def_fb = MessageBuilder::new(11, zwp_linux_dmabuf_v1::REQ_GET_DEFAULT_FEEDBACK);
+    get_def_fb.put_u32(12);
+    assert!(send(&mut state, get_def_fb));
+
+    let (fb_evs, mut fb_atts) = decode_events(state.drain_outbox());
+    let opcodes: Vec<u16> = fb_evs
+        .iter()
+        .map(|e| {
+            assert_eq!(e.object_id, 12);
+            e.opcode
+        })
+        .collect();
+    assert_eq!(
+        opcodes,
+        vec![
+            zwp_linux_dmabuf_feedback_v1::EVT_FORMAT_TABLE,
+            zwp_linux_dmabuf_feedback_v1::EVT_MAIN_DEVICE,
+            zwp_linux_dmabuf_feedback_v1::EVT_TRANCHE_TARGET_DEVICE,
+            zwp_linux_dmabuf_feedback_v1::EVT_TRANCHE_FORMATS,
+            zwp_linux_dmabuf_feedback_v1::EVT_TRANCHE_FLAGS,
+            zwp_linux_dmabuf_feedback_v1::EVT_TRANCHE_DONE,
+            zwp_linux_dmabuf_feedback_v1::EVT_DONE,
+        ]
+    );
+
+    // Validate format_table SharedBuffer contents and attenuation.
+    let mut r_ft = ArgReader::new(&fb_evs[0].payload, &mut fb_atts);
+    let table_size = r_ft.read_u32().unwrap() as usize;
+    let table_fd = r_ft
+        .read_fd()
+        .expect("format_table must attach SharedBuffer");
+    r_ft.finish().unwrap();
+    assert!(table_fd.is_read_only());
+    assert!(table_fd.is_sealed());
+    assert_eq!(
+        table_size,
+        SUPPORTED_DMABUF_FORMATS.len() * FORMAT_TABLE_ENTRY_BYTES
+    );
+    let raw_table = table_fd.snapshot();
+    assert_eq!(raw_table.len(), table_size);
+    for (idx, &fmt) in SUPPORTED_DMABUF_FORMATS.iter().enumerate() {
+        let base = idx * FORMAT_TABLE_ENTRY_BYTES;
+        let entry_fourcc = u32::from_le_bytes(raw_table[base..base + 4].try_into().unwrap());
+        let entry_pad = u32::from_le_bytes(raw_table[base + 4..base + 8].try_into().unwrap());
+        let entry_mod = u64::from_le_bytes(raw_table[base + 8..base + 16].try_into().unwrap());
+        assert_eq!(entry_fourcc, fmt.fourcc());
+        assert_eq!(entry_pad, 0);
+        assert_eq!(entry_mod, drm_fourcc::DRM_FORMAT_MOD_LINEAR);
+    }
+
+    // Validate main_device & tranche_target_device match /dev/dri/renderD128 dev_t.
+    let expected_dev = drm_fourcc::DRM_RENDER_NODE_DEV.to_le_bytes();
+    let mut r_main = ArgReader::new(&fb_evs[1].payload, &mut empty);
+    assert_eq!(r_main.read_array().unwrap(), expected_dev);
+    let mut r_target = ArgReader::new(&fb_evs[2].payload, &mut empty);
+    assert_eq!(r_target.read_array().unwrap(), expected_dev);
+
+    // Validate tranche_formats u16 indices 0..4 and flags == 0 for default feedback.
+    let mut r_idx = ArgReader::new(&fb_evs[3].payload, &mut empty);
+    let idx_bytes = r_idx.read_array().unwrap();
+    let indices: Vec<u16> = idx_bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
+        .collect();
+    assert_eq!(indices, vec![0, 1, 2, 3]);
+
+    let mut r_flags = ArgReader::new(&fb_evs[4].payload, &mut empty);
+    assert_eq!(r_flags.read_u32().unwrap(), 0);
+
+    // 5. get_surface_feedback(14, surf=13) sets TRANCHE_FLAGS_SCANOUT.
+    bind_global(&mut state, 2, GLOBAL_WL_COMPOSITOR, "wl_compositor", 5, 3);
+    let mut cs = MessageBuilder::new(3, wl_compositor::REQ_CREATE_SURFACE);
+    cs.put_u32(13);
+    assert!(send(&mut state, cs));
+    let _ = state.drain_outbox();
+
+    let mut get_surf_fb = MessageBuilder::new(11, zwp_linux_dmabuf_v1::REQ_GET_SURFACE_FEEDBACK);
+    get_surf_fb.put_u32(14).put_u32(13);
+    assert!(send(&mut state, get_surf_fb));
+    let (sfb_evs, _) = decode_events(state.drain_outbox());
+    let mut r_sflags = ArgReader::new(&sfb_evs[4].payload, &mut empty);
+    assert_eq!(
+        r_sflags.read_u32().unwrap(),
+        zwp_linux_dmabuf_feedback_v1::TRANCHE_FLAGS_SCANOUT
+    );
+
+    // Destroy feedback objects cleanly.
+    assert!(send(
+        &mut state,
+        MessageBuilder::new(12, zwp_linux_dmabuf_feedback_v1::REQ_DESTROY),
+    ));
+    assert!(send(
+        &mut state,
+        MessageBuilder::new(14, zwp_linux_dmabuf_feedback_v1::REQ_DESTROY),
+    ));
+
+    // Calling get_default_feedback on a v3 dmabuf object fails with invalid_method.
+    let mut bad_v3_fb = MessageBuilder::new(10, zwp_linux_dmabuf_v1::REQ_GET_DEFAULT_FEEDBACK);
+    bad_v3_fb.put_u32(15);
+    assert!(!send(&mut state, bad_v3_fb));
+    expect_protocol_error(&mut state, 10, wl_display::ERROR_INVALID_METHOD);
+}
+
+#[test]
+fn dmabuf_buffer_params_create_create_immed_and_error_validation() {
+    // 1. Async create() success + all 4 DRM FourCC -> PixelFormat mappings + failed() path.
+    {
+        let (backend, mut state) = setup_dmabuf_and_syncobj_client(4);
+        let mut cs = MessageBuilder::new(3, wl_compositor::REQ_CREATE_SURFACE);
+        cs.put_u32(10);
+        assert!(send(&mut state, cs));
+
+        let format_cases = [
+            (drm_fourcc::DRM_FORMAT_ARGB8888, PixelFormat::Bgra8888),
+            (drm_fourcc::DRM_FORMAT_XRGB8888, PixelFormat::Bgrx8888),
+            (drm_fourcc::DRM_FORMAT_ABGR8888, PixelFormat::Rgba8888),
+            (drm_fourcc::DRM_FORMAT_XBGR8888, PixelFormat::Rgbx8888),
+        ];
+
+        for (i, &(fourcc, expected_px)) in format_cases.iter().enumerate() {
+            let params_id = 20 + (i as u32);
+            let mut cp = MessageBuilder::new(7, zwp_linux_dmabuf_v1::REQ_CREATE_PARAMS);
+            cp.put_u32(params_id);
+            assert!(send(&mut state, cp));
+
+            let gpu_buf = MockGpuBuffer::new(100 + i as u64, 4096);
+            assert!(send_dmabuf_add(
+                &mut state,
+                params_id,
+                gpu_buf,
+                PlaneParams {
+                    plane_idx: 0,
+                    offset: 64,
+                    stride: 128,
+                    modifier: drm_fourcc::DRM_FORMAT_MOD_LINEAR,
+                },
+            ));
+
+            let mut create = MessageBuilder::new(params_id, zwp_linux_buffer_params_v1::REQ_CREATE);
+            create.put_i32(16).put_i32(8).put_u32(fourcc).put_u32(0);
+            assert!(send(&mut state, create));
+
+            let (evs, _) = decode_events(state.drain_outbox());
+            assert_eq!(evs.len(), 1);
+            assert_eq!(evs[0].object_id, params_id);
+            assert_eq!(evs[0].opcode, zwp_linux_buffer_params_v1::EVT_CREATED);
+            let mut empty = VecDeque::<MockSharedBuffer>::new();
+            let mut r = ArgReader::new(&evs[0].payload, &mut empty);
+            let server_buf_id = r.read_u32().unwrap();
+            r.finish().unwrap();
+            assert!(server_buf_id >= FIRST_SERVER_OBJECT_ID);
+
+            // Present on surface 10 and verify exact Helios ImageLayout mapping.
+            let mut att = MessageBuilder::new(10, wl_surface::REQ_ATTACH);
+            att.put_u32(server_buf_id).put_i32(0).put_i32(0);
+            assert!(send(&mut state, att));
+            assert!(send(
+                &mut state,
+                MessageBuilder::new(10, wl_surface::REQ_COMMIT),
+            ));
+            let _ = state.drain_outbox();
+
+            let snaps = backend.image_surface_snapshots(10);
+            let (bid, layout, _) = snaps[0]
+                .presentations
+                .last()
+                .expect("recorded presentation");
+            assert_eq!(*bid, 100 + i as u64);
+            assert_eq!(layout.width, 16);
+            assert_eq!(layout.height, 8);
+            assert_eq!(layout.offset, 64);
+            assert_eq!(layout.stride, 128);
+            assert_eq!(layout.format, expected_px);
+        }
+
+        // Async create() with unsupported modifier -> EVT_FAILED (non-fatal!).
+        let mut cp = MessageBuilder::new(7, zwp_linux_dmabuf_v1::REQ_CREATE_PARAMS);
+        cp.put_u32(30);
+        assert!(send(&mut state, cp));
+        assert!(send_dmabuf_add(
+            &mut state,
+            30,
+            MockGpuBuffer::new(200, 4096),
+            PlaneParams {
+                plane_idx: 0,
+                offset: 0,
+                stride: 64,
+                modifier: 0x0100_0000_0000_0001, // non-linear tiled modifier
+            },
+        ));
+        let mut create_bad_mod = MessageBuilder::new(30, zwp_linux_buffer_params_v1::REQ_CREATE);
+        create_bad_mod
+            .put_i32(16)
+            .put_i32(8)
+            .put_u32(drm_fourcc::DRM_FORMAT_ARGB8888)
+            .put_u32(0);
+        assert!(send(&mut state, create_bad_mod));
+        assert!(!state.is_terminated());
+        let (evs, _) = decode_events(state.drain_outbox());
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].object_id, 30);
+        assert_eq!(evs[0].opcode, zwp_linux_buffer_params_v1::EVT_FAILED);
+
+        // Async create() when backend ImageBuffer::image() refuses -> EVT_FAILED (non-fatal!).
+        let mut cp2 = MessageBuilder::new(7, zwp_linux_dmabuf_v1::REQ_CREATE_PARAMS);
+        cp2.put_u32(31);
+        assert!(send(&mut state, cp2));
+        assert!(send_dmabuf_add(
+            &mut state,
+            31,
+            MockGpuBuffer::failing(201, 4096),
+            PlaneParams {
+                plane_idx: 0,
+                offset: 0,
+                stride: 64,
+                modifier: drm_fourcc::DRM_FORMAT_MOD_LINEAR,
+            },
+        ));
+        let mut create_fail = MessageBuilder::new(31, zwp_linux_buffer_params_v1::REQ_CREATE);
+        create_fail
+            .put_i32(16)
+            .put_i32(8)
+            .put_u32(drm_fourcc::DRM_FORMAT_ARGB8888)
+            .put_u32(0);
+        assert!(send(&mut state, create_fail));
+        assert!(!state.is_terminated());
+        let (evs2, _) = decode_events(state.drain_outbox());
+        assert_eq!(evs2[0].opcode, zwp_linux_buffer_params_v1::EVT_FAILED);
+
+        // Double-use of params 31 raises ERROR_ALREADY_USED.
+        let mut reuse = MessageBuilder::new(31, zwp_linux_buffer_params_v1::REQ_CREATE);
+        reuse
+            .put_i32(16)
+            .put_i32(8)
+            .put_u32(drm_fourcc::DRM_FORMAT_ARGB8888)
+            .put_u32(0);
+        assert!(!send(&mut state, reuse));
+        expect_protocol_error(
+            &mut state,
+            31,
+            zwp_linux_buffer_params_v1::ERROR_ALREADY_USED,
+        );
+    }
+
+    // 2. plane_idx out of bounds -> ERROR_PLANE_IDX.
+    {
+        let (_, mut state) = setup_dmabuf_and_syncobj_client(4);
+        let mut cp = MessageBuilder::new(7, zwp_linux_dmabuf_v1::REQ_CREATE_PARAMS);
+        cp.put_u32(20);
+        assert!(send(&mut state, cp));
+        assert!(!send_dmabuf_add(
+            &mut state,
+            20,
+            MockGpuBuffer::new(1, 4096),
+            PlaneParams {
+                plane_idx: 4,
+                offset: 0,
+                stride: 64,
+                modifier: drm_fourcc::DRM_FORMAT_MOD_LINEAR,
+            },
+        ));
+        expect_protocol_error(&mut state, 20, zwp_linux_buffer_params_v1::ERROR_PLANE_IDX);
+    }
+
+    // 3. Duplicate plane_idx -> ERROR_PLANE_SET.
+    {
+        let (_, mut state) = setup_dmabuf_and_syncobj_client(4);
+        let mut cp = MessageBuilder::new(7, zwp_linux_dmabuf_v1::REQ_CREATE_PARAMS);
+        cp.put_u32(20);
+        assert!(send(&mut state, cp));
+        assert!(send_dmabuf_add(
+            &mut state,
+            20,
+            MockGpuBuffer::new(1, 4096),
+            PlaneParams {
+                plane_idx: 0,
+                offset: 0,
+                stride: 64,
+                modifier: drm_fourcc::DRM_FORMAT_MOD_LINEAR,
+            },
+        ));
+        assert!(!send_dmabuf_add(
+            &mut state,
+            20,
+            MockGpuBuffer::new(2, 4096),
+            PlaneParams {
+                plane_idx: 0,
+                offset: 0,
+                stride: 64,
+                modifier: drm_fourcc::DRM_FORMAT_MOD_LINEAR,
+            },
+        ));
+        expect_protocol_error(&mut state, 20, zwp_linux_buffer_params_v1::ERROR_PLANE_SET);
+    }
+
+    // 4. Incomplete planes (0 planes, or 2 planes for single-plane format) -> ERROR_INCOMPLETE.
+    for extra_planes in [false, true] {
+        let (_, mut state) = setup_dmabuf_and_syncobj_client(4);
+        let mut cp = MessageBuilder::new(7, zwp_linux_dmabuf_v1::REQ_CREATE_PARAMS);
+        cp.put_u32(20);
+        assert!(send(&mut state, cp));
+        if extra_planes {
+            assert!(send_dmabuf_add(
+                &mut state,
+                20,
+                MockGpuBuffer::new(1, 4096),
+                PlaneParams {
+                    plane_idx: 0,
+                    offset: 0,
+                    stride: 64,
+                    modifier: drm_fourcc::DRM_FORMAT_MOD_LINEAR,
+                },
+            ));
+            assert!(send_dmabuf_add(
+                &mut state,
+                20,
+                MockGpuBuffer::new(2, 4096),
+                PlaneParams {
+                    plane_idx: 1,
+                    offset: 0,
+                    stride: 64,
+                    modifier: drm_fourcc::DRM_FORMAT_MOD_LINEAR,
+                },
+            ));
+        }
+        let mut ci = MessageBuilder::new(20, zwp_linux_buffer_params_v1::REQ_CREATE_IMMED);
+        ci.put_u32(21)
+            .put_i32(16)
+            .put_i32(8)
+            .put_u32(drm_fourcc::DRM_FORMAT_ARGB8888)
+            .put_u32(0);
+        assert!(!send(&mut state, ci));
+        expect_protocol_error(&mut state, 20, zwp_linux_buffer_params_v1::ERROR_INCOMPLETE);
+    }
+
+    // 5. Invalid format -> ERROR_INVALID_FORMAT.
+    {
+        let (_, mut state) = setup_dmabuf_and_syncobj_client(4);
+        let mut cp = MessageBuilder::new(7, zwp_linux_dmabuf_v1::REQ_CREATE_PARAMS);
+        cp.put_u32(20);
+        assert!(send(&mut state, cp));
+        assert!(send_dmabuf_add(
+            &mut state,
+            20,
+            MockGpuBuffer::new(1, 4096),
+            PlaneParams {
+                plane_idx: 0,
+                offset: 0,
+                stride: 64,
+                modifier: drm_fourcc::DRM_FORMAT_MOD_LINEAR,
+            },
+        ));
+        let mut ci = MessageBuilder::new(20, zwp_linux_buffer_params_v1::REQ_CREATE_IMMED);
+        ci.put_u32(21)
+            .put_i32(16)
+            .put_i32(8)
+            .put_u32(drm_fourcc::fourcc(b'N', b'V', b'1', b'2'))
+            .put_u32(0);
+        assert!(!send(&mut state, ci));
+        expect_protocol_error(
+            &mut state,
+            20,
+            zwp_linux_buffer_params_v1::ERROR_INVALID_FORMAT,
+        );
+    }
+
+    // 6. Invalid dimensions (<= 0) -> ERROR_INVALID_DIMENSIONS.
+    {
+        let (_, mut state) = setup_dmabuf_and_syncobj_client(4);
+        let mut cp = MessageBuilder::new(7, zwp_linux_dmabuf_v1::REQ_CREATE_PARAMS);
+        cp.put_u32(20);
+        assert!(send(&mut state, cp));
+        assert!(send_dmabuf_add(
+            &mut state,
+            20,
+            MockGpuBuffer::new(1, 4096),
+            PlaneParams {
+                plane_idx: 0,
+                offset: 0,
+                stride: 64,
+                modifier: drm_fourcc::DRM_FORMAT_MOD_LINEAR,
+            },
+        ));
+        let mut ci = MessageBuilder::new(20, zwp_linux_buffer_params_v1::REQ_CREATE_IMMED);
+        ci.put_u32(21)
+            .put_i32(0)
+            .put_i32(8)
+            .put_u32(drm_fourcc::DRM_FORMAT_ARGB8888)
+            .put_u32(0);
+        assert!(!send(&mut state, ci));
+        expect_protocol_error(
+            &mut state,
+            20,
+            zwp_linux_buffer_params_v1::ERROR_INVALID_DIMENSIONS,
+        );
+    }
+
+    // 7. Stride too small & offset + stride * height > buffer.size() -> ERROR_OUT_OF_BOUNDS.
+    for (offset, stride, buf_size) in [(0_u32, 60_u32, 4096_u64), (256, 64, 512)] {
+        let (_, mut state) = setup_dmabuf_and_syncobj_client(4);
+        let mut cp = MessageBuilder::new(7, zwp_linux_dmabuf_v1::REQ_CREATE_PARAMS);
+        cp.put_u32(20);
+        assert!(send(&mut state, cp));
+        assert!(send_dmabuf_add(
+            &mut state,
+            20,
+            MockGpuBuffer::new(1, buf_size),
+            PlaneParams {
+                plane_idx: 0,
+                offset,
+                stride,
+                modifier: drm_fourcc::DRM_FORMAT_MOD_LINEAR,
+            },
+        ));
+        let mut ci = MessageBuilder::new(20, zwp_linux_buffer_params_v1::REQ_CREATE_IMMED);
+        ci.put_u32(21)
+            .put_i32(16)
+            .put_i32(8)
+            .put_u32(drm_fourcc::DRM_FORMAT_ARGB8888)
+            .put_u32(0);
+        assert!(!send(&mut state, ci));
+        expect_protocol_error(
+            &mut state,
+            20,
+            zwp_linux_buffer_params_v1::ERROR_OUT_OF_BOUNDS,
+        );
+    }
+
+    // 8. create_immed with unsupported modifier or flags -> ERROR_INVALID_WL_BUFFER.
+    for (modifier, flags) in [
+        (drm_fourcc::DRM_FORMAT_MOD_INVALID, 0_u32),
+        (
+            drm_fourcc::DRM_FORMAT_MOD_LINEAR,
+            zwp_linux_buffer_params_v1::FLAGS_Y_INVERT,
+        ),
+    ] {
+        let (_, mut state) = setup_dmabuf_and_syncobj_client(4);
+        let mut cp = MessageBuilder::new(7, zwp_linux_dmabuf_v1::REQ_CREATE_PARAMS);
+        cp.put_u32(20);
+        assert!(send(&mut state, cp));
+        assert!(send_dmabuf_add(
+            &mut state,
+            20,
+            MockGpuBuffer::new(1, 4096),
+            PlaneParams {
+                plane_idx: 0,
+                offset: 0,
+                stride: 64,
+                modifier,
+            },
+        ));
+        let mut ci = MessageBuilder::new(20, zwp_linux_buffer_params_v1::REQ_CREATE_IMMED);
+        ci.put_u32(21)
+            .put_i32(16)
+            .put_i32(8)
+            .put_u32(drm_fourcc::DRM_FORMAT_ARGB8888)
+            .put_u32(flags);
+        assert!(!send(&mut state, ci));
+        expect_protocol_error(
+            &mut state,
+            20,
+            zwp_linux_buffer_params_v1::ERROR_INVALID_WL_BUFFER,
+        );
+    }
+
+    // 9. add() after create_immed() -> ERROR_ALREADY_USED.
+    {
+        let (_, mut state) = setup_dmabuf_and_syncobj_client(4);
+        let mut cp = MessageBuilder::new(7, zwp_linux_dmabuf_v1::REQ_CREATE_PARAMS);
+        cp.put_u32(20);
+        assert!(send(&mut state, cp));
+        assert!(send_dmabuf_add(
+            &mut state,
+            20,
+            MockGpuBuffer::new(1, 4096),
+            PlaneParams {
+                plane_idx: 0,
+                offset: 0,
+                stride: 64,
+                modifier: drm_fourcc::DRM_FORMAT_MOD_LINEAR,
+            },
+        ));
+        let mut ci = MessageBuilder::new(20, zwp_linux_buffer_params_v1::REQ_CREATE_IMMED);
+        ci.put_u32(21)
+            .put_i32(16)
+            .put_i32(8)
+            .put_u32(drm_fourcc::DRM_FORMAT_ARGB8888)
+            .put_u32(0);
+        assert!(send(&mut state, ci));
+        assert!(!send_dmabuf_add(
+            &mut state,
+            20,
+            MockGpuBuffer::new(2, 4096),
+            PlaneParams {
+                plane_idx: 1,
+                offset: 0,
+                stride: 64,
+                modifier: drm_fourcc::DRM_FORMAT_MOD_LINEAR,
+            },
+        ));
+        expect_protocol_error(
+            &mut state,
+            20,
+            zwp_linux_buffer_params_v1::ERROR_ALREADY_USED,
+        );
+    }
+}
+
+#[test]
+fn dmabuf_zero_copy_presentation_implicit_sync_resize_and_capability_drop() {
+    let (backend, mut state) = setup_dmabuf_and_syncobj_client(4);
+
+    // Create wl_surface(10) + xdg_surface(11) + xdg_toplevel(12) and complete initial configure.
+    let mut cs = MessageBuilder::new(3, wl_compositor::REQ_CREATE_SURFACE);
+    cs.put_u32(10);
+    assert!(send(&mut state, cs));
+    let mut gx = MessageBuilder::new(5, xdg_wm_base::REQ_GET_XDG_SURFACE);
+    gx.put_u32(11).put_u32(10);
+    assert!(send(&mut state, gx));
+    let mut gt = MessageBuilder::new(11, xdg_surface::REQ_GET_TOPLEVEL);
+    gt.put_u32(12);
+    assert!(send(&mut state, gt));
+    assert!(send(
+        &mut state,
+        MessageBuilder::new(10, wl_surface::REQ_COMMIT),
+    ));
+    let (cfg_evs, _) = decode_events(state.drain_outbox());
+    let mut empty = VecDeque::<MockSharedBuffer>::new();
+    let serial = cfg_evs
+        .iter()
+        .find(|e| e.object_id == 11 && e.opcode == xdg_surface::EVT_CONFIGURE)
+        .map(|e| ArgReader::new(&e.payload, &mut empty).read_u32().unwrap())
+        .expect("initial configure serial");
+    let mut ack = MessageBuilder::new(11, xdg_surface::REQ_ACK_CONFIGURE);
+    ack.put_u32(serial);
+    assert!(send(&mut state, ack));
+
+    // Create two GPU dma-buf wl_buffers: 32x16 (id=20) and 64x32 (id=21).
+    let gpu1 = MockGpuBuffer::new(1, 32 * 16 * 4);
+    let gpu2 = MockGpuBuffer::new(2, 64 * 32 * 4);
+    create_dmabuf_immed(
+        &mut state,
+        (7, 30, 20),
+        gpu1.clone(),
+        (32, 16, 32 * 4),
+        drm_fourcc::DRM_FORMAT_XRGB8888,
+    );
+    create_dmabuf_immed(
+        &mut state,
+        (7, 31, 21),
+        gpu2.clone(),
+        (64, 32, 64 * 4),
+        drm_fourcc::DRM_FORMAT_ARGB8888,
+    );
+    let _ = state.drain_outbox();
+
+    // Commit frame 1 (32x16) with implicit sync.
+    let mut att1 = MessageBuilder::new(10, wl_surface::REQ_ATTACH);
+    att1.put_u32(20).put_i32(0).put_i32(0);
+    assert!(send(&mut state, att1));
+    assert!(send(
+        &mut state,
+        MessageBuilder::new(10, wl_surface::REQ_COMMIT),
+    ));
+
+    // Must use zero-copy ImageSurface, NEVER a CPU Surface.
+    assert!(
+        backend.surface_snapshot(10).is_none(),
+        "dma-buf surface must never allocate or fall back to CPU Surface"
+    );
+    let snaps1 = backend.image_surface_snapshots(10);
+    assert_eq!(snaps1.len(), 1);
+    assert_eq!((snaps1[0].width, snaps1[0].height), (32, 16));
+    assert_eq!(snaps1[0].presentations.len(), 1);
+    assert_eq!(snaps1[0].presentations[0].0, 1);
+    assert_eq!(snaps1[0].presentations[0].1.format, PixelFormat::Bgrx8888);
+    assert_eq!(snaps1[0].presentations[0].2, 1); // implicit sync point 1
+
+    // Frame 1 is actively presented: wl_surface.enter sent, wl_buffer.release(20) NOT sent yet.
+    let (evs1, _) = decode_events(state.drain_outbox());
+    assert!(
+        evs1.iter()
+            .any(|e| e.object_id == 10 && e.opcode == wl_surface::EVT_ENTER)
+    );
+    assert!(
+        !evs1
+            .iter()
+            .any(|e| e.object_id == 20 && e.opcode == wl_buffer::EVT_RELEASE),
+        "active presented dma-buf must not be released before replacement"
+    );
+
+    // Resize to 64x32 by attaching buffer 21 -> old ImageSurface dropped -> buffer 20 released!
+    let mut att2 = MessageBuilder::new(10, wl_surface::REQ_ATTACH);
+    att2.put_u32(21).put_i32(0).put_i32(0);
+    assert!(send(&mut state, att2));
+    assert!(send(
+        &mut state,
+        MessageBuilder::new(10, wl_surface::REQ_COMMIT),
+    ));
+    let (evs2, _) = decode_events(state.drain_outbox());
+    assert!(
+        evs2.iter()
+            .any(|e| e.object_id == 20 && e.opcode == wl_buffer::EVT_RELEASE),
+        "replacing image surface on resize must emit wl_buffer.release for frame 1"
+    );
+    let snaps2 = backend.image_surface_snapshots(10);
+    assert_eq!(snaps2.len(), 2);
+    assert_eq!((snaps2[1].width, snaps2[1].height), (64, 32));
+
+    // Unmap via attach(null) + commit -> buffer 21 released.
+    let mut att_null = MessageBuilder::new(10, wl_surface::REQ_ATTACH);
+    att_null.put_u32(0).put_i32(0).put_i32(0);
+    assert!(send(&mut state, att_null));
+    assert!(send(
+        &mut state,
+        MessageBuilder::new(10, wl_surface::REQ_COMMIT),
+    ));
+    let (evs3, _) = decode_events(state.drain_outbox());
+    assert!(
+        evs3.iter()
+            .any(|e| e.object_id == 21 && e.opcode == wl_buffer::EVT_RELEASE),
+        "unmapping surface must retire frame 2 and emit wl_buffer.release"
+    );
+
+    // Destroy wl_buffers -> all bridge GPU buffer/image holds drop back to strong_count == 1.
+    assert!(send(
+        &mut state,
+        MessageBuilder::new(20, wl_buffer::REQ_DESTROY),
+    ));
+    assert!(send(
+        &mut state,
+        MessageBuilder::new(21, wl_buffer::REQ_DESTROY),
+    ));
+    assert_eq!(gpu1.strong_count(), 1);
+    assert_eq!(gpu2.strong_count(), 1);
+}
+
+#[test]
+fn syncobj_explicit_sync_ordering_64bit_points_retirement_and_timeline_destroy() {
+    let (backend, mut state) = setup_dmabuf_and_syncobj_client(4);
+    let log = backend.event_log_handle();
+
+    // Create surface(10) and syncobj_surface(15).
+    let mut cs = MessageBuilder::new(3, wl_compositor::REQ_CREATE_SURFACE);
+    cs.put_u32(10);
+    assert!(send(&mut state, cs));
+
+    let mut get_sync = MessageBuilder::new(8, wp_linux_drm_syncobj_manager_v1::REQ_GET_SURFACE);
+    get_sync.put_u32(15).put_u32(10);
+    assert!(send(&mut state, get_sync));
+
+    // Import acquire timeline (SignalSource id=1, signaled to high 64-bit point)
+    // and release timeline (SignalSource id=2, starts at 0).
+    let acq_pt1: u64 = (1_u64 << 33) | 7;
+    let rel_pt1: u64 = (1_u64 << 34) | 11;
+    let acq_pt2: u64 = acq_pt1 + 1;
+    let rel_pt2: u64 = rel_pt1 + 1;
+
+    let acq_source = MockSignalSource::new(1, acq_pt2, None);
+    let rel_source = MockSignalSource::new(2, 0, Some(log));
+
+    let mut imp_acq = MessageBuilder::<MockAttachment>::new(
+        8,
+        wp_linux_drm_syncobj_manager_v1::REQ_IMPORT_TIMELINE,
+    );
+    imp_acq
+        .put_u32(16)
+        .put_fd(WireAttachment::Timeline(acq_source.reader()));
+    assert!(send_with(&mut state, imp_acq));
+
+    let mut imp_rel = MessageBuilder::<MockAttachment>::new(
+        8,
+        wp_linux_drm_syncobj_manager_v1::REQ_IMPORT_TIMELINE,
+    );
+    imp_rel
+        .put_u32(17)
+        .put_fd(WireAttachment::SignalSource(rel_source.clone()));
+    assert!(send_with(&mut state, imp_rel));
+
+    // Create two 16x16 dma-buf buffers (20, 21).
+    let gpu1 = MockGpuBuffer::new(11, 16 * 16 * 4);
+    let gpu2 = MockGpuBuffer::new(12, 16 * 16 * 4);
+    create_dmabuf_immed(
+        &mut state,
+        (7, 30, 20),
+        gpu1,
+        (16, 16, 64),
+        drm_fourcc::DRM_FORMAT_ABGR8888,
+    );
+    create_dmabuf_immed(
+        &mut state,
+        (7, 31, 21),
+        gpu2,
+        (16, 16, 64),
+        drm_fourcc::DRM_FORMAT_ABGR8888,
+    );
+    let _ = state.drain_outbox();
+
+    // Commit frame 1 with explicit acquire/release points.
+    let mut att1 = MessageBuilder::new(10, wl_surface::REQ_ATTACH);
+    att1.put_u32(20).put_i32(0).put_i32(0);
+    assert!(send(&mut state, att1));
+
+    let mut set_acq1 =
+        MessageBuilder::new(15, wp_linux_drm_syncobj_surface_v1::REQ_SET_ACQUIRE_POINT);
+    set_acq1
+        .put_u32(16)
+        .put_u32((acq_pt1 >> 32) as u32)
+        .put_u32(acq_pt1 as u32);
+    assert!(send(&mut state, set_acq1));
+
+    let mut set_rel1 =
+        MessageBuilder::new(15, wp_linux_drm_syncobj_surface_v1::REQ_SET_RELEASE_POINT);
+    set_rel1
+        .put_u32(17)
+        .put_u32((rel_pt1 >> 32) as u32)
+        .put_u32(rel_pt1 as u32);
+    assert!(send(&mut state, set_rel1));
+
+    assert!(send(
+        &mut state,
+        MessageBuilder::new(10, wl_surface::REQ_COMMIT),
+    ));
+    let _ = state.drain_outbox();
+
+    // Frame 1 is presented: acquire waited BEFORE present, release NOT signaled yet!
+    assert_eq!(rel_source.value(), 0);
+    assert_eq!(
+        backend.sync_events(),
+        vec![
+            MockSyncEvent::AcquireWait {
+                timeline_id: 1,
+                point: acq_pt1,
+                observed_value: acq_pt2,
+            },
+            MockSyncEvent::PresentImage {
+                surface_id: 10,
+                buffer_id: 11,
+                width: 16,
+                height: 16,
+                format: PixelFormat::Rgba8888,
+                offset: 0,
+                stride: 64,
+            },
+        ]
+    );
+
+    // Stage frame 2, then destroy both Wayland timeline objects BEFORE commit!
+    // Per spec, already-set points must still take effect on commit.
+    let mut att2 = MessageBuilder::new(10, wl_surface::REQ_ATTACH);
+    att2.put_u32(21).put_i32(0).put_i32(0);
+    assert!(send(&mut state, att2));
+
+    let mut set_acq2 =
+        MessageBuilder::new(15, wp_linux_drm_syncobj_surface_v1::REQ_SET_ACQUIRE_POINT);
+    set_acq2
+        .put_u32(16)
+        .put_u32((acq_pt2 >> 32) as u32)
+        .put_u32(acq_pt2 as u32);
+    assert!(send(&mut state, set_acq2));
+
+    let mut set_rel2 =
+        MessageBuilder::new(15, wp_linux_drm_syncobj_surface_v1::REQ_SET_RELEASE_POINT);
+    set_rel2
+        .put_u32(17)
+        .put_u32((rel_pt2 >> 32) as u32)
+        .put_u32(rel_pt2 as u32);
+    assert!(send(&mut state, set_rel2));
+
+    assert!(send(
+        &mut state,
+        MessageBuilder::new(16, wp_linux_drm_syncobj_timeline_v1::REQ_DESTROY),
+    ));
+    assert!(send(
+        &mut state,
+        MessageBuilder::new(17, wp_linux_drm_syncobj_timeline_v1::REQ_DESTROY),
+    ));
+    let _ = state.drain_outbox();
+
+    assert!(send(
+        &mut state,
+        MessageBuilder::new(10, wl_surface::REQ_COMMIT),
+    ));
+    let (evs2, _) = decode_events(state.drain_outbox());
+
+    // Presenting frame 2 retired frame 1 -> rel_source signaled to rel_pt1 AND wl_buffer.release(20)!
+    assert_eq!(rel_source.value(), rel_pt1);
+    assert!(
+        evs2.iter()
+            .any(|e| e.object_id == 20 && e.opcode == wl_buffer::EVT_RELEASE)
+    );
+    assert!(
+        !evs2
+            .iter()
+            .any(|e| e.object_id == 21 && e.opcode == wl_buffer::EVT_RELEASE)
+    );
+
+    // Destroy buffer 21 while presented, then destroy wl_surface(10):
+    // rel_source MUST still be signaled to rel_pt2, while wl_buffer.release(21) must NOT be sent
+    // for the destroyed wl_buffer ID!
+    assert!(send(
+        &mut state,
+        MessageBuilder::new(21, wl_buffer::REQ_DESTROY),
+    ));
+    let _ = state.drain_outbox();
+
+    assert!(send(
+        &mut state,
+        MessageBuilder::new(10, wl_surface::REQ_DESTROY),
+    ));
+    let (evs3, _) = decode_events(state.drain_outbox());
+    assert_eq!(rel_source.value(), rel_pt2);
+    assert!(
+        !evs3
+            .iter()
+            .any(|e| e.object_id == 21 && e.opcode == wl_buffer::EVT_RELEASE),
+        "must not emit wl_buffer.release for an already-destroyed wl_buffer"
+    );
+
+    // Verify full deterministic ordering: acquire1 -> present1 -> acquire2 -> present2 -> retire1 -> release1 -> retire2 -> release2.
+    assert_eq!(
+        backend.sync_events(),
+        vec![
+            MockSyncEvent::AcquireWait {
+                timeline_id: 1,
+                point: acq_pt1,
+                observed_value: acq_pt2,
+            },
+            MockSyncEvent::PresentImage {
+                surface_id: 10,
+                buffer_id: 11,
+                width: 16,
+                height: 16,
+                format: PixelFormat::Rgba8888,
+                offset: 0,
+                stride: 64,
+            },
+            MockSyncEvent::AcquireWait {
+                timeline_id: 1,
+                point: acq_pt2,
+                observed_value: acq_pt2,
+            },
+            MockSyncEvent::PresentImage {
+                surface_id: 10,
+                buffer_id: 12,
+                width: 16,
+                height: 16,
+                format: PixelFormat::Rgba8888,
+                offset: 0,
+                stride: 64,
+            },
+            MockSyncEvent::FrameRetired {
+                surface_id: 10,
+                buffer_id: 11,
+            },
+            MockSyncEvent::ReleaseSignaled {
+                timeline_id: 2,
+                point: rel_pt1,
+            },
+            MockSyncEvent::FrameRetired {
+                surface_id: 10,
+                buffer_id: 12,
+            },
+            MockSyncEvent::ReleaseSignaled {
+                timeline_id: 2,
+                point: rel_pt2,
+            },
+        ]
+    );
+}
+
+#[test]
+fn syncobj_protocol_error_cases() {
+    // 1. surface_exists when calling get_surface twice (and allowed again after destroy).
+    {
+        let (_, mut state) = setup_dmabuf_and_syncobj_client(4);
+        let mut cs = MessageBuilder::new(3, wl_compositor::REQ_CREATE_SURFACE);
+        cs.put_u32(10);
+        assert!(send(&mut state, cs));
+
+        let mut gs1 = MessageBuilder::new(8, wp_linux_drm_syncobj_manager_v1::REQ_GET_SURFACE);
+        gs1.put_u32(11).put_u32(10);
+        assert!(send(&mut state, gs1));
+
+        // Destroy and re-create succeeds.
+        assert!(send(
+            &mut state,
+            MessageBuilder::new(11, wp_linux_drm_syncobj_surface_v1::REQ_DESTROY),
+        ));
+        let mut gs2 = MessageBuilder::new(8, wp_linux_drm_syncobj_manager_v1::REQ_GET_SURFACE);
+        gs2.put_u32(12).put_u32(10);
+        assert!(send(&mut state, gs2));
+
+        // Second active get_surface fails with ERROR_SURFACE_EXISTS.
+        let mut gs3 = MessageBuilder::new(8, wp_linux_drm_syncobj_manager_v1::REQ_GET_SURFACE);
+        gs3.put_u32(13).put_u32(10);
+        assert!(!send(&mut state, gs3));
+        expect_protocol_error(
+            &mut state,
+            8,
+            wp_linux_drm_syncobj_manager_v1::ERROR_SURFACE_EXISTS,
+        );
+    }
+
+    // 2. import_timeline with wrong fd attachment (SharedBuffer) -> ERROR_INVALID_TIMELINE.
+    {
+        let (_, mut state) = setup_dmabuf_and_syncobj_client(4);
+        let mut imp = MessageBuilder::<MockAttachment>::new(
+            8,
+            wp_linux_drm_syncobj_manager_v1::REQ_IMPORT_TIMELINE,
+        );
+        imp.put_u32(11)
+            .put_fd(WireAttachment::SharedBuffer(MockSharedBuffer::new(16)));
+        assert!(!send_with(&mut state, imp));
+        expect_protocol_error(
+            &mut state,
+            8,
+            wp_linux_drm_syncobj_manager_v1::ERROR_INVALID_TIMELINE,
+        );
+    }
+
+    // 3. set_acquire_point after wl_surface.destroy -> ERROR_NO_SURFACE.
+    {
+        let (_, mut state) = setup_dmabuf_and_syncobj_client(4);
+        let mut cs = MessageBuilder::new(3, wl_compositor::REQ_CREATE_SURFACE);
+        cs.put_u32(10);
+        assert!(send(&mut state, cs));
+        let mut gs = MessageBuilder::new(8, wp_linux_drm_syncobj_manager_v1::REQ_GET_SURFACE);
+        gs.put_u32(11).put_u32(10);
+        assert!(send(&mut state, gs));
+        let mut imp = MessageBuilder::<MockAttachment>::new(
+            8,
+            wp_linux_drm_syncobj_manager_v1::REQ_IMPORT_TIMELINE,
+        );
+        imp.put_u32(12)
+            .put_fd(WireAttachment::SignalSource(MockSignalSource::new(
+                1, 0, None,
+            )));
+        assert!(send_with(&mut state, imp));
+
+        assert!(send(
+            &mut state,
+            MessageBuilder::new(10, wl_surface::REQ_DESTROY),
+        ));
+        let mut set_acq =
+            MessageBuilder::new(11, wp_linux_drm_syncobj_surface_v1::REQ_SET_ACQUIRE_POINT);
+        set_acq.put_u32(12).put_u32(0).put_u32(1);
+        assert!(!send(&mut state, set_acq));
+        expect_protocol_error(
+            &mut state,
+            11,
+            wp_linux_drm_syncobj_surface_v1::ERROR_NO_SURFACE,
+        );
+    }
+
+    // 4. Acquire or release point without an attached buffer -> ERROR_NO_BUFFER.
+    for attach_null in [false, true] {
+        let (_, mut state) = setup_dmabuf_and_syncobj_client(4);
+        let mut cs = MessageBuilder::new(3, wl_compositor::REQ_CREATE_SURFACE);
+        cs.put_u32(10);
+        assert!(send(&mut state, cs));
+        let mut gs = MessageBuilder::new(8, wp_linux_drm_syncobj_manager_v1::REQ_GET_SURFACE);
+        gs.put_u32(11).put_u32(10);
+        assert!(send(&mut state, gs));
+        let mut imp = MessageBuilder::<MockAttachment>::new(
+            8,
+            wp_linux_drm_syncobj_manager_v1::REQ_IMPORT_TIMELINE,
+        );
+        imp.put_u32(12)
+            .put_fd(WireAttachment::SignalSource(MockSignalSource::new(
+                1, 1, None,
+            )));
+        assert!(send_with(&mut state, imp));
+
+        if attach_null {
+            let mut att = MessageBuilder::new(10, wl_surface::REQ_ATTACH);
+            att.put_u32(0).put_i32(0).put_i32(0);
+            assert!(send(&mut state, att));
+        }
+        let mut set_acq =
+            MessageBuilder::new(11, wp_linux_drm_syncobj_surface_v1::REQ_SET_ACQUIRE_POINT);
+        set_acq.put_u32(12).put_u32(0).put_u32(1);
+        assert!(send(&mut state, set_acq));
+
+        assert!(!send(
+            &mut state,
+            MessageBuilder::new(10, wl_surface::REQ_COMMIT),
+        ));
+        expect_protocol_error(
+            &mut state,
+            11,
+            wp_linux_drm_syncobj_surface_v1::ERROR_NO_BUFFER,
+        );
+    }
+
+    // 5. Explicit sync point on a wl_shm buffer -> ERROR_UNSUPPORTED_BUFFER.
+    {
+        let (_, mut state) = setup_dmabuf_and_syncobj_client(4);
+        let mut cs = MessageBuilder::new(3, wl_compositor::REQ_CREATE_SURFACE);
+        cs.put_u32(10);
+        assert!(send(&mut state, cs));
+        let mut gs = MessageBuilder::new(8, wp_linux_drm_syncobj_manager_v1::REQ_GET_SURFACE);
+        gs.put_u32(11).put_u32(10);
+        assert!(send(&mut state, gs));
+        let mut imp = MessageBuilder::<MockAttachment>::new(
+            8,
+            wp_linux_drm_syncobj_manager_v1::REQ_IMPORT_TIMELINE,
+        );
+        imp.put_u32(12)
+            .put_fd(WireAttachment::SignalSource(MockSignalSource::new(
+                1, 1, None,
+            )));
+        assert!(send_with(&mut state, imp));
+
+        let shm = MockSharedBuffer::new(64);
+        let mut cp = MessageBuilder::new(4, wl_shm::REQ_CREATE_POOL);
+        cp.put_u32(20).put_i32(64).put_fd(shm);
+        assert!(send(&mut state, cp));
+        let mut cb = MessageBuilder::new(20, wl_shm_pool::REQ_CREATE_BUFFER);
+        cb.put_u32(21)
+            .put_i32(0)
+            .put_i32(4)
+            .put_i32(4)
+            .put_i32(16)
+            .put_u32(wl_shm::FORMAT_XRGB8888);
+        assert!(send(&mut state, cb));
+
+        let mut att = MessageBuilder::new(10, wl_surface::REQ_ATTACH);
+        att.put_u32(21).put_i32(0).put_i32(0);
+        assert!(send(&mut state, att));
+        let mut set_acq =
+            MessageBuilder::new(11, wp_linux_drm_syncobj_surface_v1::REQ_SET_ACQUIRE_POINT);
+        set_acq.put_u32(12).put_u32(0).put_u32(1);
+        assert!(send(&mut state, set_acq));
+        let mut set_rel =
+            MessageBuilder::new(11, wp_linux_drm_syncobj_surface_v1::REQ_SET_RELEASE_POINT);
+        set_rel.put_u32(12).put_u32(0).put_u32(2);
+        assert!(send(&mut state, set_rel));
+
+        assert!(!send(
+            &mut state,
+            MessageBuilder::new(10, wl_surface::REQ_COMMIT),
+        ));
+        expect_protocol_error(
+            &mut state,
+            11,
+            wp_linux_drm_syncobj_surface_v1::ERROR_UNSUPPORTED_BUFFER,
+        );
+    }
+
+    // 6. Acquire without release -> ERROR_NO_RELEASE_POINT; release without acquire -> ERROR_NO_ACQUIRE_POINT.
+    for (set_acq, set_rel, expected_err) in [
+        (
+            true,
+            false,
+            wp_linux_drm_syncobj_surface_v1::ERROR_NO_RELEASE_POINT,
+        ),
+        (
+            false,
+            true,
+            wp_linux_drm_syncobj_surface_v1::ERROR_NO_ACQUIRE_POINT,
+        ),
+    ] {
+        let (_, mut state) = setup_dmabuf_and_syncobj_client(4);
+        let mut cs = MessageBuilder::new(3, wl_compositor::REQ_CREATE_SURFACE);
+        cs.put_u32(10);
+        assert!(send(&mut state, cs));
+        let mut gs = MessageBuilder::new(8, wp_linux_drm_syncobj_manager_v1::REQ_GET_SURFACE);
+        gs.put_u32(11).put_u32(10);
+        assert!(send(&mut state, gs));
+        let mut imp = MessageBuilder::<MockAttachment>::new(
+            8,
+            wp_linux_drm_syncobj_manager_v1::REQ_IMPORT_TIMELINE,
+        );
+        imp.put_u32(12)
+            .put_fd(WireAttachment::SignalSource(MockSignalSource::new(
+                1, 1, None,
+            )));
+        assert!(send_with(&mut state, imp));
+        create_dmabuf_immed(
+            &mut state,
+            (7, 30, 20),
+            MockGpuBuffer::new(1, 256),
+            (4, 4, 16),
+            drm_fourcc::DRM_FORMAT_ARGB8888,
+        );
+        let mut att = MessageBuilder::new(10, wl_surface::REQ_ATTACH);
+        att.put_u32(20).put_i32(0).put_i32(0);
+        assert!(send(&mut state, att));
+        if set_acq {
+            let mut req =
+                MessageBuilder::new(11, wp_linux_drm_syncobj_surface_v1::REQ_SET_ACQUIRE_POINT);
+            req.put_u32(12).put_u32(0).put_u32(1);
+            assert!(send(&mut state, req));
+        }
+        if set_rel {
+            let mut req =
+                MessageBuilder::new(11, wp_linux_drm_syncobj_surface_v1::REQ_SET_RELEASE_POINT);
+            req.put_u32(12).put_u32(0).put_u32(2);
+            assert!(send(&mut state, req));
+        }
+        assert!(!send(
+            &mut state,
+            MessageBuilder::new(10, wl_surface::REQ_COMMIT),
+        ));
+        expect_protocol_error(&mut state, 11, expected_err);
+    }
+
+    // 7. Same timeline with acquire_point >= release_point -> ERROR_CONFLICTING_POINTS.
+    for (acq_pt, rel_pt) in [(5_u32, 5_u32), (6, 5)] {
+        let (_, mut state) = setup_dmabuf_and_syncobj_client(4);
+        let mut cs = MessageBuilder::new(3, wl_compositor::REQ_CREATE_SURFACE);
+        cs.put_u32(10);
+        assert!(send(&mut state, cs));
+        let mut gs = MessageBuilder::new(8, wp_linux_drm_syncobj_manager_v1::REQ_GET_SURFACE);
+        gs.put_u32(11).put_u32(10);
+        assert!(send(&mut state, gs));
+        let mut imp = MessageBuilder::<MockAttachment>::new(
+            8,
+            wp_linux_drm_syncobj_manager_v1::REQ_IMPORT_TIMELINE,
+        );
+        imp.put_u32(12)
+            .put_fd(WireAttachment::SignalSource(MockSignalSource::new(
+                1, 10, None,
+            )));
+        assert!(send_with(&mut state, imp));
+        create_dmabuf_immed(
+            &mut state,
+            (7, 30, 20),
+            MockGpuBuffer::new(1, 256),
+            (4, 4, 16),
+            drm_fourcc::DRM_FORMAT_ARGB8888,
+        );
+        let mut att = MessageBuilder::new(10, wl_surface::REQ_ATTACH);
+        att.put_u32(20).put_i32(0).put_i32(0);
+        assert!(send(&mut state, att));
+        let mut req_acq =
+            MessageBuilder::new(11, wp_linux_drm_syncobj_surface_v1::REQ_SET_ACQUIRE_POINT);
+        req_acq.put_u32(12).put_u32(0).put_u32(acq_pt);
+        assert!(send(&mut state, req_acq));
+        let mut req_rel =
+            MessageBuilder::new(11, wp_linux_drm_syncobj_surface_v1::REQ_SET_RELEASE_POINT);
+        req_rel.put_u32(12).put_u32(0).put_u32(rel_pt);
+        assert!(send(&mut state, req_rel));
+
+        assert!(!send(
+            &mut state,
+            MessageBuilder::new(10, wl_surface::REQ_COMMIT),
+        ));
+        expect_protocol_error(
+            &mut state,
+            11,
+            wp_linux_drm_syncobj_surface_v1::ERROR_CONFLICTING_POINTS,
+        );
+    }
+
+    // 8. Failed acquire timeline fails presentation AND fails the release timeline cleanly.
+    {
+        let (_, mut state) = setup_dmabuf_and_syncobj_client(4);
+        let mut cs = MessageBuilder::new(3, wl_compositor::REQ_CREATE_SURFACE);
+        cs.put_u32(10);
+        assert!(send(&mut state, cs));
+        let mut gs = MessageBuilder::new(8, wp_linux_drm_syncobj_manager_v1::REQ_GET_SURFACE);
+        gs.put_u32(11).put_u32(10);
+        assert!(send(&mut state, gs));
+
+        let acq_src = MockSignalSource::new(1, 0, None);
+        acq_src.fail();
+        let rel_src = MockSignalSource::new(2, 0, None);
+        let acq_reader = acq_src.reader();
+        assert!(acq_reader.is_failed());
+
+        let mut imp1 = MessageBuilder::<MockAttachment>::new(
+            8,
+            wp_linux_drm_syncobj_manager_v1::REQ_IMPORT_TIMELINE,
+        );
+        imp1.put_u32(12)
+            .put_fd(WireAttachment::Timeline(acq_reader));
+        assert!(send_with(&mut state, imp1));
+
+        let mut imp2 = MessageBuilder::<MockAttachment>::new(
+            8,
+            wp_linux_drm_syncobj_manager_v1::REQ_IMPORT_TIMELINE,
+        );
+        imp2.put_u32(13)
+            .put_fd(WireAttachment::SignalSource(rel_src.clone()));
+        assert!(send_with(&mut state, imp2));
+
+        create_dmabuf_immed(
+            &mut state,
+            (7, 30, 20),
+            MockGpuBuffer::new(1, 256),
+            (4, 4, 16),
+            drm_fourcc::DRM_FORMAT_ARGB8888,
+        );
+        let mut att = MessageBuilder::new(10, wl_surface::REQ_ATTACH);
+        att.put_u32(20).put_i32(0).put_i32(0);
+        assert!(send(&mut state, att));
+        let mut req_acq =
+            MessageBuilder::new(11, wp_linux_drm_syncobj_surface_v1::REQ_SET_ACQUIRE_POINT);
+        req_acq.put_u32(12).put_u32(0).put_u32(1);
+        assert!(send(&mut state, req_acq));
+        let mut req_rel =
+            MessageBuilder::new(11, wp_linux_drm_syncobj_surface_v1::REQ_SET_RELEASE_POINT);
+        req_rel.put_u32(13).put_u32(0).put_u32(1);
+        assert!(send(&mut state, req_rel));
+
+        assert!(!send(
+            &mut state,
+            MessageBuilder::new(10, wl_surface::REQ_COMMIT),
+        ));
+        assert!(rel_src.is_failed());
+        expect_protocol_error(&mut state, 10, wl_display::ERROR_IMPLEMENTATION);
     }
 }
