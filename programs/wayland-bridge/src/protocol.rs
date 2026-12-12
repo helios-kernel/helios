@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! Wayland core (1.22+) and `xdg-shell` protocol opcodes, constants, and globals.
+//! Wayland core (1.22+), `xdg-shell`, `zwp_linux_dmabuf_v1`, and
+//! `wp_linux_drm_syncobj_v1` protocol opcodes, constants, and globals.
 
 /// Global registry entry advertised via `wl_registry.global`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,6 +18,8 @@ pub const GLOBAL_XDG_WM_BASE: u32 = 4;
 pub const GLOBAL_WL_SEAT: u32 = 5;
 pub const GLOBAL_WL_OUTPUT: u32 = 6;
 pub const GLOBAL_WL_DATA_DEVICE_MANAGER: u32 = 7;
+pub const GLOBAL_ZWP_LINUX_DMABUF_V1: u32 = 8;
+pub const GLOBAL_WP_LINUX_DRM_SYNCOBJ_MANAGER_V1: u32 = 9;
 
 /// All globals advertised to every Wayland client on `wl_display.get_registry`.
 pub const ADVERTISED_GLOBALS: &[GlobalSpec] = &[
@@ -54,6 +57,16 @@ pub const ADVERTISED_GLOBALS: &[GlobalSpec] = &[
         name: GLOBAL_WL_DATA_DEVICE_MANAGER,
         interface: "wl_data_device_manager",
         version: 3,
+    },
+    GlobalSpec {
+        name: GLOBAL_ZWP_LINUX_DMABUF_V1,
+        interface: "zwp_linux_dmabuf_v1",
+        version: 4,
+    },
+    GlobalSpec {
+        name: GLOBAL_WP_LINUX_DRM_SYNCOBJ_MANAGER_V1,
+        interface: "wp_linux_drm_syncobj_manager_v1",
+        version: 1,
     },
 ];
 
@@ -362,4 +375,103 @@ pub mod wl_data_offer {
     pub const EVT_OFFER: u16 = 0;
     pub const EVT_SOURCE_ACTIONS: u16 = 1;
     pub const EVT_ACTION: u16 = 2;
+}
+
+/// DRM FourCC pixel format codes, modifiers, and render node `dev_t`.
+pub mod drm_fourcc {
+    /// Encodes a 4-character DRM FourCC code (`fourcc_code(a, b, c, d)`).
+    #[must_use]
+    pub const fn fourcc(a: u8, b: u8, c: u8, d: u8) -> u32 {
+        (a as u32) | ((b as u32) << 8) | ((c as u32) << 16) | ((d as u32) << 24)
+    }
+
+    /// `[31:0] A:R:G:B 8:8:8:8` little-endian (memory bytes `[B, G, R, A]`).
+    pub const DRM_FORMAT_ARGB8888: u32 = fourcc(b'A', b'R', b'2', b'4');
+    /// `[31:0] X:R:G:B 8:8:8:8` little-endian (memory bytes `[B, G, R, X]`).
+    pub const DRM_FORMAT_XRGB8888: u32 = fourcc(b'X', b'R', b'2', b'4');
+    /// `[31:0] A:B:G:R 8:8:8:8` little-endian (memory bytes `[R, G, B, A]`).
+    pub const DRM_FORMAT_ABGR8888: u32 = fourcc(b'A', b'B', b'2', b'4');
+    /// `[31:0] X:B:G:R 8:8:8:8` little-endian (memory bytes `[R, G, B, X]`).
+    pub const DRM_FORMAT_XBGR8888: u32 = fourcc(b'X', b'B', b'2', b'4');
+
+    /// Linear row-major layout modifier (`DRM_FORMAT_MOD_LINEAR`).
+    pub const DRM_FORMAT_MOD_LINEAR: u64 = 0;
+    /// Explicit invalid / implicit-tiling sentinel (`DRM_FORMAT_MOD_INVALID`).
+    pub const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
+
+    /// Linux `new_encode_dev(major, minor)` for `/dev/dri/renderD128` (`226:128`).
+    pub const DRM_RENDER_NODE_DEV: u64 = ((226_u64 & 0xfff) << 8) | (128_u64 & 0xff);
+}
+
+pub mod zwp_linux_dmabuf_v1 {
+    pub const REQ_DESTROY: u16 = 0;
+    pub const REQ_CREATE_PARAMS: u16 = 1;
+    pub const REQ_GET_DEFAULT_FEEDBACK: u16 = 2;
+    pub const REQ_GET_SURFACE_FEEDBACK: u16 = 3;
+
+    pub const EVT_FORMAT: u16 = 0;
+    pub const EVT_MODIFIER: u16 = 1;
+}
+
+pub mod zwp_linux_buffer_params_v1 {
+    pub const REQ_DESTROY: u16 = 0;
+    pub const REQ_ADD: u16 = 1;
+    pub const REQ_CREATE: u16 = 2;
+    pub const REQ_CREATE_IMMED: u16 = 3;
+
+    pub const EVT_CREATED: u16 = 0;
+    pub const EVT_FAILED: u16 = 1;
+
+    pub const ERROR_ALREADY_USED: u32 = 0;
+    pub const ERROR_PLANE_IDX: u32 = 1;
+    pub const ERROR_PLANE_SET: u32 = 2;
+    pub const ERROR_INCOMPLETE: u32 = 3;
+    pub const ERROR_INVALID_FORMAT: u32 = 4;
+    pub const ERROR_INVALID_DIMENSIONS: u32 = 5;
+    pub const ERROR_OUT_OF_BOUNDS: u32 = 6;
+    pub const ERROR_INVALID_WL_BUFFER: u32 = 7;
+
+    pub const FLAGS_Y_INVERT: u32 = 1;
+    pub const FLAGS_INTERLACED: u32 = 2;
+    pub const FLAGS_BOTTOM_FIRST: u32 = 4;
+}
+
+pub mod zwp_linux_dmabuf_feedback_v1 {
+    pub const REQ_DESTROY: u16 = 0;
+
+    pub const EVT_DONE: u16 = 0;
+    pub const EVT_FORMAT_TABLE: u16 = 1;
+    pub const EVT_MAIN_DEVICE: u16 = 2;
+    pub const EVT_TRANCHE_DONE: u16 = 3;
+    pub const EVT_TRANCHE_TARGET_DEVICE: u16 = 4;
+    pub const EVT_TRANCHE_FORMATS: u16 = 5;
+    pub const EVT_TRANCHE_FLAGS: u16 = 6;
+
+    pub const TRANCHE_FLAGS_SCANOUT: u32 = 1;
+}
+
+pub mod wp_linux_drm_syncobj_manager_v1 {
+    pub const REQ_DESTROY: u16 = 0;
+    pub const REQ_GET_SURFACE: u16 = 1;
+    pub const REQ_IMPORT_TIMELINE: u16 = 2;
+
+    pub const ERROR_SURFACE_EXISTS: u32 = 0;
+    pub const ERROR_INVALID_TIMELINE: u32 = 1;
+}
+
+pub mod wp_linux_drm_syncobj_timeline_v1 {
+    pub const REQ_DESTROY: u16 = 0;
+}
+
+pub mod wp_linux_drm_syncobj_surface_v1 {
+    pub const REQ_DESTROY: u16 = 0;
+    pub const REQ_SET_ACQUIRE_POINT: u16 = 1;
+    pub const REQ_SET_RELEASE_POINT: u16 = 2;
+
+    pub const ERROR_NO_SURFACE: u32 = 1;
+    pub const ERROR_UNSUPPORTED_BUFFER: u32 = 2;
+    pub const ERROR_NO_BUFFER: u32 = 3;
+    pub const ERROR_NO_ACQUIRE_POINT: u32 = 4;
+    pub const ERROR_NO_RELEASE_POINT: u32 = 5;
+    pub const ERROR_CONFLICTING_POINTS: u32 = 6;
 }
