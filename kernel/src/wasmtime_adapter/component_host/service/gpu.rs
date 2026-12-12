@@ -21,14 +21,14 @@ use wasmtime::component::{
     StreamResult,
 };
 
-use crate::ComponentHostNetwork;
 use crate::buffer::{Buffer, GuestMemory, Span, ViewError, ViewGroup, ViewId, ViewTable};
 use crate::gpu::{
-    BlobCreate, BlobMapping, CompletionSignal, Gpu3dServiceError, GpuBlob, GpuClient, GpuContext,
-    GpuFenceReader, GpuImage, InlineCommands, MAX_EXECUTE_BYTES, SessionId, SubmitCommands,
-    SubmitCompletion,
+    BlobCreate, BlobMapping, CompletionSignal, Gpu3dServiceError, GpuBlob, GpuBuffer, GpuClient,
+    GpuContext, GpuFenceReader, GpuImage, InlineCommands, MAX_EXECUTE_BYTES, SessionId,
+    SubmitCommands, SubmitCompletion,
 };
 use crate::wasmtime_adapter::bindings::gpu::bindings::helios::system::gpu as gpu_wit;
+use crate::{ComponentHostNetwork, SharedTimeline};
 
 use super::super::{StoreData, caller_memory, view_trap};
 
@@ -313,6 +313,46 @@ where
     }
 }
 
+impl<CpuImpl, Net, StorageImpl, VsockImpl> gpu_wit::HostImageBuffer
+    for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
+where
+    CpuImpl: helios_hal::cpu::Cpu + Clone,
+    Net: ComponentHostNetwork,
+    StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
+{
+    fn size(&mut self, buffer: Resource<GpuBuffer>) -> wasmtime::Result<u64> {
+        Ok(self.table.get(&buffer)?.size())
+    }
+
+    fn image(
+        &mut self,
+        buffer: Resource<GpuBuffer>,
+        layout: gpu_wit::ImageLayout,
+    ) -> wasmtime::Result<Result<Resource<GpuImage>, gpu_wit::Error>> {
+        let image = match self.table.get(&buffer)?.image(
+            DisplayMode::new(layout.width, layout.height),
+            from_wit_format(layout.format),
+            layout.offset,
+            layout.stride,
+        ) {
+            Ok(image) => image,
+            Err(error) => return Ok(Err(to_wit_error(error))),
+        };
+        Ok(Ok(self.table.push(image)?))
+    }
+
+    fn ready(&mut self, buffer: Resource<GpuBuffer>) -> wasmtime::Result<Resource<SharedTimeline>> {
+        let timeline = self.table.get(&buffer)?.ready_timeline();
+        Ok(self.table.push(timeline)?)
+    }
+
+    fn drop(&mut self, buffer: Resource<GpuBuffer>) -> wasmtime::Result<()> {
+        self.table.delete(buffer)?;
+        Ok(())
+    }
+}
+
 impl<CpuImpl, Net, StorageImpl, VsockImpl> gpu_wit::Host
     for StoreData<CpuImpl, Net, StorageImpl, VsockImpl>
 where
@@ -421,6 +461,21 @@ where
             Err(error) => return Ok(Err(to_wit_error(error))),
         };
         Ok(Ok(self.table.push(image)?))
+    }
+
+    fn export_buffer(
+        &mut self,
+        handle: Resource<BlobHandle>,
+    ) -> wasmtime::Result<Result<Resource<GpuBuffer>, gpu_wit::Error>> {
+        let blob = self.table.get(&handle)?;
+        if !self.device.gpu().is_current(blob.blob.session()) {
+            return Ok(Err(gpu_wit::Error::SessionEnded));
+        }
+        let exported = match blob.blob.export_buffer() {
+            Ok(exported) => exported,
+            Err(error) => return Ok(Err(to_wit_error(error))),
+        };
+        Ok(Ok(self.table.push(exported)?))
     }
 
     fn resource_id(&mut self, handle: Resource<BlobHandle>) -> wasmtime::Result<u32> {

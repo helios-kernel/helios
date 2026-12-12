@@ -2,8 +2,10 @@
 
 //! Typed error hierarchy for `helios-wayland-bridge`.
 
+use helios_api::gpu::GpuError;
 use helios_api::ipc::{BufferError, IpcError};
 use helios_api::surface::SurfaceError;
+use helios_api::sync::TimelineError;
 use thiserror::Error;
 
 use crate::protocol::wl_display;
@@ -81,17 +83,27 @@ impl ProtocolError {
     }
 }
 
-/// Backend errors from Helios IPC, shared buffers, or desktop surfaces.
+/// Backend errors from Helios IPC, shared buffers, GPU images, sync timelines, or desktop surfaces.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum BackendError {
     #[error("surface error: {0}")]
     Surface(#[from] SurfaceError),
+    #[error("gpu error: {0}")]
+    Gpu(#[from] GpuError),
+    #[error("timeline error: {0:?}")]
+    Timeline(TimelineError),
     #[error("shared buffer error: {0:?}")]
     Buffer(BufferError),
     #[error("IPC transport error: {0:?}")]
     Ipc(IpcError),
     #[error("backend operation failed: {0}")]
     Other(String),
+}
+
+impl From<TimelineError> for BackendError {
+    fn from(error: TimelineError) -> Self {
+        Self::Timeline(error)
+    }
 }
 
 impl From<BufferError> for BackendError {

@@ -1,13 +1,16 @@
 //! Standalone user-mode Wayland server bridge (`programs/wayland-bridge`).
 //!
-//! Speaks the Wayland 1.22+ and `xdg-shell` wire protocol over Helios's
-//! cross-ABI `helios:system/ipc` socket and `SharedBuffer` bridge, backed
-//! strictly by `helios:system/surface`. Keeps complete fault isolation from
+//! Speaks the Wayland 1.22+, `xdg-shell`, `zwp_linux_dmabuf_v1`, and
+//! `wp_linux_drm_syncobj_v1` wire protocols over Helios's cross-ABI
+//! `helios:system/ipc` socket and capability attachment bridge, backed
+//! strictly by `helios:system/surface` (`surface` for `wl_shm`, zero-copy
+//! `image-surface` for `dma-buf`). Keeps complete fault isolation from
 //! `programs/compositor` and the kernel: a malformed client receives a typed
 //! `wl_display.error` and is disconnected without ever panicking or affecting
 //! the compositor.
 
 pub mod backend;
+pub mod dmabuf;
 pub mod error;
 pub mod helios_backend;
 pub mod input;

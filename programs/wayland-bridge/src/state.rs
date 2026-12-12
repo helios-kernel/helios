@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! Core Wayland 1.22+ and `xdg-shell` client connection state machine.
+//! Core Wayland 1.22+, `xdg-shell`, `zwp_linux_dmabuf_v1`, and
+//! `wp_linux_drm_syncobj_v1` client connection state machine.
 //!
 //! Pure safe Rust, fully deterministic and testable on the host against an
 //! in-memory [`DisplayBackend`], and identical to the code executed in the
@@ -9,20 +10,30 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
-use helios_api::channel::Sender;
+use helios_api::channel::{Receiver, Sender, bounded};
 
-use crate::backend::{DisplayBackend, SharedBufferHandle, SurfaceHandle, SurfaceInputBatch};
+use crate::backend::{
+    BackendAttachment, DisplayBackend, GpuBufferHandle, ImageSurfaceHandle, SharedBufferHandle,
+    SignalSourceHandle, SurfaceHandle, SurfaceInputBatch, WireAttachment,
+};
+use crate::dmabuf::{
+    DmaBufBuffer, DmaBufImportFailure, DmaBufPlane, MAX_DMABUF_PLANES, SUPPORTED_DMABUF_FORMATS,
+    encode_format_table, import_dmabuf_buffer,
+};
 use crate::error::{ProtocolError, WireError};
 use crate::input::{EvdevEvent, SeatEvent, SeatInputTranslator};
 use crate::keymap::xkb_keymap_bytes;
 use crate::protocol::{
     ADVERTISED_GLOBALS, FIRST_SERVER_OBJECT_ID, GLOBAL_WL_COMPOSITOR,
     GLOBAL_WL_DATA_DEVICE_MANAGER, GLOBAL_WL_OUTPUT, GLOBAL_WL_SEAT, GLOBAL_WL_SHM,
-    GLOBAL_WL_SUBCOMPOSITOR, GLOBAL_XDG_WM_BASE, MAX_CLIENT_OBJECT_ID, wl_buffer, wl_callback,
+    GLOBAL_WL_SUBCOMPOSITOR, GLOBAL_WP_LINUX_DRM_SYNCOBJ_MANAGER_V1, GLOBAL_XDG_WM_BASE,
+    GLOBAL_ZWP_LINUX_DMABUF_V1, MAX_CLIENT_OBJECT_ID, drm_fourcc, wl_buffer, wl_callback,
     wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source,
     wl_display, wl_keyboard, wl_output, wl_pointer, wl_region, wl_registry, wl_seat, wl_shm,
-    wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface, wl_touch, xdg_popup, xdg_positioner,
-    xdg_surface, xdg_toplevel, xdg_wm_base,
+    wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface, wl_touch,
+    wp_linux_drm_syncobj_manager_v1, wp_linux_drm_syncobj_surface_v1,
+    wp_linux_drm_syncobj_timeline_v1, xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel,
+    xdg_wm_base, zwp_linux_buffer_params_v1, zwp_linux_dmabuf_feedback_v1, zwp_linux_dmabuf_v1,
 };
 use crate::shm::{
     BlitOptions, BlitTarget, BufferBacking, DamageRect, RectI32, ShmBuffer, ShmBufferSpec, ShmPool,
@@ -47,6 +58,9 @@ const MAX_MIME_TYPES: usize = 64;
 
 /// Maximum unacknowledged configure serials remembered per `xdg_surface`.
 const MAX_PENDING_CONFIGURES: usize = 32;
+
+/// Capacity of the internal buffer-release notification channel.
+const DEFAULT_RELEASE_QUEUE_DEPTH: usize = 128;
 
 /// Wayland interface identity stored in the per-client object table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,6 +90,12 @@ pub enum ObjectKind {
     DataDevice,
     DataSource,
     DataOffer,
+    LinuxDmabuf,
+    LinuxBufferParams,
+    LinuxDmabufFeedback,
+    SyncobjManager,
+    SyncobjTimeline,
+    SyncobjSurface,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,16 +139,32 @@ struct CommittedShmFrame {
     bytes: Vec<u8>,
 }
 
+enum CommittedFrame<D: DisplayBackend> {
+    Shm(CommittedShmFrame),
+    DmaBuf(DmaBufBuffer<D::GpuBuffer, D::GpuImage>),
+}
+
+impl<D: DisplayBackend> CommittedFrame<D> {
+    const fn dimensions(&self) -> (u32, u32) {
+        match self {
+            Self::Shm(shm) => (shm.spec.width, shm.spec.height),
+            Self::DmaBuf(dmabuf) => (dmabuf.spec.width, dmabuf.spec.height),
+        }
+    }
+}
+
 struct SurfaceState<D: DisplayBackend> {
     role: SurfaceRole,
     xdg_surface_id: Option<u32>,
+    syncobj_surface_id: Option<u32>,
     buffer_scale: i32,
     buffer_transform: i32,
     opaque_region: Option<Vec<RectI32>>,
     input_region: Option<Vec<RectI32>>,
     pending: PendingSurfaceState,
-    committed: Option<CommittedShmFrame>,
+    committed: Option<CommittedFrame<D>>,
     helios_surface: Option<D::Surface>,
+    helios_image_surface: Option<D::ImageSurface>,
     entered_outputs: Vec<u32>,
     /// Ordered list of child `wl_subsurface` IDs (bottom to top).
     subsurfaces: Vec<u32>,
@@ -139,6 +175,7 @@ impl<D: DisplayBackend> Default for SurfaceState<D> {
         Self {
             role: SurfaceRole::None,
             xdg_surface_id: None,
+            syncobj_surface_id: None,
             buffer_scale: 1,
             buffer_transform: 0,
             opaque_region: None,
@@ -146,6 +183,7 @@ impl<D: DisplayBackend> Default for SurfaceState<D> {
             pending: PendingSurfaceState::default(),
             committed: None,
             helios_surface: None,
+            helios_image_surface: None,
             entered_outputs: Vec::new(),
             subsurfaces: Vec::new(),
         }
@@ -157,9 +195,75 @@ struct RegionState {
     rects: Vec<RectI32>,
 }
 
-#[derive(Debug)]
-struct BufferState<B> {
-    backing: BufferBacking<B>,
+struct BufferState<D: DisplayBackend> {
+    backing: BufferBacking<D::Buffer, D::GpuBuffer, D::GpuImage>,
+}
+
+struct DmaBufParamsState<G> {
+    planes: BTreeMap<u32, DmaBufPlane<G>>,
+    used: bool,
+}
+
+impl<G> Default for DmaBufParamsState<G> {
+    fn default() -> Self {
+        Self {
+            planes: BTreeMap::new(),
+            used: false,
+        }
+    }
+}
+
+#[derive(Clone)]
+enum SyncTimelineBacking<T, S> {
+    ReadOnly(T),
+    SignalSource(S),
+}
+
+impl<T, S> SyncTimelineBacking<T, S>
+where
+    T: Clone,
+    S: SignalSourceHandle<Timeline = T>,
+{
+    fn reader(&self) -> T {
+        match self {
+            Self::ReadOnly(tl) => tl.clone(),
+            Self::SignalSource(src) => src.reader(),
+        }
+    }
+
+    fn as_signal_source(&self) -> Option<S> {
+        match self {
+            Self::ReadOnly(_) => None,
+            Self::SignalSource(src) => Some(src.clone()),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct SyncTimelineState<T, S> {
+    uid: u64,
+    backing: SyncTimelineBacking<T, S>,
+}
+
+struct PendingSyncPoint<T, S> {
+    timeline: SyncTimelineState<T, S>,
+    point: u64,
+}
+
+struct SyncobjSurfaceState<T, S> {
+    /// Associated `wl_surface` object ID, or `None` once that `wl_surface` has
+    /// been destroyed (inert state raising `ERROR_NO_SURFACE`).
+    surface_id: Option<u32>,
+    pending_acquire: Option<PendingSyncPoint<T, S>>,
+    pending_release: Option<PendingSyncPoint<T, S>>,
+}
+
+struct DmaBufCommitPlan<D: DisplayBackend> {
+    buffer_id: u32,
+    dmabuf: DmaBufBuffer<D::GpuBuffer, D::GpuImage>,
+    ready_timeline: D::Timeline,
+    ready_point: u64,
+    release_sync: Option<(D::SignalSource, u64)>,
 }
 
 #[derive(Debug)]
@@ -256,14 +360,20 @@ struct DataOfferState {
 pub struct ClientState<D: DisplayBackend> {
     backend: D,
     input_tx: Option<Sender<SurfaceInputBatch>>,
-    decoder: WireDecoder<D::Buffer>,
+    release_tx: Sender<u32>,
+    internal_release_rx: Option<Receiver<u32>>,
+    decoder: WireDecoder<BackendAttachment<D>>,
     objects: BTreeMap<u32, ObjectEntry>,
     next_server_id: u32,
     next_serial: u32,
+    next_timeline_uid: u64,
     surfaces: BTreeMap<u32, SurfaceState<D>>,
     regions: BTreeMap<u32, RegionState>,
     shm_pools: BTreeMap<u32, Arc<ShmPool<D::Buffer>>>,
-    buffers: BTreeMap<u32, BufferState<D::Buffer>>,
+    buffers: BTreeMap<u32, BufferState<D>>,
+    dmabuf_params: BTreeMap<u32, DmaBufParamsState<D::GpuBuffer>>,
+    syncobj_timelines: BTreeMap<u32, SyncTimelineState<D::Timeline, D::SignalSource>>,
+    syncobj_surfaces: BTreeMap<u32, SyncobjSurfaceState<D::Timeline, D::SignalSource>>,
     subsurfaces: BTreeMap<u32, SubsurfaceState>,
     xdg_wm_bases: BTreeMap<u32, XdgWmBaseState>,
     xdg_positioners: BTreeMap<u32, XdgPositionerState>,
@@ -293,17 +403,24 @@ impl<D: DisplayBackend> ClientState<D> {
                 version: 1,
             },
         );
+        let (release_tx, internal_release_rx) = bounded(DEFAULT_RELEASE_QUEUE_DEPTH);
         Self {
             backend,
             input_tx,
+            release_tx,
+            internal_release_rx: Some(internal_release_rx),
             decoder: WireDecoder::new(),
             objects,
             next_server_id: FIRST_SERVER_OBJECT_ID,
             next_serial: 1,
+            next_timeline_uid: 1,
             surfaces: BTreeMap::new(),
             regions: BTreeMap::new(),
             shm_pools: BTreeMap::new(),
             buffers: BTreeMap::new(),
+            dmabuf_params: BTreeMap::new(),
+            syncobj_timelines: BTreeMap::new(),
+            syncobj_surfaces: BTreeMap::new(),
             subsurfaces: BTreeMap::new(),
             xdg_wm_bases: BTreeMap::new(),
             xdg_positioners: BTreeMap::new(),
@@ -321,6 +438,41 @@ impl<D: DisplayBackend> ClientState<D> {
             outbox: VecDeque::new(),
             terminated: false,
         }
+    }
+
+    /// Routes asynchronous GPU buffer release notifications to an external
+    /// client event loop (used by `serve_endpoint` so retired frames emit
+    /// `wl_buffer.release` immediately without waiting for the next request).
+    #[must_use]
+    pub fn with_release_tx(mut self, release_tx: Sender<u32>) -> Self {
+        self.release_tx = release_tx;
+        self.internal_release_rx = None;
+        self
+    }
+
+    /// Emits `wl_buffer.release` for a retired GPU buffer if still alive.
+    pub fn handle_buffer_released(&mut self, buffer_id: u32) {
+        if !self.terminated {
+            self.emit_buffer_release(buffer_id);
+        }
+    }
+
+    fn drain_internal_releases(&mut self) {
+        let mut released = Vec::new();
+        if let Some(rx) = &self.internal_release_rx {
+            while let Ok(buf_id) = rx.try_recv() {
+                released.push(buf_id);
+            }
+        }
+        for buf_id in released {
+            self.handle_buffer_released(buf_id);
+        }
+    }
+
+    fn next_timeline_uid(&mut self) -> u64 {
+        let uid = self.next_timeline_uid;
+        self.next_timeline_uid = self.next_timeline_uid.wrapping_add(1).max(1);
+        uid
     }
 
     #[must_use]
@@ -348,7 +500,11 @@ impl<D: DisplayBackend> ClientState<D> {
     ///
     /// Returns `true` while the connection remains healthy, or `false` after a
     /// protocol/wire error has been queued via `wl_display.error`.
-    pub async fn process_incoming(&mut self, bytes: &[u8], attachments: Vec<D::Buffer>) -> bool {
+    pub async fn process_incoming(
+        &mut self,
+        bytes: &[u8],
+        attachments: Vec<BackendAttachment<D>>,
+    ) -> bool {
         if self.terminated {
             return false;
         }
@@ -362,7 +518,10 @@ impl<D: DisplayBackend> ClientState<D> {
         loop {
             let next = match self.decoder.next_message() {
                 Ok(Some(msg)) => msg,
-                Ok(None) => return true,
+                Ok(None) => {
+                    self.drain_internal_releases();
+                    return true;
+                }
                 Err(err) => {
                     self.emit_protocol_error(ProtocolError::invalid_method(
                         wl_display::OBJECT_ID,
@@ -375,6 +534,7 @@ impl<D: DisplayBackend> ClientState<D> {
                 self.emit_protocol_error(err);
                 return false;
             }
+            self.drain_internal_releases();
             if self.terminated {
                 return false;
             }
@@ -390,10 +550,11 @@ impl<D: DisplayBackend> ClientState<D> {
         let Some(surface) = self.surfaces.get(&surface_id) else {
             return;
         };
-        let (width, height) = match &surface.helios_surface {
-            Some(s) => (s.width(), s.height()),
-            None => match &surface.committed {
-                Some(c) => (c.spec.width, c.spec.height),
+        let (width, height) = match (&surface.helios_image_surface, &surface.helios_surface) {
+            (Some(img_s), _) => (img_s.width(), img_s.height()),
+            (None, Some(s)) => (s.width(), s.height()),
+            (None, None) => match &surface.committed {
+                Some(c) => c.dimensions(),
                 None => (1, 1),
             },
         };
@@ -1020,13 +1181,16 @@ impl<D: DisplayBackend> ClientState<D> {
                 wl_shm::REQ_CREATE_POOL => {
                     let pool_id = reader.read_new_id().map_err(wire_err)?;
                     let size = reader.read_i32().map_err(wire_err)?;
-                    let fd = reader.read_fd().map_err(|_| {
-                        ProtocolError::new(
-                            msg.object_id,
-                            wl_shm::ERROR_INVALID_FD,
-                            "wl_shm.create_pool missing SharedBuffer fd attachment",
-                        )
-                    })?;
+                    let fd = match reader.read_fd() {
+                        Ok(WireAttachment::SharedBuffer(buf)) => buf,
+                        _ => {
+                            return Err(ProtocolError::new(
+                                msg.object_id,
+                                wl_shm::ERROR_INVALID_FD,
+                                "wl_shm.create_pool requires a SharedBuffer fd attachment",
+                            ));
+                        }
+                    };
                     reader.finish().map_err(wire_err)?;
                     if size <= 0 {
                         return Err(ProtocolError::new(
@@ -1867,7 +2031,15 @@ impl<D: DisplayBackend> ClientState<D> {
                 }
                 wl_data_offer::REQ_RECEIVE => {
                     let mime = reader.read_non_null_string().map_err(wire_err)?;
-                    let fd = reader.read_fd().map_err(wire_err)?;
+                    let fd = match reader.read_fd().map_err(wire_err)? {
+                        WireAttachment::SharedBuffer(buf) => buf,
+                        _ => {
+                            return Err(ProtocolError::invalid_method(
+                                msg.object_id,
+                                "wl_data_offer.receive requires a SharedBuffer fd attachment",
+                            ));
+                        }
+                    };
                     reader.finish().map_err(wire_err)?;
                     if let Some(offer) = self.data_offers.get(&msg.object_id)
                         && offer.mime_types.iter().any(|m| m == &mime)
@@ -1896,6 +2068,435 @@ impl<D: DisplayBackend> ClientState<D> {
                     return Err(ProtocolError::invalid_method(
                         msg.object_id,
                         format!("unknown wl_data_offer opcode {}", msg.opcode),
+                    ));
+                }
+            },
+
+            ObjectKind::LinuxDmabuf => match msg.opcode {
+                zwp_linux_dmabuf_v1::REQ_DESTROY => {
+                    reader.finish().map_err(wire_err)?;
+                    self.remove_object(msg.object_id);
+                }
+                zwp_linux_dmabuf_v1::REQ_CREATE_PARAMS => {
+                    let params_id = reader.read_new_id().map_err(wire_err)?;
+                    reader.finish().map_err(wire_err)?;
+                    self.register_client_object(
+                        params_id,
+                        ObjectKind::LinuxBufferParams,
+                        entry.version,
+                    )?;
+                    self.dmabuf_params
+                        .insert(params_id, DmaBufParamsState::default());
+                }
+                zwp_linux_dmabuf_v1::REQ_GET_DEFAULT_FEEDBACK => {
+                    if entry.version < 4 {
+                        return Err(ProtocolError::invalid_method(
+                            msg.object_id,
+                            "zwp_linux_dmabuf_v1.get_default_feedback requires v4",
+                        ));
+                    }
+                    let feedback_id = reader.read_new_id().map_err(wire_err)?;
+                    reader.finish().map_err(wire_err)?;
+                    self.register_client_object(
+                        feedback_id,
+                        ObjectKind::LinuxDmabufFeedback,
+                        entry.version,
+                    )?;
+                    self.send_dmabuf_feedback(feedback_id, 0)?;
+                }
+                zwp_linux_dmabuf_v1::REQ_GET_SURFACE_FEEDBACK => {
+                    if entry.version < 4 {
+                        return Err(ProtocolError::invalid_method(
+                            msg.object_id,
+                            "zwp_linux_dmabuf_v1.get_surface_feedback requires v4",
+                        ));
+                    }
+                    let feedback_id = reader.read_new_id().map_err(wire_err)?;
+                    let surface_id = reader.read_object().map_err(wire_err)?;
+                    reader.finish().map_err(wire_err)?;
+                    self.expect_object(surface_id, ObjectKind::Surface)?;
+                    self.register_client_object(
+                        feedback_id,
+                        ObjectKind::LinuxDmabufFeedback,
+                        entry.version,
+                    )?;
+                    self.send_dmabuf_feedback(
+                        feedback_id,
+                        zwp_linux_dmabuf_feedback_v1::TRANCHE_FLAGS_SCANOUT,
+                    )?;
+                }
+                _ => {
+                    return Err(ProtocolError::invalid_method(
+                        msg.object_id,
+                        format!("unknown zwp_linux_dmabuf_v1 opcode {}", msg.opcode),
+                    ));
+                }
+            },
+
+            ObjectKind::LinuxDmabufFeedback => match msg.opcode {
+                zwp_linux_dmabuf_feedback_v1::REQ_DESTROY => {
+                    reader.finish().map_err(wire_err)?;
+                    self.remove_object(msg.object_id);
+                }
+                _ => {
+                    return Err(ProtocolError::invalid_method(
+                        msg.object_id,
+                        format!("unknown zwp_linux_dmabuf_feedback_v1 opcode {}", msg.opcode),
+                    ));
+                }
+            },
+
+            ObjectKind::LinuxBufferParams => match msg.opcode {
+                zwp_linux_buffer_params_v1::REQ_DESTROY => {
+                    reader.finish().map_err(wire_err)?;
+                    self.dmabuf_params.remove(&msg.object_id);
+                    self.remove_object(msg.object_id);
+                }
+                zwp_linux_buffer_params_v1::REQ_ADD => {
+                    let plane_idx = reader.read_u32().map_err(wire_err)?;
+                    let offset = reader.read_u32().map_err(wire_err)?;
+                    let stride = reader.read_u32().map_err(wire_err)?;
+                    let modifier_hi = reader.read_u32().map_err(wire_err)?;
+                    let modifier_lo = reader.read_u32().map_err(wire_err)?;
+                    let fd = match reader.read_fd().map_err(wire_err)? {
+                        WireAttachment::GpuBuffer(buf) => buf,
+                        _ => {
+                            return Err(ProtocolError::invalid_method(
+                                msg.object_id,
+                                "zwp_linux_buffer_params_v1.add requires a GpuBuffer dma-buf fd",
+                            ));
+                        }
+                    };
+                    reader.finish().map_err(wire_err)?;
+
+                    let params = self.dmabuf_params.get_mut(&msg.object_id).ok_or_else(|| {
+                        ProtocolError::invalid_object(msg.object_id, "missing buffer params")
+                    })?;
+                    if params.used {
+                        return Err(ProtocolError::new(
+                            msg.object_id,
+                            zwp_linux_buffer_params_v1::ERROR_ALREADY_USED,
+                            "zwp_linux_buffer_params_v1 has already been used",
+                        ));
+                    }
+                    if plane_idx >= MAX_DMABUF_PLANES {
+                        return Err(ProtocolError::new(
+                            msg.object_id,
+                            zwp_linux_buffer_params_v1::ERROR_PLANE_IDX,
+                            format!("dmabuf plane_idx {plane_idx} out of bounds"),
+                        ));
+                    }
+                    if params.planes.contains_key(&plane_idx) {
+                        return Err(ProtocolError::new(
+                            msg.object_id,
+                            zwp_linux_buffer_params_v1::ERROR_PLANE_SET,
+                            format!("dmabuf plane_idx {plane_idx} already set"),
+                        ));
+                    }
+                    let modifier = (u64::from(modifier_hi) << 32) | u64::from(modifier_lo);
+                    params.planes.insert(
+                        plane_idx,
+                        DmaBufPlane {
+                            buffer: fd,
+                            offset,
+                            stride,
+                            modifier,
+                        },
+                    );
+                }
+                zwp_linux_buffer_params_v1::REQ_CREATE => {
+                    let width = reader.read_i32().map_err(wire_err)?;
+                    let height = reader.read_i32().map_err(wire_err)?;
+                    let format = reader.read_u32().map_err(wire_err)?;
+                    let flags = reader.read_u32().map_err(wire_err)?;
+                    reader.finish().map_err(wire_err)?;
+
+                    let planes = {
+                        let params =
+                            self.dmabuf_params.get_mut(&msg.object_id).ok_or_else(|| {
+                                ProtocolError::invalid_object(
+                                    msg.object_id,
+                                    "missing buffer params",
+                                )
+                            })?;
+                        if params.used {
+                            return Err(ProtocolError::new(
+                                msg.object_id,
+                                zwp_linux_buffer_params_v1::ERROR_ALREADY_USED,
+                                "zwp_linux_buffer_params_v1 has already been used",
+                            ));
+                        }
+                        params.used = true;
+                        core::mem::take(&mut params.planes)
+                    };
+
+                    match import_dmabuf_buffer(msg.object_id, planes, width, height, format, flags)
+                    {
+                        Ok(dmabuf) => {
+                            let buf_id = self.alloc_server_id(ObjectKind::Buffer, 1)?;
+                            self.buffers.insert(
+                                buf_id,
+                                BufferState {
+                                    backing: BufferBacking::DmaBuf(dmabuf),
+                                },
+                            );
+                            let mut created = MessageBuilder::new(
+                                msg.object_id,
+                                zwp_linux_buffer_params_v1::EVT_CREATED,
+                            );
+                            created.put_u32(buf_id);
+                            self.enqueue(created);
+                        }
+                        Err(DmaBufImportFailure::ImportRejected(_)) => {
+                            let failed = MessageBuilder::new(
+                                msg.object_id,
+                                zwp_linux_buffer_params_v1::EVT_FAILED,
+                            );
+                            self.enqueue(failed);
+                        }
+                        Err(DmaBufImportFailure::Protocol(err)) => return Err(err),
+                    }
+                }
+                zwp_linux_buffer_params_v1::REQ_CREATE_IMMED => {
+                    if entry.version < 2 {
+                        return Err(ProtocolError::invalid_method(
+                            msg.object_id,
+                            "zwp_linux_buffer_params_v1.create_immed requires v2+",
+                        ));
+                    }
+                    let buf_id = reader.read_new_id().map_err(wire_err)?;
+                    let width = reader.read_i32().map_err(wire_err)?;
+                    let height = reader.read_i32().map_err(wire_err)?;
+                    let format = reader.read_u32().map_err(wire_err)?;
+                    let flags = reader.read_u32().map_err(wire_err)?;
+                    reader.finish().map_err(wire_err)?;
+
+                    let planes = {
+                        let params =
+                            self.dmabuf_params.get_mut(&msg.object_id).ok_or_else(|| {
+                                ProtocolError::invalid_object(
+                                    msg.object_id,
+                                    "missing buffer params",
+                                )
+                            })?;
+                        if params.used {
+                            return Err(ProtocolError::new(
+                                msg.object_id,
+                                zwp_linux_buffer_params_v1::ERROR_ALREADY_USED,
+                                "zwp_linux_buffer_params_v1 has already been used",
+                            ));
+                        }
+                        params.used = true;
+                        core::mem::take(&mut params.planes)
+                    };
+
+                    match import_dmabuf_buffer(msg.object_id, planes, width, height, format, flags)
+                    {
+                        Ok(dmabuf) => {
+                            self.register_client_object(buf_id, ObjectKind::Buffer, 1)?;
+                            self.buffers.insert(
+                                buf_id,
+                                BufferState {
+                                    backing: BufferBacking::DmaBuf(dmabuf),
+                                },
+                            );
+                        }
+                        Err(DmaBufImportFailure::ImportRejected(reason)) => {
+                            return Err(ProtocolError::new(
+                                msg.object_id,
+                                zwp_linux_buffer_params_v1::ERROR_INVALID_WL_BUFFER,
+                                reason,
+                            ));
+                        }
+                        Err(DmaBufImportFailure::Protocol(err)) => return Err(err),
+                    }
+                }
+                _ => {
+                    return Err(ProtocolError::invalid_method(
+                        msg.object_id,
+                        format!("unknown zwp_linux_buffer_params_v1 opcode {}", msg.opcode),
+                    ));
+                }
+            },
+
+            ObjectKind::SyncobjManager => match msg.opcode {
+                wp_linux_drm_syncobj_manager_v1::REQ_DESTROY => {
+                    reader.finish().map_err(wire_err)?;
+                    self.remove_object(msg.object_id);
+                }
+                wp_linux_drm_syncobj_manager_v1::REQ_GET_SURFACE => {
+                    let sync_surf_id = reader.read_new_id().map_err(wire_err)?;
+                    let surface_id = reader.read_object().map_err(wire_err)?;
+                    reader.finish().map_err(wire_err)?;
+                    self.expect_object(surface_id, ObjectKind::Surface)?;
+                    let already_exists = self
+                        .surfaces
+                        .get(&surface_id)
+                        .ok_or_else(|| {
+                            ProtocolError::invalid_object(surface_id, "missing surface")
+                        })?
+                        .syncobj_surface_id
+                        .is_some();
+                    if already_exists {
+                        return Err(ProtocolError::new(
+                            msg.object_id,
+                            wp_linux_drm_syncobj_manager_v1::ERROR_SURFACE_EXISTS,
+                            "wl_surface already has a wp_linux_drm_syncobj_surface_v1",
+                        ));
+                    }
+                    self.register_client_object(
+                        sync_surf_id,
+                        ObjectKind::SyncobjSurface,
+                        entry.version,
+                    )?;
+                    if let Some(surface) = self.surfaces.get_mut(&surface_id) {
+                        surface.syncobj_surface_id = Some(sync_surf_id);
+                    }
+                    self.syncobj_surfaces.insert(
+                        sync_surf_id,
+                        SyncobjSurfaceState {
+                            surface_id: Some(surface_id),
+                            pending_acquire: None,
+                            pending_release: None,
+                        },
+                    );
+                }
+                wp_linux_drm_syncobj_manager_v1::REQ_IMPORT_TIMELINE => {
+                    let timeline_id = reader.read_new_id().map_err(wire_err)?;
+                    let backing = match reader.read_fd() {
+                        Ok(WireAttachment::SignalSource(src)) => {
+                            SyncTimelineBacking::SignalSource(src)
+                        }
+                        Ok(WireAttachment::Timeline(tl)) => SyncTimelineBacking::ReadOnly(tl),
+                        _ => {
+                            return Err(ProtocolError::new(
+                                msg.object_id,
+                                wp_linux_drm_syncobj_manager_v1::ERROR_INVALID_TIMELINE,
+                                "import_timeline requires a Timeline or SignalSource fd",
+                            ));
+                        }
+                    };
+                    reader.finish().map_err(wire_err)?;
+                    self.register_client_object(
+                        timeline_id,
+                        ObjectKind::SyncobjTimeline,
+                        entry.version,
+                    )?;
+                    let uid = self.next_timeline_uid();
+                    self.syncobj_timelines
+                        .insert(timeline_id, SyncTimelineState { uid, backing });
+                }
+                _ => {
+                    return Err(ProtocolError::invalid_method(
+                        msg.object_id,
+                        format!(
+                            "unknown wp_linux_drm_syncobj_manager_v1 opcode {}",
+                            msg.opcode
+                        ),
+                    ));
+                }
+            },
+
+            ObjectKind::SyncobjTimeline => match msg.opcode {
+                wp_linux_drm_syncobj_timeline_v1::REQ_DESTROY => {
+                    reader.finish().map_err(wire_err)?;
+                    self.syncobj_timelines.remove(&msg.object_id);
+                    self.remove_object(msg.object_id);
+                }
+                _ => {
+                    return Err(ProtocolError::invalid_method(
+                        msg.object_id,
+                        format!(
+                            "unknown wp_linux_drm_syncobj_timeline_v1 opcode {}",
+                            msg.opcode
+                        ),
+                    ));
+                }
+            },
+
+            ObjectKind::SyncobjSurface => match msg.opcode {
+                wp_linux_drm_syncobj_surface_v1::REQ_DESTROY => {
+                    reader.finish().map_err(wire_err)?;
+                    if let Some(sync_surf) = self.syncobj_surfaces.remove(&msg.object_id)
+                        && let Some(wl_surf_id) = sync_surf.surface_id
+                        && let Some(surface) = self.surfaces.get_mut(&wl_surf_id)
+                        && surface.syncobj_surface_id == Some(msg.object_id)
+                    {
+                        surface.syncobj_surface_id = None;
+                    }
+                    self.remove_object(msg.object_id);
+                }
+                wp_linux_drm_syncobj_surface_v1::REQ_SET_ACQUIRE_POINT => {
+                    let timeline_id = reader.read_object().map_err(wire_err)?;
+                    let point_hi = reader.read_u32().map_err(wire_err)?;
+                    let point_lo = reader.read_u32().map_err(wire_err)?;
+                    reader.finish().map_err(wire_err)?;
+                    self.expect_object(timeline_id, ObjectKind::SyncobjTimeline)?;
+                    let timeline = self
+                        .syncobj_timelines
+                        .get(&timeline_id)
+                        .ok_or_else(|| {
+                            ProtocolError::invalid_object(timeline_id, "missing syncobj timeline")
+                        })?
+                        .clone();
+                    let sync_surf =
+                        self.syncobj_surfaces
+                            .get_mut(&msg.object_id)
+                            .ok_or_else(|| {
+                                ProtocolError::invalid_object(
+                                    msg.object_id,
+                                    "missing syncobj surface",
+                                )
+                            })?;
+                    if sync_surf.surface_id.is_none() {
+                        return Err(ProtocolError::new(
+                            msg.object_id,
+                            wp_linux_drm_syncobj_surface_v1::ERROR_NO_SURFACE,
+                            "associated wl_surface has been destroyed",
+                        ));
+                    }
+                    let point = (u64::from(point_hi) << 32) | u64::from(point_lo);
+                    sync_surf.pending_acquire = Some(PendingSyncPoint { timeline, point });
+                }
+                wp_linux_drm_syncobj_surface_v1::REQ_SET_RELEASE_POINT => {
+                    let timeline_id = reader.read_object().map_err(wire_err)?;
+                    let point_hi = reader.read_u32().map_err(wire_err)?;
+                    let point_lo = reader.read_u32().map_err(wire_err)?;
+                    reader.finish().map_err(wire_err)?;
+                    self.expect_object(timeline_id, ObjectKind::SyncobjTimeline)?;
+                    let timeline = self
+                        .syncobj_timelines
+                        .get(&timeline_id)
+                        .ok_or_else(|| {
+                            ProtocolError::invalid_object(timeline_id, "missing syncobj timeline")
+                        })?
+                        .clone();
+                    let sync_surf =
+                        self.syncobj_surfaces
+                            .get_mut(&msg.object_id)
+                            .ok_or_else(|| {
+                                ProtocolError::invalid_object(
+                                    msg.object_id,
+                                    "missing syncobj surface",
+                                )
+                            })?;
+                    if sync_surf.surface_id.is_none() {
+                        return Err(ProtocolError::new(
+                            msg.object_id,
+                            wp_linux_drm_syncobj_surface_v1::ERROR_NO_SURFACE,
+                            "associated wl_surface has been destroyed",
+                        ));
+                    }
+                    let point = (u64::from(point_hi) << 32) | u64::from(point_lo);
+                    sync_surf.pending_release = Some(PendingSyncPoint { timeline, point });
+                }
+                _ => {
+                    return Err(ProtocolError::invalid_method(
+                        msg.object_id,
+                        format!(
+                            "unknown wp_linux_drm_syncobj_surface_v1 opcode {}",
+                            msg.opcode
+                        ),
                     ));
                 }
             },
@@ -1952,6 +2553,8 @@ impl<D: DisplayBackend> ClientState<D> {
             GLOBAL_WL_SEAT => ObjectKind::Seat,
             GLOBAL_WL_OUTPUT => ObjectKind::Output,
             GLOBAL_WL_DATA_DEVICE_MANAGER => ObjectKind::DataDeviceManager,
+            GLOBAL_ZWP_LINUX_DMABUF_V1 => ObjectKind::LinuxDmabuf,
+            GLOBAL_WP_LINUX_DRM_SYNCOBJ_MANAGER_V1 => ObjectKind::SyncobjManager,
             _ => {
                 return Err(ProtocolError::invalid_object(
                     registry_id,
@@ -2024,9 +2627,87 @@ impl<D: DisplayBackend> ClientState<D> {
                     self.enqueue(done);
                 }
             }
+            ObjectKind::LinuxDmabuf => {
+                // Per zwp_linux_dmabuf_v1 spec: v1-v3 send format (and modifier in v3)
+                // on bind; v4 deprecates both in favor of dmabuf_feedback objects.
+                if version <= 3 {
+                    let mod_hi = (drm_fourcc::DRM_FORMAT_MOD_LINEAR >> 32) as u32;
+                    let mod_lo = drm_fourcc::DRM_FORMAT_MOD_LINEAR as u32;
+                    for &fmt in SUPPORTED_DMABUF_FORMATS {
+                        let mut f_evt =
+                            MessageBuilder::new(new_id, zwp_linux_dmabuf_v1::EVT_FORMAT);
+                        f_evt.put_u32(fmt.fourcc());
+                        self.enqueue(f_evt);
+                        if version >= 3 {
+                            let mut m_evt =
+                                MessageBuilder::new(new_id, zwp_linux_dmabuf_v1::EVT_MODIFIER);
+                            m_evt.put_u32(fmt.fourcc()).put_u32(mod_hi).put_u32(mod_lo);
+                            self.enqueue(m_evt);
+                        }
+                    }
+                }
+            }
             _ => {}
         }
 
+        Ok(())
+    }
+
+    fn send_dmabuf_feedback(
+        &mut self,
+        feedback_id: u32,
+        tranche_flags: u32,
+    ) -> Result<(), ProtocolError> {
+        let (table_bytes, indices_bytes) = encode_format_table();
+        let buffer = self
+            .backend
+            .create_shared_buffer(table_bytes.len() as u64)
+            .map_err(|err| ProtocolError::no_memory(feedback_id, err.to_string()))?;
+        buffer
+            .write_at(0, &table_bytes)
+            .map_err(|err| ProtocolError::implementation(feedback_id, err.to_string()))?;
+        buffer
+            .seal_write()
+            .map_err(|err| ProtocolError::implementation(feedback_id, err.to_string()))?;
+        let ro_buffer = buffer.attenuate_read_only();
+
+        let dev_bytes = self.backend.drm_render_device().to_le_bytes();
+
+        let mut ft =
+            MessageBuilder::new(feedback_id, zwp_linux_dmabuf_feedback_v1::EVT_FORMAT_TABLE);
+        ft.put_fd(ro_buffer).put_u32(table_bytes.len() as u32);
+        self.enqueue(ft);
+
+        let mut main_dev =
+            MessageBuilder::new(feedback_id, zwp_linux_dmabuf_feedback_v1::EVT_MAIN_DEVICE);
+        main_dev.put_array(&dev_bytes);
+        self.enqueue(main_dev);
+
+        let mut target_dev = MessageBuilder::new(
+            feedback_id,
+            zwp_linux_dmabuf_feedback_v1::EVT_TRANCHE_TARGET_DEVICE,
+        );
+        target_dev.put_array(&dev_bytes);
+        self.enqueue(target_dev);
+
+        let mut formats = MessageBuilder::new(
+            feedback_id,
+            zwp_linux_dmabuf_feedback_v1::EVT_TRANCHE_FORMATS,
+        );
+        formats.put_array(&indices_bytes);
+        self.enqueue(formats);
+
+        let mut flags =
+            MessageBuilder::new(feedback_id, zwp_linux_dmabuf_feedback_v1::EVT_TRANCHE_FLAGS);
+        flags.put_u32(tranche_flags);
+        self.enqueue(flags);
+
+        let tranche_done =
+            MessageBuilder::new(feedback_id, zwp_linux_dmabuf_feedback_v1::EVT_TRANCHE_DONE);
+        self.enqueue(tranche_done);
+
+        let done = MessageBuilder::new(feedback_id, zwp_linux_dmabuf_feedback_v1::EVT_DONE);
+        self.enqueue(done);
         Ok(())
     }
 
@@ -2223,6 +2904,13 @@ impl<D: DisplayBackend> ClientState<D> {
         let leave_events = self.input_translator.notify_surface_destroyed(surface_id);
         self.emit_seat_events(leave_events);
         if let Some(surface) = self.surfaces.remove(&surface_id) {
+            if let Some(sync_id) = surface.syncobj_surface_id
+                && let Some(sync_surf) = self.syncobj_surfaces.get_mut(&sync_id)
+            {
+                sync_surf.surface_id = None;
+                sync_surf.pending_acquire = None;
+                sync_surf.pending_release = None;
+            }
             if let SurfaceRole::Subsurface {
                 subsurface_id,
                 parent_surface_id,
@@ -2311,7 +2999,7 @@ impl<D: DisplayBackend> ClientState<D> {
 
     async fn commit_surface(&mut self, surface_id: u32) -> Result<(), ProtocolError> {
         // Extract staged state cleanly.
-        let (pending, role, xdg_surface_id, child_subsurfaces) = {
+        let (pending, role, xdg_surface_id, syncobj_surface_id, child_subsurfaces) = {
             let surface = self
                 .surfaces
                 .get_mut(&surface_id)
@@ -2321,8 +3009,21 @@ impl<D: DisplayBackend> ClientState<D> {
                 pending,
                 surface.role,
                 surface.xdg_surface_id,
+                surface.syncobj_surface_id,
                 surface.subsurfaces.clone(),
             )
+        };
+
+        // Extract and clear double-buffered explicit sync points on every commit.
+        let (pending_acquire, pending_release) = match syncobj_surface_id {
+            Some(sync_id) => match self.syncobj_surfaces.get_mut(&sync_id) {
+                Some(sync_surf) => (
+                    sync_surf.pending_acquire.take(),
+                    sync_surf.pending_release.take(),
+                ),
+                None => (None, None),
+            },
+            None => (None, None),
         };
 
         // Apply pending subsurface positions for children of this surface.
@@ -2347,6 +3048,15 @@ impl<D: DisplayBackend> ClientState<D> {
                         "cannot attach buffer to xdg_surface before initial configure",
                     ));
                 }
+                if (pending_acquire.is_some() || pending_release.is_some())
+                    && let Some(sync_id) = syncobj_surface_id
+                {
+                    return Err(ProtocolError::new(
+                        sync_id,
+                        wp_linux_drm_syncobj_surface_v1::ERROR_NO_BUFFER,
+                        "syncobj acquire/release point set without an attached buffer",
+                    ));
+                }
                 match role {
                     SurfaceRole::XdgToplevel { toplevel_id, .. } => {
                         self.send_toplevel_configure(xdg_id, toplevel_id);
@@ -2359,6 +3069,18 @@ impl<D: DisplayBackend> ClientState<D> {
                 self.fire_frame_callbacks(pending.frame_callbacks);
                 return Ok(());
             }
+        }
+
+        // Explicit sync points require a non-null buffer attached in this commit.
+        if (pending_acquire.is_some() || pending_release.is_some())
+            && !matches!(pending.attached_buffer, Some(Some(_)))
+            && let Some(sync_id) = syncobj_surface_id
+        {
+            return Err(ProtocolError::new(
+                sync_id,
+                wp_linux_drm_syncobj_surface_v1::ERROR_NO_BUFFER,
+                "syncobj acquire/release point set without an attached buffer",
+            ));
         }
 
         // Apply scalar pending surface properties.
@@ -2377,8 +3099,9 @@ impl<D: DisplayBackend> ClientState<D> {
             }
         }
 
-        // Read newly attached buffer pixels if present.
-        let mut released_buffer: Option<u32> = None;
+        // Process newly attached buffer (SHM or zero-copy dma-buf).
+        let mut released_shm_buffer: Option<u32> = None;
+        let mut dmabuf_plan: Option<DmaBufCommitPlan<D>> = None;
         let mut unmapped = false;
         let mut newly_attached = false;
 
@@ -2392,6 +3115,15 @@ impl<D: DisplayBackend> ClientState<D> {
                     .clone();
                 match backing {
                     BufferBacking::Shm(shm) => {
+                        if (pending_acquire.is_some() || pending_release.is_some())
+                            && let Some(sync_id) = syncobj_surface_id
+                        {
+                            return Err(ProtocolError::new(
+                                sync_id,
+                                wp_linux_drm_syncobj_surface_v1::ERROR_UNSUPPORTED_BUFFER,
+                                "explicit syncobj synchronization is unsupported for wl_shm buffers",
+                            ));
+                        }
                         let span = shm.spec.byte_span();
                         let len_u32 = u32::try_from(span).map_err(|_| {
                             ProtocolError::new(
@@ -2419,12 +3151,78 @@ impl<D: DisplayBackend> ClientState<D> {
                             ));
                         }
                         if let Some(surface) = self.surfaces.get_mut(&surface_id) {
-                            surface.committed = Some(CommittedShmFrame {
+                            surface.helios_image_surface = None;
+                            surface.committed = Some(CommittedFrame::Shm(CommittedShmFrame {
                                 spec: shm.spec,
                                 bytes,
-                            });
+                            }));
                         }
-                        released_buffer = Some(buf_id);
+                        released_shm_buffer = Some(buf_id);
+                        newly_attached = true;
+                    }
+                    BufferBacking::DmaBuf(dmabuf) => {
+                        let (ready_timeline, ready_point, release_sync) = match (
+                            pending_acquire,
+                            pending_release,
+                        ) {
+                            (Some(acq), Some(rel)) => {
+                                let sync_id = syncobj_surface_id.unwrap_or(surface_id);
+                                if acq.timeline.uid == rel.timeline.uid && acq.point >= rel.point {
+                                    return Err(ProtocolError::new(
+                                        sync_id,
+                                        wp_linux_drm_syncobj_surface_v1::ERROR_CONFLICTING_POINTS,
+                                        format!(
+                                            "acquire point {} >= release point {} on same timeline",
+                                            acq.point, rel.point
+                                        ),
+                                    ));
+                                }
+                                let release_source = rel
+                                        .timeline
+                                        .backing
+                                        .as_signal_source()
+                                        .ok_or_else(|| {
+                                            ProtocolError::new(
+                                                sync_id,
+                                                wp_linux_drm_syncobj_surface_v1::ERROR_UNSUPPORTED_BUFFER,
+                                                "release timeline is read-only and cannot be signaled",
+                                            )
+                                        })?;
+                                (
+                                    acq.timeline.backing.reader(),
+                                    acq.point,
+                                    Some((release_source, rel.point)),
+                                )
+                            }
+                            (Some(_), None) => {
+                                let sync_id = syncobj_surface_id.unwrap_or(surface_id);
+                                return Err(ProtocolError::new(
+                                    sync_id,
+                                    wp_linux_drm_syncobj_surface_v1::ERROR_NO_RELEASE_POINT,
+                                    "acquire point set without release point",
+                                ));
+                            }
+                            (None, Some(_)) => {
+                                let sync_id = syncobj_surface_id.unwrap_or(surface_id);
+                                return Err(ProtocolError::new(
+                                    sync_id,
+                                    wp_linux_drm_syncobj_surface_v1::ERROR_NO_ACQUIRE_POINT,
+                                    "release point set without acquire point",
+                                ));
+                            }
+                            (None, None) => (dmabuf.buffer.ready(), 1, None),
+                        };
+                        if let Some(surface) = self.surfaces.get_mut(&surface_id) {
+                            surface.helios_surface = None;
+                            surface.committed = Some(CommittedFrame::DmaBuf(dmabuf.clone()));
+                        }
+                        dmabuf_plan = Some(DmaBufCommitPlan {
+                            buffer_id: buf_id,
+                            dmabuf,
+                            ready_timeline,
+                            ready_point,
+                            release_sync,
+                        });
                         newly_attached = true;
                     }
                 }
@@ -2434,14 +3232,17 @@ impl<D: DisplayBackend> ClientState<D> {
                 if let Some(surface) = self.surfaces.get_mut(&surface_id) {
                     surface.committed = None;
                     surface.helios_surface = None;
+                    surface.helios_image_surface = None;
                 }
             }
             None => {}
         }
 
-        // Cursor surfaces don't allocate desktop windows; release buffer and fire callbacks.
+        // Cursor surfaces don't allocate desktop windows; obey sync fences without CPU readback.
         if matches!(role, SurfaceRole::Cursor) {
-            if let Some(buf_id) = released_buffer {
+            if let Some(plan) = dmabuf_plan {
+                self.finish_non_presented_dmabuf(surface_id, plan).await?;
+            } else if let Some(buf_id) = released_shm_buffer {
                 self.emit_buffer_release(buf_id);
             }
             self.fire_frame_callbacks(pending.frame_callbacks);
@@ -2454,7 +3255,9 @@ impl<D: DisplayBackend> ClientState<D> {
             parent_surface_id,
         } = role
         {
-            if let Some(buf_id) = released_buffer {
+            if let Some(plan) = dmabuf_plan {
+                self.finish_non_presented_dmabuf(surface_id, plan).await?;
+            } else if let Some(buf_id) = released_shm_buffer {
                 self.emit_buffer_release(buf_id);
             }
             let is_desync = self
@@ -2471,28 +3274,126 @@ impl<D: DisplayBackend> ClientState<D> {
 
         // Root surface (toplevel, popup, or role-less standalone surface).
         if !unmapped {
-            let buffer_scale = self
-                .surfaces
-                .get(&surface_id)
-                .map_or(1, |s| s.buffer_scale.max(1));
-            let explicit_damage = compute_damage_union(
-                &pending.damage_surface,
-                &pending.damage_buffer,
-                buffer_scale,
+            if let Some(plan) = dmabuf_plan {
+                self.present_dmabuf_surface(surface_id, plan).await?;
+            } else if matches!(
                 self.surfaces
                     .get(&surface_id)
-                    .and_then(|s| s.committed.as_ref())
-                    .map(|c| (c.spec.width, c.spec.height)),
-            );
-            self.present_root_surface(surface_id, explicit_damage, newly_attached)
-                .await?;
+                    .and_then(|s| s.committed.as_ref()),
+                Some(CommittedFrame::Shm(_))
+            ) {
+                let buffer_scale = self
+                    .surfaces
+                    .get(&surface_id)
+                    .map_or(1, |s| s.buffer_scale.max(1));
+                let explicit_damage = compute_damage_union(
+                    &pending.damage_surface,
+                    &pending.damage_buffer,
+                    buffer_scale,
+                    self.surfaces
+                        .get(&surface_id)
+                        .and_then(|s| s.committed.as_ref())
+                        .map(CommittedFrame::dimensions),
+                );
+                self.present_root_surface(surface_id, explicit_damage, newly_attached)
+                    .await?;
+            }
         }
 
-        if let Some(buf_id) = released_buffer {
+        if let Some(buf_id) = released_shm_buffer {
             self.emit_buffer_release(buf_id);
         }
         self.fire_frame_callbacks(pending.frame_callbacks);
         Ok(())
+    }
+
+    async fn finish_non_presented_dmabuf(
+        &mut self,
+        surface_id: u32,
+        plan: DmaBufCommitPlan<D>,
+    ) -> Result<(), ProtocolError> {
+        if let Err(err) = self
+            .backend
+            .wait_timeline(&plan.ready_timeline, plan.ready_point)
+            .await
+        {
+            if let Some((source, _)) = plan.release_sync {
+                source.fail();
+            }
+            return Err(ProtocolError::implementation(surface_id, err.to_string()));
+        }
+        if let Some((source, point)) = plan.release_sync {
+            let _ = source.signal(point);
+        }
+        self.emit_buffer_release(plan.buffer_id);
+        Ok(())
+    }
+
+    async fn present_dmabuf_surface(
+        &mut self,
+        surface_id: u32,
+        plan: DmaBufCommitPlan<D>,
+    ) -> Result<(), ProtocolError> {
+        let width = plan.dmabuf.spec.width;
+        let height = plan.dmabuf.spec.height;
+
+        let needs_create = self
+            .surfaces
+            .get(&surface_id)
+            .and_then(|s| s.helios_image_surface.as_ref())
+            .is_none_or(|hs| hs.width() != width || hs.height() != height);
+
+        if needs_create {
+            // Drop any previous image surface first so its active frame retires cleanly.
+            if let Some(surface) = self.surfaces.get_mut(&surface_id) {
+                surface.helios_image_surface = None;
+            }
+            let new_surface = self
+                .backend
+                .create_image_surface(surface_id, width, height, self.input_tx.clone())
+                .await
+                .map_err(|err| {
+                    if let Some((source, _)) = &plan.release_sync {
+                        source.fail();
+                    }
+                    ProtocolError::no_memory(surface_id, err.to_string())
+                })?;
+            if let Some(surface) = self.surfaces.get_mut(&surface_id) {
+                surface.helios_image_surface = Some(new_surface);
+            }
+            self.emit_surface_output_enters(surface_id);
+        }
+
+        let present_result = {
+            let Some(image_surface) = self
+                .surfaces
+                .get(&surface_id)
+                .and_then(|s| s.helios_image_surface.as_ref())
+            else {
+                return Ok(());
+            };
+            image_surface
+                .present(&plan.dmabuf.image, &plan.ready_timeline, plan.ready_point)
+                .await
+        };
+
+        match present_result {
+            Ok(presented) => {
+                self.backend.watch_presented_frame(
+                    presented,
+                    plan.buffer_id,
+                    plan.release_sync,
+                    self.release_tx.clone(),
+                );
+                Ok(())
+            }
+            Err(err) => {
+                if let Some((source, _)) = plan.release_sync {
+                    source.fail();
+                }
+                Err(ProtocolError::implementation(surface_id, err.to_string()))
+            }
+        }
     }
 
     async fn present_root_surface(
@@ -2505,7 +3406,10 @@ impl<D: DisplayBackend> ClientState<D> {
             .surfaces
             .get(&surface_id)
             .and_then(|s| s.committed.as_ref())
-            .map(|c| (c.spec.width, c.spec.height))
+            .and_then(|c| match c {
+                CommittedFrame::Shm(shm) => Some((shm.spec.width, shm.spec.height)),
+                CommittedFrame::DmaBuf(_) => None,
+            })
         else {
             return Ok(());
         };
@@ -2547,7 +3451,7 @@ impl<D: DisplayBackend> ClientState<D> {
             return Ok(());
         }
 
-        // Gather child subsurfaces to composite over the root surface.
+        // Gather CPU SHM child subsurfaces to composite over the root surface.
         let sub_layers: Vec<(i32, i32, ShmBufferSpec, Vec<u8>)> = {
             let sub_ids = self
                 .surfaces
@@ -2558,7 +3462,7 @@ impl<D: DisplayBackend> ClientState<D> {
             for sub_id in sub_ids {
                 if let Some(sub) = self.subsurfaces.get(&sub_id)
                     && let Some(child) = self.surfaces.get(&sub.surface_id)
-                    && let Some(frame) = &child.committed
+                    && let Some(CommittedFrame::Shm(frame)) = &child.committed
                 {
                     layers.push((sub.x, sub.y, frame.spec, frame.bytes.clone()));
                 }
@@ -2567,7 +3471,7 @@ impl<D: DisplayBackend> ClientState<D> {
         };
 
         if let Some(surface) = self.surfaces.get_mut(&surface_id)
-            && let (Some(frame), Some(helios_surf)) =
+            && let (Some(CommittedFrame::Shm(frame)), Some(helios_surf)) =
                 (&surface.committed, surface.helios_surface.as_mut())
         {
             let mut target = BlitTarget {

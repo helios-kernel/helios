@@ -10421,4 +10421,157 @@ mod tests {
         shrunk_svc.hand_off_pair(helios_hal::cpu::ProcessorId::new(1), &online2);
         assert_eq!(shrunk_dev.enabled_interrupt_pairs(), [1]);
     }
+
+    #[test]
+    fn udp_pktinfo_recverr_errqueue_and_pmtu_work_through_network_service() {
+        let local = Ipv4Address::new([192, 0, 2, 10]);
+        let peer = Ipv4Address::new([192, 0, 2, 20]);
+        let router = Ipv4Address::new([192, 0, 2, 1]);
+        let device = RecordingNetworkInterface::accepting_transmissions(1);
+        let service = test_network_service_on(device.clone());
+
+        {
+            let mut state = service.inner.state.shard_for_default().lock();
+            state
+                .stack
+                .add_ipv4_address(Ipv4Cidr::new(local, 24))
+                .expect("add_ipv4_address");
+            state.stack.learn_neighbor(NeighborEntry {
+                ip: IpAddress::Ipv4(peer),
+                mac: [0x02, 0, 0, 0, 0, 2],
+                state: NeighborState::Reachable,
+                updated_at: StackInstant::from_nanos(0),
+            });
+            service.inner.control.publish_from_shard(&state);
+        }
+        service.synchronize_control_plane();
+
+        let binding = block_on(service.udp_bind(
+            NetworkIpAddress::Ipv4(crate::Ipv4Address::new([0, 0, 0, 0])),
+            41050,
+        ))
+        .expect("udp_bind must succeed");
+
+        // 1. Incoming UDP frame preserves destination, local_address, and eth0 ifindex (2).
+        let (udp_rx, udp_rx_len) = ipv4_udp_frame(peer, 5555, local, 41050, b"quic");
+        device.deliver_on(0, &udp_rx[..udp_rx_len]);
+        let dgram = block_on(service.udp_receive(binding.socket, 64, 0))
+            .expect("udp_receive")
+            .expect("datagram must arrive");
+        assert_eq!(dgram.bytes.as_ref(), b"quic");
+        assert_eq!(
+            dgram.destination,
+            NetworkIpAddress::Ipv4(crate::Ipv4Address::new(local.octets()))
+        );
+        assert_eq!(
+            dgram.local_address,
+            NetworkIpAddress::Ipv4(crate::Ipv4Address::new(local.octets()))
+        );
+        assert_eq!(dgram.ifindex, helios_netstack::IFINDEX_ETH0);
+
+        // 2. Enable IP_RECVERR, send a datagram, inject ICMP FragNeeded (1280).
+        assert_eq!(service.udp_mtu(binding.socket).unwrap(), None);
+        service
+            .udp_connect(
+                binding.socket,
+                NetworkIpAddress::Ipv4(crate::Ipv4Address::new(peer.octets())),
+                443,
+            )
+            .unwrap();
+        assert_eq!(service.udp_mtu(binding.socket).unwrap(), Some(1500));
+        service
+            .udp_set_recverr(binding.socket, false, true)
+            .unwrap();
+
+        let sent = block_on(service.udp_send_address_from(
+            binding.socket,
+            Some(NetworkIpAddress::Ipv4(crate::Ipv4Address::new(
+                local.octets(),
+            ))),
+            Some(helios_netstack::IFINDEX_ETH0),
+            NetworkIpAddress::Ipv4(crate::Ipv4Address::new(peer.octets())),
+            443,
+            b"mtu-probe",
+            0,
+        ))
+        .expect("udp_send_address_from");
+        assert_eq!(sent, 9);
+        let tx = device.transmitted_frames();
+        let last_tx = tx.last().expect("transmitted frame");
+        let quoted_ip = EthernetFrame::parse(last_tx).unwrap().payload;
+
+        let mut frag_icmp = [0u8; ETHERNET_FRAME_BYTES];
+        let frag_len = Icmpv4Packet::HEADER_LEN + quoted_ip.len();
+        let mut foff = EthernetFrame::encode_header(
+            &mut frag_icmp,
+            [0x02, 0, 0, 0, 0, 1],
+            [0x02, 0, 0, 0, 0, 2],
+            EthernetProtocol::Ipv4,
+        )
+        .unwrap();
+        foff += Ipv4Packet::encode_header(
+            &mut frag_icmp[foff..],
+            router,
+            local,
+            IpProtocol::Icmp,
+            frag_len,
+            2,
+            64,
+        )
+        .unwrap();
+        foff += Icmpv4Packet::encode_destination_unreachable(
+            &mut frag_icmp[foff..],
+            helios_netstack::Icmpv4DestinationUnreachableCode::FragmentationNeeded {
+                next_hop_mtu: 1280,
+            },
+            quoted_ip,
+        )
+        .unwrap();
+        device.deliver_on(0, &frag_icmp[..foff]);
+
+        let readiness = block_on(service.udp_readiness(binding.socket)).expect("udp_readiness");
+        assert!(
+            readiness.error,
+            "POLLERR must be raised when errqueue is non-empty"
+        );
+        assert_eq!(service.udp_mtu(binding.socket).unwrap(), Some(1280));
+
+        let err = block_on(service.udp_take_extended_error(binding.socket, 64, false))
+            .expect("udp_take_extended_error")
+            .expect("extended error must be queued");
+        assert_eq!(err.origin, helios_netstack::UdpErrorOrigin::Icmp);
+        assert_eq!(
+            err.kind,
+            helios_netstack::UdpExtendedErrorKind::MessageTooBig
+        );
+        assert_eq!(err.info, 1280);
+        assert_eq!(
+            err.offender,
+            NetworkIpAddress::Ipv4(crate::Ipv4Address::new(router.octets()))
+        );
+        assert_eq!(err.payload.as_ref(), b"mtu-probe");
+
+        let readiness_after =
+            block_on(service.udp_readiness(binding.socket)).expect("udp_readiness after drain");
+        assert!(
+            !readiness_after.error,
+            "POLLERR must clear after errqueue drains"
+        );
+
+        // 3. PMTU probe mode bypasses cached 1280 PMTU on connected socket.
+        service
+            .udp_set_pmtu_discover(binding.socket, helios_netstack::PmtuDiscover::Probe)
+            .unwrap();
+        let big = [0xab_u8; 1300];
+        let sent_big = block_on(service.udp_send_address(
+            binding.socket,
+            NetworkIpAddress::Ipv4(crate::Ipv4Address::new(peer.octets())),
+            443,
+            &big,
+            0,
+        ))
+        .expect("Probe mode must allow > PMTU up to interface MTU");
+        assert_eq!(sent_big, 1300);
+        service.udp_close(binding.socket);
+    }
 }

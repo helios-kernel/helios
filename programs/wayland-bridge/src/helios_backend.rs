@@ -1,19 +1,29 @@
 #![forbid(unsafe_code)]
 
-//! Helios runtime adapters for `helios:system/surface` and `helios:system/ipc`.
+//! Helios runtime adapters for `helios:system/surface`, `helios:system/gpu`,
+//! `helios:system/sync`, and `helios:system/ipc`.
 
 use std::sync::Arc;
 use std::time::Instant;
 
 use helios_api::channel::{Sender, bounded};
+use helios_api::gpu::GpuError;
+use helios_api::image::{Image as RawImage, ImageBuffer as RawImageBuffer, ImageLayout};
 use helios_api::ipc::{
     self, Attachment, BufferRights, Endpoint, Listener, SharedBuffer as RawSharedBuffer,
 };
-use helios_api::surface::{Rect, Surface as RawSurface};
+use helios_api::surface::{
+    ImageSurface as RawImageSurface, InputEvent, PresentedFrame as RawPresentedFrame, Rect,
+    Surface as RawSurface,
+};
+use helios_api::sync::{SignalSource as RawSignalSource, Timeline as RawTimeline, wait_all};
 use helios_api::task::spawn;
+use helios_api::wit_bindgen::StreamReader;
 
 use crate::backend::{
-    DisplayBackend, OutputMode, SharedBufferHandle, SurfaceHandle, SurfaceInputBatch,
+    BackendAttachment, DisplayBackend, GpuBufferHandle, GpuImageHandle, ImageSurfaceHandle,
+    OutputMode, SharedBufferHandle, SignalSourceHandle, SurfaceHandle, SurfaceInputBatch,
+    TimelineHandle, WireAttachment,
 };
 use crate::error::BackendError;
 use crate::input::EvdevEvent;
@@ -23,11 +33,14 @@ use crate::state::ClientState;
 /// Maximum wire bytes pulled per `endpoint.recv_message` call.
 const IPC_READ_CHUNK: u32 = 16 * 1024;
 
-/// Bounded per-client event queue depth (wire chunks + surface evdev batches).
+/// Bounded per-client event queue depth (wire chunks, surface evdev batches, and releases).
 const CLIENT_EVENT_QUEUE_DEPTH: usize = 256;
 
 /// Bounded per-client input forwarding queue depth.
 const SURFACE_INPUT_QUEUE_DEPTH: usize = 128;
+
+/// Bounded per-client GPU buffer release notification queue depth.
+const SURFACE_RELEASE_QUEUE_DEPTH: usize = 128;
 
 /// Cloneable handle around a Helios `helios:system/ipc.shared-buffer`.
 #[derive(Clone)]
@@ -74,6 +87,126 @@ impl SharedBufferHandle for HeliosSharedBuffer {
     }
 }
 
+/// Cloneable handle around a Helios `helios:system/gpu.image`.
+#[derive(Clone)]
+pub struct HeliosGpuImage {
+    inner: Arc<RawImage>,
+}
+
+impl HeliosGpuImage {
+    #[must_use]
+    pub fn new(raw: RawImage) -> Self {
+        Self {
+            inner: Arc::new(raw),
+        }
+    }
+
+    #[must_use]
+    pub fn raw(&self) -> &RawImage {
+        &self.inner
+    }
+}
+
+impl GpuImageHandle for HeliosGpuImage {
+    fn layout(&self) -> ImageLayout {
+        self.inner.layout()
+    }
+}
+
+/// Cloneable handle around a Helios `helios:system/sync.timeline`.
+#[derive(Clone)]
+pub struct HeliosTimeline {
+    inner: Arc<RawTimeline>,
+}
+
+impl HeliosTimeline {
+    #[must_use]
+    pub fn new(raw: RawTimeline) -> Self {
+        Self {
+            inner: Arc::new(raw),
+        }
+    }
+
+    #[must_use]
+    pub fn raw(&self) -> &RawTimeline {
+        &self.inner
+    }
+}
+
+impl TimelineHandle for HeliosTimeline {
+    fn value(&self) -> Result<u64, BackendError> {
+        Ok(self.inner.value()?)
+    }
+}
+
+/// Cloneable handle around a Helios `helios:system/sync.signal-source`.
+#[derive(Clone)]
+pub struct HeliosSignalSource {
+    inner: Arc<RawSignalSource>,
+}
+
+impl HeliosSignalSource {
+    #[must_use]
+    pub fn new(raw: RawSignalSource) -> Self {
+        Self {
+            inner: Arc::new(raw),
+        }
+    }
+}
+
+impl SignalSourceHandle for HeliosSignalSource {
+    type Timeline = HeliosTimeline;
+
+    fn reader(&self) -> Self::Timeline {
+        HeliosTimeline::new(self.inner.reader())
+    }
+
+    fn signal(&self, value: u64) -> Result<(), BackendError> {
+        Ok(self.inner.signal(value)?)
+    }
+
+    fn fail(&self) {
+        self.inner.fail();
+    }
+}
+
+/// Cloneable handle around a Helios `helios:system/gpu.image-buffer`
+/// (presentation-only reference to an imported Linux `dma-buf`).
+#[derive(Clone)]
+pub struct HeliosGpuBuffer {
+    inner: Arc<RawImageBuffer>,
+}
+
+impl HeliosGpuBuffer {
+    #[must_use]
+    pub fn new(raw: RawImageBuffer) -> Self {
+        Self {
+            inner: Arc::new(raw),
+        }
+    }
+}
+
+impl GpuBufferHandle for HeliosGpuBuffer {
+    type Image = HeliosGpuImage;
+    type Timeline = HeliosTimeline;
+
+    fn size(&self) -> u64 {
+        self.inner.size()
+    }
+
+    fn create_image(&self, layout: ImageLayout) -> Result<Self::Image, BackendError> {
+        let raw_image = self
+            .inner
+            .image(layout)
+            .map_err(|err| BackendError::Gpu(GpuError::from(err)))?;
+        Ok(HeliosGpuImage::new(raw_image))
+    }
+
+    fn ready(&self) -> Self::Timeline {
+        HeliosTimeline::new(self.inner.ready())
+    }
+}
+
 /// Wrapper around `helios_api::surface::Surface` implementing [`SurfaceHandle`].
 pub struct HeliosSurface {
     raw: RawSurface,
@@ -105,8 +238,40 @@ impl SurfaceHandle for HeliosSurface {
     }
 }
 
+/// Wrapper around `helios_api::surface::ImageSurface` implementing [`ImageSurfaceHandle`].
+pub struct HeliosImageSurface {
+    raw: RawImageSurface,
+}
+
+impl ImageSurfaceHandle for HeliosImageSurface {
+    type Image = HeliosGpuImage;
+    type Timeline = HeliosTimeline;
+    type Presented = RawPresentedFrame;
+
+    fn width(&self) -> u32 {
+        self.raw.size().width
+    }
+
+    fn height(&self) -> u32 {
+        self.raw.size().height
+    }
+
+    async fn present(
+        &self,
+        image: &Self::Image,
+        ready: &Self::Timeline,
+        ready_point: u64,
+    ) -> Result<Self::Presented, BackendError> {
+        Ok(self
+            .raw
+            .present(image.raw(), ready.raw().point(ready_point))
+            .await?)
+    }
+}
+
 /// Live Helios display/IPC backend talking to `programs/compositor` strictly
-/// through `helios:system/surface` and `helios:system/ipc`.
+/// through `helios:system/surface`, `helios:system/gpu`, `helios:system/sync`,
+/// and `helios:system/ipc`.
 #[derive(Clone)]
 pub struct HeliosDisplayBackend {
     mode: OutputMode,
@@ -123,9 +288,43 @@ impl HeliosDisplayBackend {
     }
 }
 
+fn spawn_input_forwarder(
+    wl_surface_id: u32,
+    mut stream: StreamReader<InputEvent>,
+    tx: Sender<SurfaceInputBatch>,
+) {
+    spawn(async move {
+        loop {
+            let (result, batch) = stream.read(Vec::with_capacity(64)).await;
+            if !batch.is_empty() {
+                let events = batch.into_iter().map(EvdevEvent::from).collect();
+                if tx
+                    .send(SurfaceInputBatch {
+                        surface_id: wl_surface_id,
+                        events,
+                    })
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            if helios_api::stream_closed(result) {
+                return;
+            }
+        }
+    });
+}
+
 impl DisplayBackend for HeliosDisplayBackend {
     type Buffer = HeliosSharedBuffer;
     type Surface = HeliosSurface;
+    type GpuBuffer = HeliosGpuBuffer;
+    type GpuImage = HeliosGpuImage;
+    type Timeline = HeliosTimeline;
+    type SignalSource = HeliosSignalSource;
+    type PresentedFrame = RawPresentedFrame;
+    type ImageSurface = HeliosImageSurface;
 
     fn output_mode(&self) -> OutputMode {
         self.mode
@@ -149,51 +348,79 @@ impl DisplayBackend for HeliosDisplayBackend {
     ) -> Result<Self::Surface, BackendError> {
         let raw = RawSurface::create(width, height).await?;
         if let Some(tx) = input_tx {
-            let mut stream = raw.events();
-            spawn(async move {
-                loop {
-                    let (result, batch) = stream.read(Vec::with_capacity(64)).await;
-                    if !batch.is_empty() {
-                        let events = batch.into_iter().map(EvdevEvent::from).collect();
-                        if tx
-                            .send(SurfaceInputBatch {
-                                surface_id: wl_surface_id,
-                                events,
-                            })
-                            .await
-                            .is_err()
-                        {
-                            return;
-                        }
-                    }
-                    if helios_api::stream_closed(result) {
-                        return;
-                    }
-                }
-            });
+            spawn_input_forwarder(wl_surface_id, raw.events(), tx);
         }
         Ok(HeliosSurface { raw })
+    }
+
+    async fn create_image_surface(
+        &self,
+        wl_surface_id: u32,
+        width: u32,
+        height: u32,
+        input_tx: Option<Sender<SurfaceInputBatch>>,
+    ) -> Result<Self::ImageSurface, BackendError> {
+        let raw = RawImageSurface::create(width, height).await?;
+        if let Some(tx) = input_tx {
+            spawn_input_forwarder(wl_surface_id, raw.events(), tx);
+        }
+        Ok(HeliosImageSurface { raw })
+    }
+
+    async fn wait_timeline(
+        &self,
+        timeline: &Self::Timeline,
+        point: u64,
+    ) -> Result<(), BackendError> {
+        let _ = wait_all(&[timeline.raw().point(point)], None).await?;
+        Ok(())
+    }
+
+    fn watch_presented_frame(
+        &self,
+        frame: Self::PresentedFrame,
+        wl_buffer_id: u32,
+        release_sync: Option<(Self::SignalSource, u64)>,
+        release_tx: Sender<u32>,
+    ) {
+        spawn(async move {
+            match frame.retired(None).await {
+                Ok(true) => {
+                    if let Some((source, point)) = release_sync {
+                        let _ = source.signal(point);
+                    }
+                }
+                Ok(false) | Err(_) => {
+                    if let Some((source, _)) = release_sync {
+                        source.fail();
+                    }
+                }
+            }
+            let _ = release_tx.send(wl_buffer_id).await;
+        });
     }
 }
 
 enum ClientEvent {
     Wire {
         bytes: Vec<u8>,
-        attachments: Vec<HeliosSharedBuffer>,
+        attachments: Vec<BackendAttachment<HeliosDisplayBackend>>,
     },
     Input(SurfaceInputBatch),
+    BufferReleased(u32),
     Closed,
 }
 
 /// Serves a single Wayland client connection over a Helios `ipc.endpoint`.
 ///
 /// Uses dedicated reader tasks feeding a single bounded event channel so
-/// neither `endpoint.recv_message` nor surface input streams are ever cancelled
-/// mid-flight.
+/// neither `endpoint.recv_message` nor surface input/retirement streams are
+/// ever cancelled mid-flight.
 pub async fn serve_endpoint(endpoint: Endpoint, backend: HeliosDisplayBackend) {
     let endpoint = Arc::new(endpoint);
     let (event_tx, event_rx) = bounded::<ClientEvent>(CLIENT_EVENT_QUEUE_DEPTH);
     let (input_tx, input_rx) = bounded::<SurfaceInputBatch>(SURFACE_INPUT_QUEUE_DEPTH);
+    let (release_tx, release_rx) = bounded::<u32>(SURFACE_RELEASE_QUEUE_DEPTH);
 
     // Forward surface evdev input batches into the unified client event queue.
     let input_event_tx = event_tx.clone();
@@ -209,20 +436,48 @@ pub async fn serve_endpoint(endpoint: Endpoint, backend: HeliosDisplayBackend) {
         }
     });
 
-    // Dedicated IPC reader task for incoming Wayland requests + SharedBuffer attachments.
+    // Forward retired GPU buffer releases into the unified client event queue.
+    let release_event_tx = event_tx.clone();
+    spawn(async move {
+        while let Ok(buffer_id) = release_rx.recv().await {
+            if release_event_tx
+                .send(ClientEvent::BufferReleased(buffer_id))
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+    });
+
+    // Dedicated IPC reader task for incoming Wayland requests + capability attachments.
     let reader_ep = Arc::clone(&endpoint);
     let reader_tx = event_tx.clone();
     spawn(async move {
         loop {
             match reader_ep.recv_message(IPC_READ_CHUNK).await {
                 Ok(Some(msg)) => {
-                    let attachments = msg
-                        .attachments
-                        .into_iter()
-                        .map(|att| match att {
-                            Attachment::SharedBuffer(buf) => HeliosSharedBuffer::new(buf),
-                        })
-                        .collect();
+                    let mut attachments = Vec::with_capacity(msg.attachments.len());
+                    for att in msg.attachments {
+                        let wrapped = match att {
+                            Attachment::SharedBuffer(buf) => {
+                                WireAttachment::SharedBuffer(HeliosSharedBuffer::new(buf))
+                            }
+                            Attachment::GpuBuffer(buf) => {
+                                WireAttachment::GpuBuffer(HeliosGpuBuffer::new(buf.into()))
+                            }
+                            Attachment::GpuImage(img) => {
+                                WireAttachment::GpuImage(HeliosGpuImage::new(img.into()))
+                            }
+                            Attachment::Timeline(tl) => {
+                                WireAttachment::Timeline(HeliosTimeline::new(tl.into()))
+                            }
+                            Attachment::SignalSource(src) => {
+                                WireAttachment::SignalSource(HeliosSignalSource::new(src.into()))
+                            }
+                        };
+                        attachments.push(wrapped);
+                    }
                     if reader_tx
                         .send(ClientEvent::Wire {
                             bytes: msg.bytes,
@@ -242,7 +497,7 @@ pub async fn serve_endpoint(endpoint: Endpoint, backend: HeliosDisplayBackend) {
         }
     });
 
-    let mut state = ClientState::new(backend, Some(input_tx));
+    let mut state = ClientState::new(backend, Some(input_tx)).with_release_tx(release_tx);
 
     while let Ok(event) = event_rx.recv().await {
         match event {
@@ -254,6 +509,12 @@ pub async fn serve_endpoint(endpoint: Endpoint, backend: HeliosDisplayBackend) {
             }
             ClientEvent::Input(batch) => {
                 state.handle_surface_input(batch.surface_id, &batch.events);
+                if !flush_outbox(&endpoint, &mut state).await {
+                    break;
+                }
+            }
+            ClientEvent::BufferReleased(buffer_id) => {
+                state.handle_buffer_released(buffer_id);
                 if !flush_outbox(&endpoint, &mut state).await {
                     break;
                 }

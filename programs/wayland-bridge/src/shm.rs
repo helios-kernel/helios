@@ -3,14 +3,15 @@
 //! Wayland `wl_shm` pools, bounds-checked buffer specs, damage geometry, and
 //! `ARGB8888`/`XRGB8888` -> Helios `bgrx8888` pixel conversion.
 //!
-//! Designed with an explicit [`BufferBacking`] enum so future M3-2 (`#1485`)
-//! `zwp_linux_dmabuf_v1` + `wp_linux_drm_syncobj_v1` buffers plug straight into
-//! `wl_buffer` and `wl_surface.commit` without reshaping the SHM path.
+//! [`BufferBacking`] unifies `wl_shm` CPU buffers and zero-copy
+//! `zwp_linux_dmabuf_v1` GPU buffers behind `wl_buffer` without mixing CPU
+//! blitting into the GPU presentation path.
 
 use std::sync::Arc;
 
 use helios_api::surface::BYTES_PER_PIXEL;
 
+use crate::dmabuf::DmaBufBuffer;
 use crate::error::ProtocolError;
 use crate::protocol::wl_shm;
 
@@ -174,21 +175,19 @@ pub struct ShmBuffer<B> {
     pub spec: ShmBufferSpec,
 }
 
-/// Backing storage behind a `wl_buffer`.
-///
-/// Structured as an enum so M3-2 (`#1485` `zwp_linux_dmabuf_v1` and
-/// `wp_linux_drm_syncobj_v1`) can add a GPU-backed variant alongside `Shm`
-/// without altering `wl_buffer` or `wl_surface` ownership.
+/// Backing storage behind a `wl_buffer` (`wl_shm` or zero-copy `zwp_linux_dmabuf_v1`).
 #[derive(Debug, Clone)]
-pub enum BufferBacking<B> {
+pub enum BufferBacking<B, G, I> {
     Shm(ShmBuffer<B>),
+    DmaBuf(DmaBufBuffer<G, I>),
 }
 
-impl<B> BufferBacking<B> {
+impl<B, G, I> BufferBacking<B, G, I> {
     #[must_use]
     pub const fn dimensions(&self) -> (u32, u32) {
         match self {
             Self::Shm(shm) => (shm.spec.width, shm.spec.height),
+            Self::DmaBuf(dmabuf) => (dmabuf.spec.width, dmabuf.spec.height),
         }
     }
 }

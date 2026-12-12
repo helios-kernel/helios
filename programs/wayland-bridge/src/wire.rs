@@ -11,7 +11,8 @@
 //! - Arguments are 4-byte aligned (`int`, `uint`, `fixed` 24.8, `object`,
 //!   `new_id`, `string`, `array`).
 //! - `fd` arguments occupy 0 bytes on the wire and consume capability
-//!   attachments (`SharedBuffer`) in FIFO order.
+//!   attachments (`SharedBuffer`, `GpuBuffer`, `GpuImage`, `Timeline`,
+//!   `SignalSource`) in FIFO order.
 
 use std::collections::VecDeque;
 
