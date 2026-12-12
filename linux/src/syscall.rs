@@ -80,6 +80,7 @@ pub use fs::{
     FileAccess, FileStat, Filesystem, FsOpError, FsStat, LinkOptions, OVERLAYFS_SUPER_MAGIC,
     OpenOutcome, OpenRequest, PIPEFS_MAGIC, PROC_SUPER_MAGIC, SOCKFS_MAGIC, ST_NODEV, ST_NOEXEC,
     ST_NOSUID, ST_RDONLY, ST_VALID, SYSFS_MAGIC, TMPFS_MAGIC, TimeUpdate, V9FS_MAGIC, XattrSetMode,
+    fs_op_errno,
 };
 pub use icmp::{IPPROTO_ICMP, IPPROTO_ICMPV6, IcmpDatagram};
 pub use inotify::{
@@ -110,8 +111,8 @@ pub use socket::{
     EALREADY, ECONNABORTED, ECONNREFUSED, ECONNRESET, EDESTADDRREQ, EHOSTUNREACH, EINPROGRESS,
     EISCONN, EMSGSIZE, ENETDOWN, ENETUNREACH, ENOENT, ENOPROTOOPT, ENOTCONN, ENOTSOCK, EOPNOTSUPP,
     EPIPE, EPROTONOSUPPORT, EPROTOTYPE, ETIMEDOUT, IpAddr, Ipv4InterfaceAddress, Ipv4RouteEntry,
-    Network, PacketFrameData, SocketAddr, SocketReady, UdpPktInfo, UdpRecvError, UdpRecvPacket,
-    UdpSendInfo, UnixBridge,
+    Network, PacketFrameData, ResourceUnixRegistry, SocketAddr, SocketReady, UdpPktInfo,
+    UdpRecvError, UdpRecvPacket, UdpSendInfo, UnixBridge,
 };
 pub use system::{
     CAP_CHOWN, CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FOWNER, CAP_FSETID, CAP_FULL_SET,
@@ -1822,7 +1823,7 @@ pub async fn dispatch<
             if let Some(entry) = closed {
                 let is_memfd = matches!(&entry.descriptor, Descriptor::<R>::File(open) if output.memfd_handle(open.node()).is_some());
                 let is_unix_pair =
-                    matches!(&entry.descriptor, Descriptor::<R>::Socket(sock) if sock.is_pair());
+                    matches!(&entry.descriptor, Descriptor::<R>::Socket(sock) if sock.is_unix());
                 fs_extra::release_posix_locks_for_entry(process, &entry, output);
                 drop(entry);
                 if is_memfd {
@@ -1869,7 +1870,7 @@ pub async fn dispatch<
                 if matches!(&entry.descriptor, Descriptor::<R>::File(open) if output.memfd_handle(open.node()).is_some())
                 {
                     touched_memfd = true;
-                } else if matches!(&entry.descriptor, Descriptor::<R>::Socket(sock) if sock.is_pair())
+                } else if matches!(&entry.descriptor, Descriptor::<R>::Socket(sock) if sock.is_unix())
                 {
                     overwritten_unix_pair = true;
                 }
@@ -2757,18 +2758,32 @@ async fn dispatch_socket<
     output: &mut O,
 ) -> SyscallOutcome {
     match operation {
-        Operation::Bind => SyscallOutcome::Return(
-            socket::bind::<R, _, _>(
+        Operation::Bind => {
+            let cwd = process.shared.cwd.lock().clone();
+            let umask = process.shared.attributes.lock().umask;
+            let creds = process.credentials.lock().clone();
+            SyscallOutcome::Return(
+                socket::bind::<R, _, _>(
+                    &process.shared.descriptors,
+                    &cwd,
+                    umask,
+                    &creds,
+                    arguments,
+                    socket_context(process),
+                    memory,
+                    output,
+                )
+                .await,
+            )
+        }
+        Operation::Listen => SyscallOutcome::Return(
+            socket::listen::<R, _>(
                 &process.shared.descriptors,
                 arguments,
                 socket_context(process),
-                memory,
                 output,
             )
             .await,
-        ),
-        Operation::Listen => SyscallOutcome::Return(
-            socket::listen::<R, _>(&process.shared.descriptors, arguments, output).await,
         ),
         Operation::Accept | Operation::Accept4 => {
             match process
@@ -2793,12 +2808,16 @@ async fn dispatch_socket<
         }
         Operation::Connect => {
             let cwd = process.shared.cwd.lock().clone();
+            let creds = process.credentials.lock().clone();
+            let ctx = socket_context(process);
             match process
                 .signals
                 .interruptible(socket::connect::<R, _, _>(
                     &process.shared.descriptors,
                     &cwd,
+                    &creds,
                     arguments,
+                    ctx,
                     memory,
                     output,
                 ))
@@ -2817,11 +2836,15 @@ async fn dispatch_socket<
                 .await,
         ),
         Operation::Sendto => {
+            let cwd = process.shared.cwd.lock().clone();
+            let creds = process.credentials.lock().clone();
             let ctx = socket_context(process);
             match process
                 .signals
                 .interruptible(socket::sendto::<R, _, _>(
                     &process.shared.descriptors,
+                    &cwd,
+                    &creds,
                     arguments,
                     ctx,
                     memory,
@@ -2849,11 +2872,15 @@ async fn dispatch_socket<
             }
         }
         Operation::Sendmsg => {
+            let cwd = process.shared.cwd.lock().clone();
+            let creds = process.credentials.lock().clone();
             let ctx = socket_context(process);
             match process
                 .signals
                 .interruptible(socket::sendmsg::<R, _, _>(
                     &process.shared.descriptors,
+                    &cwd,
+                    &creds,
                     arguments,
                     ctx,
                     memory,
@@ -2889,16 +2916,22 @@ async fn dispatch_socket<
                 signal::WaitOutcome::Interrupted => SyscallOutcome::RestartSys,
             }
         }
-        Operation::Sendmmsg => SyscallOutcome::Return(
-            socket::sendmmsg::<R, _, _>(
-                &process.shared.descriptors,
-                arguments,
-                socket_context(process),
-                memory,
-                output,
+        Operation::Sendmmsg => {
+            let cwd = process.shared.cwd.lock().clone();
+            let creds = process.credentials.lock().clone();
+            SyscallOutcome::Return(
+                socket::sendmmsg::<R, _, _>(
+                    &process.shared.descriptors,
+                    &cwd,
+                    &creds,
+                    arguments,
+                    socket_context(process),
+                    memory,
+                    output,
+                )
+                .await,
             )
-            .await,
-        ),
+        }
         Operation::Recvmmsg => {
             let ctx = socket_context(process);
             let (res, fds_touched) = socket::recvmmsg::<R, _, _>(
