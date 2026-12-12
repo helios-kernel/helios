@@ -99,8 +99,11 @@ const ESRCH: u64 = 3;
 const E2BIG: u64 = 7;
 const EAGAIN: u64 = 11;
 
-/// Per-thread scheduling, CPU affinity, I/O priority, and task name (`comm`)
-/// state (`include/linux/sched.h`, `block/ioprio.c`).
+/// Default Linux timer slack (`include/linux/hrtimer.h` `TIMER_SLACK_NS_DEFAULT`, 50 us).
+const TIMER_SLACK_NS_DEFAULT: u64 = 50_000;
+
+/// Per-thread scheduling, CPU affinity, I/O priority, timer slack, and task name
+/// (`comm`) state (`include/linux/sched.h`, `block/ioprio.c`).
 #[derive(Clone, Debug)]
 pub(super) struct ThreadSchedState {
     pub policy: i32,
@@ -112,6 +115,11 @@ pub(super) struct ThreadSchedState {
     pub ioprio: u16,
     /// 16-byte NUL-terminated task name (`PR_SET_NAME` / `PR_GET_NAME`).
     pub comm: [u8; 16],
+    /// Current timer slack in nanoseconds (`PR_SET_TIMERSLACK` / `PR_GET_TIMERSLACK`).
+    pub timer_slack_ns: u64,
+    /// Default timer slack restored when `PR_SET_TIMERSLACK` receives `0`
+    /// (`kernel/fork.c` `copy_process` sets child's default to parent's current).
+    pub default_timer_slack_ns: u64,
 }
 
 impl Default for ThreadSchedState {
@@ -123,13 +131,17 @@ impl Default for ThreadSchedState {
             affinity: Vec::new(),
             ioprio: 0,
             comm: [0u8; 16],
+            timer_slack_ns: TIMER_SLACK_NS_DEFAULT,
+            default_timer_slack_ns: TIMER_SLACK_NS_DEFAULT,
         }
     }
 }
 
 impl ThreadSchedState {
-    /// Linux `kernel/fork.c` `sched_fork`: `SCHED_RESET_ON_FORK` resets RT/FIFO/RR
-    /// policies back to `SCHED_NORMAL` with priority 0 in the child.
+    /// Linux `kernel/fork.c` `sched_fork` + `copy_process`: `SCHED_RESET_ON_FORK`
+    /// resets RT/FIFO/RR policies back to `SCHED_NORMAL` with priority 0 in the
+    /// child, and `default_timer_slack_ns` is inherited from the parent's current
+    /// `timer_slack_ns`.
     pub(super) fn clone_for_fork(&self) -> Self {
         let mut cloned = self.clone();
         if cloned.reset_on_fork {
@@ -137,6 +149,7 @@ impl ThreadSchedState {
             cloned.priority = 0;
             cloned.reset_on_fork = false;
         }
+        cloned.default_timer_slack_ns = self.timer_slack_ns;
         cloned
     }
 }

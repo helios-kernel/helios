@@ -10,14 +10,14 @@ helios_hal::critical_section::set_local_interrupt_mask_impl!(
 );
 use core::ops::ControlFlow;
 use core::task::{Context, Poll, Waker};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use helios_hal::vmm::PageFlags;
 use helios_linux::abi::Abi;
 use helios_linux::syscall::{
     Call, Clock, Denied, MapError, MemoryFault, MemoryTotals, NoBacking, Process, Region,
-    SpawnError, SpawnedThread, Stdio, Stream, System, Thread, UserMemory, VirtualMemory,
-    WriteError, dispatch,
+    SpawnError, SpawnedProcess, SpawnedThread, Stdio, Stream, System, Thread, UserMemory,
+    VirtualMemory, WriteError, dispatch,
 };
 
 const PAGE: u64 = 4096;
@@ -30,6 +30,7 @@ const MUNMAP: u64 = 11;
 const BRK: u64 = 12;
 const MREMAP: u64 = 25;
 const MADVISE: u64 = 28;
+const FORK: u64 = 57;
 // Linux errno values.
 const ENOMEM: u64 = 12;
 const EFAULT: u64 = 14;
@@ -47,14 +48,21 @@ struct Page {
 
 /// An address space of pages with the semantics the native space has.
 #[derive(Default)]
-struct Pages(BTreeMap<u64, Page>);
+struct Pages {
+    map: BTreeMap<u64, Page>,
+    guards: BTreeSet<u64>,
+}
 
 impl Pages {
     fn access(&self, base: u64) -> Option<PageFlags> {
-        self.0.get(&base).map(|page| page.access)
+        self.map.get(&base).map(|page| page.access)
     }
     fn byte(&self, address: u64) -> Option<u8> {
-        let page = self.0.get(&(address & !(PAGE - 1)))?;
+        let base = address & !(PAGE - 1);
+        if self.guards.contains(&base) {
+            return None;
+        }
+        let page = self.map.get(&base)?;
         Some(
             page.bytes
                 .as_ref()
@@ -63,7 +71,9 @@ impl Pages {
     }
     fn fill(&mut self, address: u64, length: u64, value: u8) {
         for address in address..address + length {
-            let page = self.0.get_mut(&(address & !(PAGE - 1))).unwrap();
+            let base = address & !(PAGE - 1);
+            assert!(!self.guards.contains(&base), "fill into guard page");
+            let page = self.map.get_mut(&base).unwrap();
             page.bytes
                 .get_or_insert_with(|| Box::new([0; PAGE as usize]))[(address % PAGE) as usize] =
                 value;
@@ -83,7 +93,11 @@ impl UserMemory for Pages {
     }
     async fn check_writable(&self, address: u64, length: usize) -> Result<(), MemoryFault> {
         (address..address + length as u64).try_for_each(|address| {
-            match self.access(address & !(PAGE - 1)) {
+            let base = address & !(PAGE - 1);
+            if self.guards.contains(&base) {
+                return Err(MemoryFault);
+            }
+            match self.access(base) {
                 Some(access) if access.contains(PageFlags::WRITE) => Ok(()),
                 _ => Err(MemoryFault),
             }
@@ -148,7 +162,7 @@ impl VirtualMemory for Pages {
             return Err(MapError::Occupied);
         }
         for base in Self::pages(address, length) {
-            self.0.insert(
+            self.map.insert(
                 base,
                 Page {
                     access,
@@ -160,12 +174,13 @@ impl VirtualMemory for Pages {
     }
     fn unmap(&mut self, address: u64, length: u64) {
         for base in Self::pages(address, length) {
-            self.0.remove(&base);
+            self.map.remove(&base);
+            self.guards.remove(&base);
         }
     }
     fn protect(&mut self, address: u64, length: u64, access: PageFlags) -> Result<(), MapError> {
         for base in Self::pages(address, length) {
-            self.0
+            self.map
                 .get_mut(&base)
                 .expect("protect covers mapped pages")
                 .access = access;
@@ -174,7 +189,7 @@ impl VirtualMemory for Pages {
     }
     fn discard(&mut self, address: u64, length: u64) {
         for base in Self::pages(address, length) {
-            if let Some(page) = self.0.get_mut(&base) {
+            if let Some(page) = self.map.get_mut(&base) {
                 page.bytes = None;
             }
         }
@@ -182,11 +197,14 @@ impl VirtualMemory for Pages {
     fn remap(&mut self, from: u64, length: u64, to: u64, new_length: u64) -> Result<(), MapError> {
         let access = self.access(from).expect("remap moves a region");
         for base in Self::pages(from, length) {
-            let page = self.0.remove(&base).expect("remap moves a region");
-            self.0.insert(to + (base - from), page);
+            let page = self.map.remove(&base).expect("remap moves a region");
+            self.map.insert(to + (base - from), page);
+            if self.guards.remove(&base) {
+                self.guards.insert(to + (base - from));
+            }
         }
         for base in Self::pages(to + length, new_length - length) {
-            self.0.insert(
+            self.map.insert(
                 base,
                 Page {
                     access,
@@ -197,7 +215,7 @@ impl VirtualMemory for Pages {
         Ok(())
     }
     fn region(&self, start: u64, end: u64) -> Option<Region> {
-        let mut pages = self.0.range(start..end);
+        let mut pages = self.map.range(start..end);
         let (&first, head) = pages.next()?;
         let mut last = first + PAGE;
         for (&base, page) in pages {
@@ -222,7 +240,8 @@ impl VirtualMemory for Pages {
     async fn populate(&mut self, address: u64, bytes: &[u8]) -> Result<(), MapError> {
         for i in 0..bytes.len() {
             let a = address.checked_add(i as u64).ok_or(MapError::Address)?;
-            if !self.0.contains_key(&(a & !(PAGE - 1))) {
+            let base = a & !(PAGE - 1);
+            if !self.map.contains_key(&base) || self.guards.contains(&base) {
                 return Err(MapError::Address);
             }
         }
@@ -231,9 +250,30 @@ impl VirtualMemory for Pages {
         }
         Ok(())
     }
+    fn set_guard_pages(
+        &mut self,
+        address: u64,
+        length: u64,
+        guarded: bool,
+    ) -> Result<(), MapError> {
+        if guarded {
+            self.discard(address, length);
+            for base in Self::pages(address, length) {
+                self.guards.insert(base);
+            }
+        } else {
+            for base in Self::pages(address, length) {
+                self.guards.remove(&base);
+            }
+        }
+        Ok(())
+    }
 }
 
-struct NoThread;
+#[derive(Clone, Default)]
+struct NoThread {
+    last_dontfork: std::sync::Arc<std::sync::Mutex<Vec<(u64, u64)>>>,
+}
 impl Thread for NoThread {
     fn thread_pointer(&self) -> u64 {
         0
@@ -243,6 +283,13 @@ impl Thread for NoThread {
     }
     fn spawn_thread(&mut self, _: Process<NoBacking>, _: SpawnedThread) -> Result<(), SpawnError> {
         unreachable!("the memory tests spawn no threads")
+    }
+    async fn spawn_process(
+        &mut self,
+        spawned: SpawnedProcess<NoBacking>,
+    ) -> Result<(), SpawnError> {
+        *self.last_dontfork.lock().unwrap() = spawned.dontfork_ranges;
+        Ok(())
     }
 }
 
@@ -304,6 +351,17 @@ struct Linux {
     memory: Pages,
 }
 
+fn poll_ready<F: core::future::Future>(future: F) -> F::Output {
+    let mut future = core::pin::pin!(future);
+    match future
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+    {
+        Poll::Ready(out) => out,
+        Poll::Pending => panic!("memory test future suspended unexpectedly"),
+    }
+}
+
 impl Linux {
     fn new() -> Self {
         Self {
@@ -313,7 +371,11 @@ impl Linux {
     }
 
     fn call(&mut self, number: u64, arguments: [u64; 6]) -> u64 {
-        let (mut thread, mut output) = (NoThread, NoOutput);
+        self.call_with_thread(number, arguments, NoThread::default())
+    }
+
+    fn call_with_thread(&mut self, number: u64, arguments: [u64; 6], mut thread: NoThread) -> u64 {
+        let mut output = NoOutput;
         let future = dispatch(
             &mut self.process,
             Call { number, arguments },
@@ -457,11 +519,75 @@ fn madvise_drops_every_mapped_part_and_reports_holes() {
         linux.call(MADVISE, [base, u64::MAX, 4, 0, 0, 0]),
         error(EINVAL)
     );
-    // MADV_HUGEPAGE (14) is advice this kernel does not take.
+    // MADV_HUGEPAGE (14) succeeds on mapped pages; unknown advice (999) is EINVAL.
+    assert_eq!(linux.call(MADVISE, [base, PAGE, 14, 0, 0, 0]), 0);
     assert_eq!(
-        linux.call(MADVISE, [base, PAGE, 14, 0, 0, 0]),
+        linux.call(MADVISE, [base, PAGE, 999, 0, 0, 0]),
         error(EINVAL)
     );
+}
+
+#[test]
+fn madvise_hints_dontfork_dontdump_hugepage_and_guard_pages() {
+    let mut linux = Linux::new();
+    let base = 0x10_0000;
+    assert_eq!(linux.map(base, 4), base);
+    linux.memory.fill(base, 4 * PAGE, 0xaa);
+
+    // MADV_NORMAL (0), MADV_RANDOM (1), MADV_SEQUENTIAL (2), MADV_WILLNEED (3).
+    for advice in [0u64, 1, 2, 3] {
+        assert_eq!(linux.call(MADVISE, [base, 2 * PAGE, advice, 0, 0, 0]), 0);
+        assert_eq!(
+            linux.call(MADVISE, [base, 5 * PAGE, advice, 0, 0, 0]),
+            error(ENOMEM)
+        );
+    }
+
+    // MADV_DONTDUMP (16) / MADV_DODUMP (17) and MADV_HUGEPAGE (14) / MADV_NOHUGEPAGE (15).
+    assert_eq!(linux.call(MADVISE, [base, 2 * PAGE, 16, 0, 0, 0]), 0);
+    assert_eq!(linux.call(MADVISE, [base, 2 * PAGE, 14, 0, 0, 0]), 0);
+    assert_eq!(linux.call(MADVISE, [base + PAGE, PAGE, 17, 0, 0, 0]), 0);
+    assert_eq!(linux.call(MADVISE, [base + PAGE, PAGE, 15, 0, 0, 0]), 0);
+    let meta = linux.process.vma_meta_snapshot();
+    assert_eq!(meta.len(), 2);
+    assert_eq!((meta[0].start, meta[0].end), (base, base + PAGE));
+    assert!(meta[0].dontdump);
+    assert_eq!(meta[0].hugepage, Some(true));
+    assert_eq!((meta[1].start, meta[1].end), (base + PAGE, base + 2 * PAGE));
+    assert!(!meta[1].dontdump);
+    assert_eq!(meta[1].hugepage, Some(false));
+
+    // MADV_DONTFORK (10) / MADV_DOFORK (11) splits, clears, and propagates to fork().
+    assert_eq!(linux.call(MADVISE, [base + PAGE, 2 * PAGE, 10, 0, 0, 0]), 0);
+    assert_eq!(linux.call(MADVISE, [base + 2 * PAGE, PAGE, 11, 0, 0, 0]), 0);
+    let thread = NoThread::default();
+    let child_pid = linux.call_with_thread(FORK, [0; 6], thread.clone());
+    assert!(child_pid > 1);
+    assert_eq!(
+        *thread.last_dontfork.lock().unwrap(),
+        vec![(base + PAGE, base + 2 * PAGE)]
+    );
+
+    // MADV_REMOVE (9) on private anonymous memory returns EINVAL.
+    assert_eq!(linux.call(MADVISE, [base, PAGE, 9, 0, 0, 0]), error(EINVAL));
+
+    // MADV_GUARD_INSTALL (102) discards frames, blocks reads/writes/populates,
+    // survives MADV_DONTNEED and mprotect, and MADV_GUARD_REMOVE (103) restores
+    // zero-filled access.
+    assert_eq!(linux.call(MADVISE, [base, PAGE, 102, 0, 0, 0]), 0);
+    assert_eq!(linux.memory.byte(base), None);
+    assert!(poll_ready(linux.memory.check_writable(base, 4)).is_err());
+    assert!(poll_ready(linux.memory.populate(base, b"hi")).is_err());
+    assert_eq!(linux.call(MADVISE, [base, PAGE, 4, 0, 0, 0]), 0);
+    assert_eq!(linux.call(MPROTECT, [base, PAGE, 3, 0, 0, 0]), 0);
+    assert_eq!(linux.memory.byte(base), None);
+    assert_eq!(linux.call(MADVISE, [base, PAGE, 103, 0, 0, 0]), 0);
+    assert_eq!(linux.memory.byte(base), Some(0));
+    assert!(poll_ready(linux.memory.check_writable(base, 4)).is_ok());
+
+    // Unmapping clears VMA metadata.
+    assert_eq!(linux.call(MUNMAP, [base, 4 * PAGE, 0, 0, 0, 0]), 0);
+    assert!(linux.process.vma_meta_snapshot().is_empty());
 }
 
 #[test]

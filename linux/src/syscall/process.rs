@@ -148,6 +148,9 @@ pub struct SpawnedProcess<R: Resources> {
     /// When `CLONE_CHILD_SETTID` is set, write the child's PID to this address
     /// in the child's address space after cloning it.
     pub child_tid_addr: Option<u64>,
+    /// Address ranges marked `MADV_DONTFORK` that must be unmapped in the
+    /// child's address space when `!share_vm`.
+    pub dontfork_ranges: Vec<(u64, u64)>,
 }
 
 /// Decoded arguments of `execve` / `execveat` handed to [`Thread::prepare_exec`].
@@ -679,14 +682,29 @@ pub(super) async fn clone_process<
             Arc::new(spin::Mutex::new(process.shared.root.lock().clone())),
         )
     };
-    let (child_shared_mappings, inherited_shmids) = if share_vm {
-        (process.shared.shared_mappings.clone(), Vec::new())
+    let (child_shared_mappings, child_vma_meta, dontfork_ranges, inherited_shmids) = if share_vm {
+        (
+            process.shared.shared_mappings.clone(),
+            process.shared.vma_meta.clone(),
+            Vec::new(),
+            Vec::new(),
+        )
     } else {
-        let (cloned, shmids) = super::memory::clone_vmas_for_fork(process);
+        let dontfork_ranges = super::memory::collect_dontfork_ranges(process);
+        let child_vma_meta = Arc::new(spin::Mutex::new(super::memory::clone_vma_meta_for_fork(
+            process,
+            &dontfork_ranges,
+        )));
+        let (cloned, shmids) = super::memory::clone_vmas_for_fork(process, &dontfork_ranges);
         for &shmid in &shmids {
             fs.shm_fork_attach(shmid);
         }
-        (Arc::new(spin::Mutex::new(cloned)), shmids)
+        (
+            Arc::new(spin::Mutex::new(cloned)),
+            child_vma_meta,
+            dontfork_ranges,
+            shmids,
+        )
     };
     let child_memfds: Vec<(i32, R::File)> = {
         let table = child_descriptors.lock();
@@ -716,6 +734,7 @@ pub(super) async fn clone_process<
             cwd: child_cwd,
             root: child_root,
             shared_mappings: child_shared_mappings,
+            vma_meta: child_vma_meta,
             next_shm_attach_id: AtomicU64::new(
                 process
                     .shared
@@ -753,6 +772,7 @@ pub(super) async fn clone_process<
             stack: parsed.stack,
             tls,
             child_tid_addr,
+            dontfork_ranges,
         })
         .await
     {
