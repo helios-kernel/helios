@@ -7,7 +7,7 @@
 # 3. Boots Helios x86-64 with `--kernel-feature linux` and the rootfs attached
 #    as a read-only virtio-blk disk (`serial=chromium`).
 # 4. Mounts the disk inside the guest, launches a `LinuxContainer` with an
-#    ephemeral overlay over `/mnt/chromium`, and runs
+#    ephemeral overlay over `/run/chromium`, and runs
 #    `/usr/local/bin/chromium-smoke.sh http://10.0.2.2:<port>/test.html`.
 # 5. Verifies both JS and WebAssembly DOM markers and clean teardown.
 #
@@ -245,9 +245,8 @@ if [[ -n "$prebuilt_dir" ]]; then
 fi
 
 nu_script=$(cat <<NU
-mkdir /mnt/chromium
-mount ${mount_source} /mnt/chromium --ro
-let ctr = (container create --rootfs /mnt/chromium --hostname chromium-smoke --grants ["net:all" "tty:all" "process:all" "link:all"])
+mount ${mount_source} /run/chromium --ro
+let ctr = (container create --rootfs /run/chromium --hostname chromium-smoke --grants ["net:all" "tty:all" "process:all" "link:all"])
 let res = (container exec \$ctr /usr/local/bin/chromium-smoke.sh "${target_url}")
 print -n \$res.stdout
 print -e -n \$res.stderr
