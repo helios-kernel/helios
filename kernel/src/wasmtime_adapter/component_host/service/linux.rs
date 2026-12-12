@@ -7226,6 +7226,12 @@ where
             .expect("the ABI names registers of this instruction set")
     }
 
+    fn program_counter(&self) -> u64 {
+        self.context
+            .register(self.shared.abi.program_counter_register())
+            .expect("the ABI names registers of this instruction set")
+    }
+
     fn spawn_thread(
         &mut self,
         child: Process<LinuxResources<Net, VsockImpl>>,
@@ -7860,6 +7866,54 @@ where
                 ?address,
                 signal = signal.raw(),
                 "Linux thread received SIGBUS"
+            );
+            process.terminate_group(helios_unix::ChildTermination::Signaled(
+                helios_unix::SignalTermination {
+                    signal: signal.raw(),
+                    core_dumped: false,
+                },
+            ));
+            true
+        }
+        SignalDelivery::None | SignalDelivery::Stopped(_) => false,
+    }
+}
+
+/// Delivers `SIGSYS` (`SYS_SECCOMP`) for `SECCOMP_RET_TRAP` without
+/// overwriting the original syscall registers. Returns `true` when the thread
+/// group terminated.
+async fn handle_seccomp_trap<CpuImpl, Net, StorageImpl, VsockImpl, Context>(
+    process: &mut Process<LinuxResources<Net, VsockImpl>>,
+    context: &mut Context,
+    shared: &LinuxShared<CpuImpl, Net, StorageImpl, VsockImpl, Context::Space>,
+    instance_id: crate::InstanceId,
+    trap: syscall::SeccompTrap,
+) -> bool
+where
+    CpuImpl: Cpu + Clone,
+    Net: ComponentHostNetwork,
+    StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
+    Context: UserContext,
+{
+    let mut memory = shared.linux_memory(Some(
+        shared.stack_growth(process.limit(Resource::Stack).current),
+    ));
+    match process
+        .deliver_seccomp_trap(trap, context, &mut memory, shared.sigreturn_trampoline)
+        .await
+    {
+        SignalDelivery::Delivered => false,
+        SignalDelivery::Terminated { signal, .. } => {
+            tracing::debug!(
+                target: "helios_kernel::linux",
+                instance = ?instance_id,
+                tid = process.tid().get(),
+                syscall = trap.syscall,
+                arch = trap.arch,
+                data = trap.data,
+                signal = signal.raw(),
+                "Linux thread terminated by seccomp SIGSYS"
             );
             process.terminate_group(helios_unix::ChildTermination::Signaled(
                 helios_unix::SignalTermination {
@@ -8549,6 +8603,19 @@ where
                         let prepared = prepared_exec
                             .expect("SyscallOutcome::Exec follows Thread::prepare_exec");
                         return ThreadRunEnd::Exec(prepared, process);
+                    }
+                    CallEnd::Done(ControlFlow::Continue(SyscallOutcome::SeccompTrap(trap))) => {
+                        if handle_seccomp_trap(
+                            &mut process,
+                            &mut context,
+                            &shared,
+                            instance_id,
+                            trap,
+                        )
+                        .await
+                        {
+                            break;
+                        }
                     }
                     CallEnd::Done(ControlFlow::Break(_)) => break,
                     CallEnd::Stopped => {}
