@@ -45,6 +45,10 @@ const MUTEX_HAS_WAITERS: u8 = 1 << 1;
 const RW_WRITER_ACTIVE: usize = 1 << (usize::BITS - 1);
 const RW_HAS_WAITERS: usize = 1 << (usize::BITS - 2);
 const RW_READER_MASK: usize = !(RW_WRITER_ACTIVE | RW_HAS_WAITERS);
+/// Ceiling leaving half the reader-count range as headroom so optimistic
+/// `fetch_add(1)` in `RawRwLock::try_read_raw` can never carry into
+/// `RW_HAS_WAITERS` before rolling back.
+const RW_MAX_READERS: usize = RW_READER_MASK >> 1;
 
 const RW_TAG_READER: u64 = 0;
 const RW_TAG_WRITER: u64 = 1;
@@ -1675,7 +1679,7 @@ impl Future for RawRwLockReadFuture<'_> {
                             let readers = state & RW_READER_MASK;
                             let next_readers = readers
                                 .checked_add(1)
-                                .filter(|&n| n <= RW_READER_MASK)
+                                .filter(|&n| n <= RW_MAX_READERS)
                                 .expect("rwlock reader count overflowed");
                             match this.lock.state.compare_exchange_weak(
                                 state,
@@ -1923,25 +1927,29 @@ impl RawRwLock {
         }
     }
 
+    #[inline]
     fn try_read_raw(&self) -> bool {
-        let mut state = self.state.load(Ordering::Acquire);
-        loop {
-            if state & (RW_WRITER_ACTIVE | RW_HAS_WAITERS) != 0 {
-                return false;
+        let prev = self.state.fetch_add(1, Ordering::Acquire);
+        if prev & (RW_WRITER_ACTIVE | RW_HAS_WAITERS) == 0 {
+            if prev >= RW_MAX_READERS {
+                self.rollback_speculative_read();
+                panic!("rwlock reader count overflowed");
             }
-            let next = state
-                .checked_add(1)
-                .filter(|&n| n <= RW_READER_MASK)
-                .expect("rwlock reader count overflowed");
-            match self.state.compare_exchange_weak(
-                state,
-                next,
-                Ordering::Acquire,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return true,
-                Err(observed) => state = observed,
-            }
+            return true;
+        }
+        self.rollback_speculative_read();
+        false
+    }
+
+    #[cold]
+    fn rollback_speculative_read(&self) {
+        let prev = self.state.fetch_sub(1, Ordering::Release);
+        debug_assert!(
+            prev & RW_READER_MASK != 0,
+            "rwlock speculative read rollback underflow"
+        );
+        if prev == (1 | RW_HAS_WAITERS) {
+            self.dispatch_waiters(false);
         }
     }
 
@@ -1994,25 +2002,46 @@ impl RawRwLock {
                 match head_tag {
                     None => {
                         if releasing_writer {
-                            self.state.store(0, Ordering::Release);
+                            // Clear writer + waiters bits without clobbering any
+                            // concurrent speculative reader increment in
+                            // `RW_READER_MASK`.
+                            self.state
+                                .fetch_and(!(RW_WRITER_ACTIVE | RW_HAS_WAITERS), Ordering::Release);
                         } else if cur & RW_HAS_WAITERS != 0 {
                             self.state.fetch_and(!RW_HAS_WAITERS, Ordering::Release);
                         }
                         break;
                     }
                     Some(RW_TAG_WRITER) => {
-                        if !releasing_writer && cur & RW_READER_MASK != 0 {
+                        let next_flags =
+                            RW_WRITER_ACTIVE | if list.len() == 1 { 0 } else { RW_HAS_WAITERS };
+                        if releasing_writer {
+                            // `RW_WRITER_ACTIVE` stays set across direct writer
+                            // handoff; only clear `RW_HAS_WAITERS` if this is
+                            // the last waiter so any speculative reader
+                            // increment is preserved.
+                            if list.len() == 1 {
+                                self.state.fetch_and(!RW_HAS_WAITERS, Ordering::Release);
+                            }
+                        } else if self
+                            .state
+                            .compare_exchange(
+                                RW_HAS_WAITERS,
+                                next_flags,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            )
+                            .is_err()
+                        {
+                            // A real or speculative reader currently holds a
+                            // count; its unlock or rollback will observe
+                            // `1 | RW_HAS_WAITERS` and re-enter dispatch.
                             break;
                         }
                         // SAFETY: `peek_front_tag` confirmed a live head writer;
                         // `commit` runs before `list` is unlocked below.
                         let deferred = unsafe { list.pop_front_deferred() }
                             .expect("peek_front_tag confirmed a head writer");
-                        let next_state =
-                            RW_WRITER_ACTIVE | if list.is_empty() { 0 } else { RW_HAS_WAITERS };
-                        // Publish exclusive ownership before granting the writer
-                        // so an immediate poll + unlock observes `RW_WRITER_ACTIVE`.
-                        self.state.store(next_state, Ordering::Release);
                         // SAFETY: `list` is still locked so the popped node is alive.
                         batch[0] = unsafe { deferred.commit(STATE_GRANTED) };
                         count = 1;
@@ -2035,28 +2064,23 @@ impl RawRwLock {
                         continue_readers = unsafe { list.peek_front_tag() } == Some(RW_TAG_READER);
                         let waiters_bit = if more_waiters { RW_HAS_WAITERS } else { 0 };
                         // Account all newly granted readers in `self.state`
-                        // BEFORE setting `STATE_GRANTED` on their nodes;
-                        // otherwise a reader that polls and drops immediately
-                        // would underflow the reader count.
-                        if releasing_writer {
-                            self.state.store(count | waiters_bit, Ordering::Release);
-                        } else {
-                            let mut state = self.state.load(Ordering::Acquire);
-                            loop {
-                                let readers = state & RW_READER_MASK;
-                                let next_readers = readers
-                                    .checked_add(count)
-                                    .filter(|&n| n <= RW_READER_MASK)
-                                    .expect("rwlock reader count overflowed");
-                                match self.state.compare_exchange_weak(
-                                    state,
-                                    next_readers | waiters_bit,
-                                    Ordering::AcqRel,
-                                    Ordering::Acquire,
-                                ) {
-                                    Ok(_) => break,
-                                    Err(observed) => state = observed,
-                                }
+                        // BEFORE setting `STATE_GRANTED` on their nodes while
+                        // preserving any concurrent speculative reader count.
+                        let mut state = self.state.load(Ordering::Acquire);
+                        loop {
+                            let readers = state & RW_READER_MASK;
+                            let next_readers = readers
+                                .checked_add(count)
+                                .filter(|&n| n <= RW_MAX_READERS)
+                                .expect("rwlock reader count overflowed");
+                            match self.state.compare_exchange_weak(
+                                state,
+                                next_readers | waiters_bit,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            ) {
+                                Ok(_) => break,
+                                Err(observed) => state = observed,
                             }
                         }
                         for i in 0..count {
