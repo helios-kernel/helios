@@ -173,6 +173,12 @@ struct MockNet {
     connect_state: Arc<Mutex<ConnectProgress>>,
     multicast_joins: Arc<Mutex<Vec<MulticastJoin>>>,
     udp_queue: Arc<Mutex<Vec<(Bytes, SocketAddr, usize)>>>,
+    udp_pktinfo_queue: Arc<Mutex<Vec<helios_linux::syscall::UdpRecvPacket>>>,
+    udp_errqueue: Arc<Mutex<Vec<helios_linux::syscall::UdpRecvError>>>,
+    udp_recverr_flags: Arc<Mutex<(bool, bool)>>,
+    udp_pmtu_mode: Arc<Mutex<Option<helios_unix::PmtuDiscoverMode>>>,
+    udp_connected_mtu: Arc<Mutex<Option<u32>>>,
+    udp_last_send_info: Arc<Mutex<Option<helios_linux::syscall::UdpSendInfo>>>,
     last_udp_timeout: Arc<Mutex<Option<u64>>>,
     next_udp_id: Arc<core::sync::atomic::AtomicU64>,
     live_udp: Arc<Mutex<Vec<u64>>>,
@@ -192,6 +198,12 @@ impl Default for MockNet {
             connect_state: Arc::new(Mutex::new(ConnectProgress::Pending)),
             multicast_joins: Arc::new(Mutex::new(Vec::new())),
             udp_queue: Arc::new(Mutex::new(Vec::new())),
+            udp_pktinfo_queue: Arc::new(Mutex::new(Vec::new())),
+            udp_errqueue: Arc::new(Mutex::new(Vec::new())),
+            udp_recverr_flags: Arc::new(Mutex::new((false, false))),
+            udp_pmtu_mode: Arc::new(Mutex::new(None)),
+            udp_connected_mtu: Arc::new(Mutex::new(None)),
+            udp_last_send_info: Arc::new(Mutex::new(None)),
             last_udp_timeout: Arc::new(Mutex::new(None)),
             next_udp_id: Arc::new(core::sync::atomic::AtomicU64::new(3)),
             live_udp: Arc::new(Mutex::new(Vec::new())),
@@ -405,12 +417,46 @@ impl Network<MockNet> for Platform {
     fn udp_disconnect(&self, _: u64) -> Result<(), u64> {
         self.check_udp_open()
     }
+    fn udp_set_recverr(&self, _: u64, ipv6: bool, enabled: bool) -> Result<(), u64> {
+        let mut flags = self.net.udp_recverr_flags.lock();
+        if ipv6 {
+            flags.1 = enabled;
+        } else {
+            flags.0 = enabled;
+        }
+        if !enabled {
+            self.net.udp_errqueue.lock().clear();
+        }
+        Ok(())
+    }
+    fn udp_set_pmtu_discover(
+        &self,
+        _: u64,
+        mode: helios_unix::PmtuDiscoverMode,
+    ) -> Result<(), u64> {
+        *self.net.udp_pmtu_mode.lock() = Some(mode);
+        Ok(())
+    }
+    fn udp_mtu(&self, _: u64) -> Result<Option<u32>, u64> {
+        Ok(*self.net.udp_connected_mtu.lock())
+    }
     async fn udp_send(&self, id: u64, _: SocketAddr, bytes: &[u8], _: u64) -> Result<usize, u64> {
         self.check_udp_open()?;
         if !self.net.live_udp.lock().contains(&id) {
             return Err(100); // ENETDOWN
         }
         Ok(bytes.len())
+    }
+    async fn udp_send_with_info(
+        &self,
+        id: u64,
+        remote: SocketAddr,
+        info: helios_linux::syscall::UdpSendInfo,
+        bytes: &[u8],
+        timeout_nanos: u64,
+    ) -> Result<usize, u64> {
+        *self.net.udp_last_send_info.lock() = Some(info);
+        self.udp_send(id, remote, bytes, timeout_nanos).await
     }
     async fn udp_receive(
         &self,
@@ -428,6 +474,66 @@ impl Network<MockNet> for Platform {
         let (bytes, peer, original_len) = queue.remove(0);
         let take = (max_bytes as usize).min(bytes.len());
         Ok(Some((bytes.slice(..take), peer, original_len)))
+    }
+    async fn udp_receive_with_pktinfo(
+        &self,
+        socket: u64,
+        max_bytes: u32,
+        timeout_nanos: u64,
+        peek: bool,
+    ) -> Result<Option<helios_linux::syscall::UdpRecvPacket>, u64> {
+        self.check_udp_open()?;
+        if !self.net.udp_pktinfo_queue.lock().is_empty() {
+            let mut pkt = if peek {
+                self.net.udp_pktinfo_queue.lock()[0].clone()
+            } else {
+                self.net.udp_pktinfo_queue.lock().remove(0)
+            };
+            let take = (max_bytes as usize).min(pkt.data.len());
+            pkt.data = pkt.data.slice(..take);
+            return Ok(Some(pkt));
+        }
+        Ok(self
+            .udp_receive(socket, max_bytes, timeout_nanos, peek)
+            .await?
+            .map(
+                |(data, peer, original_len)| helios_linux::syscall::UdpRecvPacket {
+                    data,
+                    peer,
+                    original_len,
+                    pktinfo: None,
+                },
+            ))
+    }
+    async fn udp_recv_errqueue(
+        &self,
+        _: u64,
+        max_bytes: u32,
+        peek: bool,
+    ) -> Result<Option<helios_linux::syscall::UdpRecvError>, u64> {
+        self.check_udp_open()?;
+        let mut errq = self.net.udp_errqueue.lock();
+        if errq.is_empty() {
+            return Ok(None);
+        }
+        let mut entry = if peek {
+            errq[0].clone()
+        } else {
+            errq.remove(0)
+        };
+        let take = (max_bytes as usize).min(entry.payload.len());
+        entry.payload = entry.payload.slice(..take);
+        Ok(Some(entry))
+    }
+    async fn udp_readiness(&self, _: u64) -> Result<SocketReady, u64> {
+        self.check_udp_open()?;
+        Ok(SocketReady {
+            readable: !self.net.udp_queue.lock().is_empty()
+                || !self.net.udp_pktinfo_queue.lock().is_empty(),
+            writable: true,
+            hangup: false,
+            error: !self.net.udp_errqueue.lock().is_empty(),
+        })
     }
     fn check_multicast_v4(&self) -> Result<(), u64> {
         if !self.net.allow_multicast {
@@ -2632,5 +2738,673 @@ fn af_unix_scm_credentials_so_peercred_and_so_passcred() {
         assert_eq!(i32::from_le_bytes(rctl[16..20].try_into().unwrap()), 555);
         assert_eq!(u32::from_le_bytes(rctl[20..24].try_into().unwrap()), 1234);
         assert_eq!(u32::from_le_bytes(rctl[24..28].try_into().unwrap()), 5678);
+    }
+}
+
+#[test]
+fn udp_quic_sockopts_pktinfo_and_msg_errqueue_round_trip_on_both_abis() {
+    use helios_linux::syscall::{
+        ECONNREFUSED, EMSGSIZE, ENODEV, ENOPROTOOPT, ENOTCONN, UdpPktInfo, UdpRecvError,
+        UdpRecvPacket,
+    };
+
+    const AF_INET: u64 = 2;
+    const AF_INET6: u64 = 10;
+    const SOCK_DGRAM: u64 = 2;
+    const IPPROTO_IP: u64 = 0;
+    const IPPROTO_IPV6: u64 = 41;
+    const IP_PKTINFO: u64 = 8;
+    const IP_MTU_DISCOVER: u64 = 10;
+    const IP_RECVERR: u64 = 11;
+    const IP_MTU: u64 = 14;
+    const IPV6_MTU_DISCOVER: u64 = 23;
+    const IPV6_MTU: u64 = 24;
+    const IPV6_RECVERR: u64 = 25;
+    const IPV6_RECVPKTINFO: u64 = 49;
+    const IPV6_PKTINFO: u64 = 50;
+    const MSG_CTRUNC: u32 = 0x08;
+    const MSG_ERRQUEUE: u64 = 0x2000;
+    const POLLIN: i16 = 0x001;
+    const POLLERR: i16 = 0x008;
+    const EINVAL: u64 = 22;
+
+    fn encode_cmsg(level: i32, ty: i32, data: &[u8]) -> Vec<u8> {
+        let cmsg_len = 16 + data.len();
+        let aligned = (cmsg_len + 7) & !7;
+        let mut out = vec![0u8; aligned];
+        out[0..8].copy_from_slice(&(cmsg_len as u64).to_le_bytes());
+        out[8..12].copy_from_slice(&level.to_le_bytes());
+        out[12..16].copy_from_slice(&ty.to_le_bytes());
+        out[16..cmsg_len].copy_from_slice(data);
+        out
+    }
+
+    fn write_sockaddr_in(mem: &mut Memory, ptr: u64, ip: [u8; 4], port: u16) {
+        let mut sa = [0u8; 16];
+        sa[0..2].copy_from_slice(&(AF_INET as u16).to_le_bytes());
+        sa[2..4].copy_from_slice(&port.to_be_bytes());
+        sa[4..8].copy_from_slice(&ip);
+        mem.write(ptr, &sa).unwrap();
+    }
+
+    fn write_sockaddr_in6(mem: &mut Memory, ptr: u64, ip: [u8; 16], port: u16) {
+        let mut sa = [0u8; 28];
+        sa[0..2].copy_from_slice(&(AF_INET6 as u16).to_le_bytes());
+        sa[2..4].copy_from_slice(&port.to_be_bytes());
+        sa[8..24].copy_from_slice(&ip);
+        mem.write(ptr, &sa).unwrap();
+    }
+
+    for abi in [Abi::X86_64, Abi::Aarch64] {
+        let mut proc = new_process(abi);
+        let mut mem = Memory::new(8192);
+        let mut plat = Platform {
+            net: MockNet {
+                allow_udp: true,
+                ..Default::default()
+            },
+            now: 0,
+        };
+
+        let s4 = call_op(
+            &mut proc,
+            abi,
+            Operation::Socket,
+            [AF_INET, SOCK_DGRAM, 0, 0, 0, 0],
+            &mut mem,
+            &mut plat,
+        );
+        let s6 = call_op(
+            &mut proc,
+            abi,
+            Operation::Socket,
+            [AF_INET6, SOCK_DGRAM, 0, 0, 0, 0],
+            &mut mem,
+            &mut plat,
+        );
+
+        // 1. Sockopt validation & round-tripping for IPv4 & IPv6.
+        // IPv6 options on AF_INET fail with ENOPROTOOPT.
+        mem.write(64, &4u32.to_le_bytes()).unwrap();
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Getsockopt,
+                [s4, IPPROTO_IPV6, IPV6_RECVPKTINFO, 80, 64, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            ENOPROTOOPT.wrapping_neg()
+        );
+        // Default IP_MTU_DISCOVER == IP_PMTUDISC_WANT (1).
+        mem.write(64, &4u32.to_le_bytes()).unwrap();
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Getsockopt,
+                [s4, IPPROTO_IP, IP_MTU_DISCOVER, 80, 64, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            0
+        );
+        let mut val4 = [0u8; 4];
+        mem.read(80, &mut val4).unwrap();
+        assert_eq!(i32::from_le_bytes(val4), 1);
+
+        // Invalid IP_MTU_DISCOVER (-1, 6) -> EINVAL; valid (2, 3, 5) -> 0.
+        for bad in [-1i32, 6i32] {
+            mem.write(80, &bad.to_le_bytes()).unwrap();
+            assert_eq!(
+                call_op(
+                    &mut proc,
+                    abi,
+                    Operation::Setsockopt,
+                    [s4, IPPROTO_IP, IP_MTU_DISCOVER, 80, 4, 0],
+                    &mut mem,
+                    &mut plat,
+                ),
+                EINVAL.wrapping_neg()
+            );
+        }
+        mem.write(80, &3i32.to_le_bytes()).unwrap(); // IP_PMTUDISC_PROBE
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Setsockopt,
+                [s4, IPPROTO_IP, IP_MTU_DISCOVER, 80, 4, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            0
+        );
+        mem.write(64, &4u32.to_le_bytes()).unwrap();
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Getsockopt,
+                [s4, IPPROTO_IP, IP_MTU_DISCOVER, 80, 64, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            0
+        );
+        mem.read(80, &mut val4).unwrap();
+        assert_eq!(i32::from_le_bytes(val4), 3);
+
+        // IP_MTU / IPV6_MTU: read-only, ENOTCONN before connect, returns MTU after connect.
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Setsockopt,
+                [s4, IPPROTO_IP, IP_MTU, 80, 4, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            ENOPROTOOPT.wrapping_neg()
+        );
+        mem.write(64, &4u32.to_le_bytes()).unwrap();
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Getsockopt,
+                [s4, IPPROTO_IP, IP_MTU, 80, 64, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            ENOTCONN.wrapping_neg()
+        );
+        mem.write(80, &2i32.to_le_bytes()).unwrap();
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Setsockopt,
+                [s6, IPPROTO_IPV6, IPV6_MTU_DISCOVER, 80, 4, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            0
+        );
+        mem.write(64, &4u32.to_le_bytes()).unwrap();
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Getsockopt,
+                [s6, IPPROTO_IPV6, IPV6_MTU_DISCOVER, 80, 64, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            0
+        );
+        mem.read(80, &mut val4).unwrap();
+        assert_eq!(i32::from_le_bytes(val4), 2);
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Setsockopt,
+                [s6, IPPROTO_IPV6, IPV6_MTU, 80, 4, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            ENOPROTOOPT.wrapping_neg()
+        );
+        mem.write(64, &4u32.to_le_bytes()).unwrap();
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Getsockopt,
+                [s6, IPPROTO_IPV6, IPV6_MTU, 80, 64, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            ENOTCONN.wrapping_neg()
+        );
+
+        // Enable IP_PKTINFO + IP_RECVERR on s4, IPV6_RECVPKTINFO + IPV6_RECVERR on s6.
+        mem.write(80, &1i32.to_le_bytes()).unwrap();
+        for (fd, lvl, opt) in [
+            (s4, IPPROTO_IP, IP_PKTINFO),
+            (s4, IPPROTO_IP, IP_RECVERR),
+            (s6, IPPROTO_IPV6, IPV6_RECVPKTINFO),
+            (s6, IPPROTO_IPV6, IPV6_RECVERR),
+        ] {
+            assert_eq!(
+                call_op(
+                    &mut proc,
+                    abi,
+                    Operation::Setsockopt,
+                    [fd, lvl, opt, 80, 4, 0],
+                    &mut mem,
+                    &mut plat,
+                ),
+                0
+            );
+        }
+
+        // Sticky IPV6_PKTINFO (setsockopt / getsockopt).
+        let mut sticky_in6 = [0u8; 20];
+        sticky_in6[0..16].copy_from_slice(&[0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9]);
+        sticky_in6[16..20].copy_from_slice(&2i32.to_le_bytes());
+        mem.write(90, &sticky_in6).unwrap();
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Setsockopt,
+                [s6, IPPROTO_IPV6, IPV6_PKTINFO, 90, 20, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            0
+        );
+        mem.write(64, &20u32.to_le_bytes()).unwrap();
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Getsockopt,
+                [s6, IPPROTO_IPV6, IPV6_PKTINFO, 120, 64, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            0
+        );
+        let mut got_sticky = [0u8; 20];
+        mem.read(120, &mut got_sticky).unwrap();
+        assert_eq!(got_sticky, sticky_in6);
+
+        // Bind and connect s4 so PMTU, IP_MTU, and sendmsg/recvmsg run on a live bound socket.
+        write_sockaddr_in(&mut mem, 160, [10, 0, 2, 15], 40000);
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Bind,
+                [s4, 160, 16, 0, 0, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            0
+        );
+        assert_eq!(
+            *plat.net.udp_pmtu_mode.lock(),
+            Some(helios_unix::PmtuDiscoverMode::Probe)
+        );
+        assert_eq!(*plat.net.udp_recverr_flags.lock(), (true, false));
+
+        write_sockaddr_in(&mut mem, 180, [198, 51, 100, 1], 443);
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Connect,
+                [s4, 180, 16, 0, 0, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            0
+        );
+        *plat.net.udp_connected_mtu.lock() = Some(1280);
+        mem.write(64, &4u32.to_le_bytes()).unwrap();
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Getsockopt,
+                [s4, IPPROTO_IP, IP_MTU, 80, 64, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            0
+        );
+        mem.read(80, &mut val4).unwrap();
+        assert_eq!(i32::from_le_bytes(val4), 1280);
+
+        // 2. sendmsg with IP_PKTINFO cmsg (valid + invalid length / ifindex).
+        mem.write(200, b"hello").unwrap();
+        let mut pktinfo_in = [0u8; 12];
+        pktinfo_in[0..4].copy_from_slice(&2i32.to_le_bytes()); // ifindex = eth0
+        pktinfo_in[4..8].copy_from_slice(&[10, 0, 2, 15]); // ipi_spec_dst
+        let cmsg4 = encode_cmsg(IPPROTO_IP as i32, IP_PKTINFO as i32, &pktinfo_in);
+        mem.write(300, &cmsg4).unwrap();
+        write_msghdr(&mut mem, 400, 464, 200, 5, 300, cmsg4.len() as u64);
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Sendmsg,
+                [s4, 400, 0, 0, 0, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            5
+        );
+        assert_eq!(
+            *plat.net.udp_last_send_info.lock(),
+            Some(helios_linux::syscall::UdpSendInfo {
+                source: Some(IpAddr::V4([10, 0, 2, 15])),
+                ifindex: Some(2),
+            })
+        );
+
+        // Invalid IP_PKTINFO length -> EINVAL; unknown ifindex (99) -> ENODEV.
+        let bad_len_cmsg = encode_cmsg(IPPROTO_IP as i32, IP_PKTINFO as i32, &[0u8; 8]);
+        mem.write(300, &bad_len_cmsg).unwrap();
+        write_msghdr(&mut mem, 400, 464, 200, 5, 300, bad_len_cmsg.len() as u64);
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Sendmsg,
+                [s4, 400, 0, 0, 0, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            EINVAL.wrapping_neg()
+        );
+        let mut bad_if = [0u8; 12];
+        bad_if[0..4].copy_from_slice(&99i32.to_le_bytes());
+        let bad_if_cmsg = encode_cmsg(IPPROTO_IP as i32, IP_PKTINFO as i32, &bad_if);
+        mem.write(300, &bad_if_cmsg).unwrap();
+        write_msghdr(&mut mem, 400, 464, 200, 5, 300, bad_if_cmsg.len() as u64);
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Sendmsg,
+                [s4, 400, 0, 0, 0, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            ENODEV.wrapping_neg()
+        );
+
+        // 3. recvmsg receives IP_PKTINFO cmsg on s4 and IPV6_PKTINFO cmsg on s6.
+        plat.net.udp_pktinfo_queue.lock().push(UdpRecvPacket {
+            data: Bytes::from_static(b"pkt4"),
+            peer: SocketAddr {
+                ip: IpAddr::V4([198, 51, 100, 1]),
+                port: 443,
+            },
+            original_len: 4,
+            pktinfo: Some(UdpPktInfo {
+                destination: IpAddr::V4([255, 255, 255, 255]),
+                local_address: IpAddr::V4([10, 0, 2, 15]),
+                ifindex: 2,
+            }),
+        });
+        write_msghdr(&mut mem, 500, 564, 600, 16, 700, 64);
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Recvmsg,
+                [s4, 500, 0, 0, 0, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            4
+        );
+        let mut ctl_len_out = [0u8; 8];
+        mem.read(540, &mut ctl_len_out).unwrap();
+        assert_eq!(u64::from_le_bytes(ctl_len_out), 32); // CMSG_SPACE(12)
+        let mut rctl4 = [0u8; 32];
+        mem.read(700, &mut rctl4).unwrap();
+        assert_eq!(u64::from_le_bytes(rctl4[0..8].try_into().unwrap()), 28);
+        assert_eq!(i32::from_le_bytes(rctl4[8..12].try_into().unwrap()), 0);
+        assert_eq!(i32::from_le_bytes(rctl4[12..16].try_into().unwrap()), 8);
+        assert_eq!(i32::from_le_bytes(rctl4[16..20].try_into().unwrap()), 2);
+        assert_eq!(&rctl4[20..24], &[10, 0, 2, 15]);
+        assert_eq!(&rctl4[24..28], &[255, 255, 255, 255]);
+
+        // Bind s6, test IPV6_PKTINFO receive cmsg.
+        let local_v6 = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let peer_v6 = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+        write_sockaddr_in6(&mut mem, 160, local_v6, 40001);
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Bind,
+                [s6, 160, 28, 0, 0, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            0
+        );
+        plat.net.udp_pktinfo_queue.lock().push(UdpRecvPacket {
+            data: Bytes::from_static(b"pkt6"),
+            peer: SocketAddr {
+                ip: IpAddr::V6(peer_v6),
+                port: 443,
+            },
+            original_len: 4,
+            pktinfo: Some(UdpPktInfo {
+                destination: IpAddr::V6(local_v6),
+                local_address: IpAddr::V6(local_v6),
+                ifindex: 2,
+            }),
+        });
+        write_msghdr(&mut mem, 500, 564, 600, 16, 700, 64);
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Recvmsg,
+                [s6, 500, 0, 0, 0, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            4
+        );
+        mem.read(540, &mut ctl_len_out).unwrap();
+        assert_eq!(u64::from_le_bytes(ctl_len_out), 40); // CMSG_SPACE(20)
+        let mut rctl6 = [0u8; 40];
+        mem.read(700, &mut rctl6).unwrap();
+        assert_eq!(u64::from_le_bytes(rctl6[0..8].try_into().unwrap()), 36);
+        assert_eq!(i32::from_le_bytes(rctl6[8..12].try_into().unwrap()), 41);
+        assert_eq!(i32::from_le_bytes(rctl6[12..16].try_into().unwrap()), 50);
+        assert_eq!(&rctl6[16..32], &local_v6);
+        assert_eq!(i32::from_le_bytes(rctl6[32..36].try_into().unwrap()), 2);
+
+        // 4. MSG_ERRQUEUE empty -> EAGAIN; populated -> POLLERR, sock_extended_err + offender + MSG_ERRQUEUE flag.
+        write_msghdr(&mut mem, 500, 564, 600, 32, 700, 64);
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Recvmsg,
+                [s4, 500, MSG_ERRQUEUE, 0, 0, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            EAGAIN.wrapping_neg()
+        );
+
+        plat.net.udp_errqueue.lock().push(UdpRecvError {
+            errno: EMSGSIZE as u32,
+            origin: 2, // SO_EE_ORIGIN_ICMP
+            icmp_type: 3,
+            icmp_code: 4,
+            info: 1280,
+            data: 0,
+            offender: IpAddr::V4([192, 0, 2, 1]),
+            offender_ifindex: 2,
+            peer: SocketAddr {
+                ip: IpAddr::V4([198, 51, 100, 1]),
+                port: 443,
+            },
+            payload: Bytes::from_static(b"mtu-probe"),
+            original_len: 9,
+        });
+
+        // Ppoll observes POLLERR when errqueue is non-empty (across both x86_64 and aarch64).
+        let mut pfd = [0u8; 8];
+        pfd[0..4].copy_from_slice(&(s4 as i32).to_le_bytes());
+        pfd[4..6].copy_from_slice(&POLLIN.to_le_bytes());
+        mem.write(900, &pfd).unwrap();
+        mem.write(916, &[0u8; 16]).unwrap();
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Ppoll,
+                [900, 1, 916, 0, 8, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            1
+        );
+        mem.read(900, &mut pfd).unwrap();
+        assert_eq!(
+            i16::from_le_bytes(pfd[6..8].try_into().unwrap()) & POLLERR,
+            POLLERR
+        );
+
+        // Write msg_name pointer at offset 0 of msghdr so offender and original peer are both verified.
+        write_msghdr(&mut mem, 500, 564, 600, 32, 700, 64);
+        mem.write(500, &1000u64.to_le_bytes()).unwrap();
+        mem.write(508, &16u32.to_le_bytes()).unwrap();
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Recvmsg,
+                [s4, 500, MSG_ERRQUEUE, 0, 0, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            9
+        );
+        let mut rflags = [0u8; 4];
+        mem.read(548, &mut rflags).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(rflags) & (MSG_ERRQUEUE as u32),
+            MSG_ERRQUEUE as u32
+        );
+        assert_eq!(u32::from_le_bytes(rflags) & MSG_CTRUNC, 0);
+        mem.read(540, &mut ctl_len_out).unwrap();
+        assert_eq!(u64::from_le_bytes(ctl_len_out), 48); // CMSG_SPACE(16 + 16)
+        let mut err_cmsg = [0u8; 48];
+        mem.read(700, &mut err_cmsg).unwrap();
+        assert_eq!(u64::from_le_bytes(err_cmsg[0..8].try_into().unwrap()), 48);
+        assert_eq!(i32::from_le_bytes(err_cmsg[8..12].try_into().unwrap()), 0);
+        assert_eq!(i32::from_le_bytes(err_cmsg[12..16].try_into().unwrap()), 11);
+        assert_eq!(
+            u32::from_le_bytes(err_cmsg[16..20].try_into().unwrap()),
+            EMSGSIZE as u32
+        );
+        assert_eq!(err_cmsg[20], 2); // SO_EE_ORIGIN_ICMP
+        assert_eq!(err_cmsg[21], 3); // icmp_type
+        assert_eq!(err_cmsg[22], 4); // icmp_code
+        assert_eq!(
+            u32::from_le_bytes(err_cmsg[24..28].try_into().unwrap()),
+            1280
+        );
+        // Offender sockaddr_in starts at offset 32.
+        assert_eq!(
+            u16::from_le_bytes(err_cmsg[32..34].try_into().unwrap()),
+            AF_INET as u16
+        );
+        assert_eq!(&err_cmsg[36..40], &[192, 0, 2, 1]);
+        // Original destination peer in msg_name.
+        let mut peer_out = [0u8; 16];
+        mem.read(1000, &mut peer_out).unwrap();
+        assert_eq!(u16::from_be_bytes(peer_out[2..4].try_into().unwrap()), 443);
+        assert_eq!(&peer_out[4..8], &[198, 51, 100, 1]);
+
+        // IPv6 MSG_ERRQUEUE delivers IPV6_RECVERR with sockaddr_in6 offender (including scope_id for link-local).
+        let link_local_router = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        plat.net.udp_errqueue.lock().push(UdpRecvError {
+            errno: ECONNREFUSED as u32,
+            origin: 3, // SO_EE_ORIGIN_ICMP6
+            icmp_type: 1,
+            icmp_code: 4,
+            info: 0,
+            data: 0,
+            offender: IpAddr::V6(link_local_router),
+            offender_ifindex: 2,
+            peer: SocketAddr {
+                ip: IpAddr::V6(peer_v6),
+                port: 443,
+            },
+            payload: Bytes::new(),
+            original_len: 0,
+        });
+        write_msghdr(&mut mem, 500, 564, 600, 32, 700, 64);
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Recvmsg,
+                [s6, 500, MSG_ERRQUEUE, 0, 0, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            0
+        );
+        mem.read(540, &mut ctl_len_out).unwrap();
+        assert_eq!(u64::from_le_bytes(ctl_len_out), 64); // CMSG_SPACE(16 + 28)
+        let mut err6_cmsg = [0u8; 64];
+        mem.read(700, &mut err6_cmsg).unwrap();
+        assert_eq!(u64::from_le_bytes(err6_cmsg[0..8].try_into().unwrap()), 60);
+        assert_eq!(i32::from_le_bytes(err6_cmsg[8..12].try_into().unwrap()), 41);
+        assert_eq!(
+            i32::from_le_bytes(err6_cmsg[12..16].try_into().unwrap()),
+            25
+        );
+        assert_eq!(
+            u32::from_le_bytes(err6_cmsg[16..20].try_into().unwrap()),
+            ECONNREFUSED as u32
+        );
+        assert_eq!(err6_cmsg[20], 3);
+        assert_eq!(
+            u16::from_le_bytes(err6_cmsg[32..34].try_into().unwrap()),
+            AF_INET6 as u16
+        );
+        assert_eq!(&err6_cmsg[40..56], &link_local_router);
+        assert_eq!(u32::from_le_bytes(err6_cmsg[56..60].try_into().unwrap()), 2);
+
+        // Insufficient control buffer sets MSG_CTRUNC without faulting.
+        plat.net.udp_errqueue.lock().push(UdpRecvError {
+            errno: ECONNREFUSED as u32,
+            origin: 2,
+            icmp_type: 3,
+            icmp_code: 3,
+            info: 0,
+            data: 0,
+            offender: IpAddr::V4([192, 0, 2, 1]),
+            offender_ifindex: 2,
+            peer: SocketAddr {
+                ip: IpAddr::V4([198, 51, 100, 1]),
+                port: 443,
+            },
+            payload: Bytes::new(),
+            original_len: 0,
+        });
+        write_msghdr(&mut mem, 500, 564, 600, 32, 700, 16);
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Recvmsg,
+                [s4, 500, MSG_ERRQUEUE, 0, 0, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            0
+        );
+        mem.read(548, &mut rflags).unwrap();
+        assert_eq!(u32::from_le_bytes(rflags) & MSG_CTRUNC, MSG_CTRUNC);
     }
 }

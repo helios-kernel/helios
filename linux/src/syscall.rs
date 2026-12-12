@@ -105,7 +105,7 @@ pub use socket::{
     EALREADY, ECONNABORTED, ECONNREFUSED, ECONNRESET, EDESTADDRREQ, EHOSTUNREACH, EINPROGRESS,
     EISCONN, EMSGSIZE, ENETDOWN, ENETUNREACH, ENOPROTOOPT, ENOTCONN, ENOTSOCK, EPIPE,
     EPROTONOSUPPORT, EPROTOTYPE, ETIMEDOUT, IpAddr, Ipv4InterfaceAddress, Ipv4RouteEntry, Network,
-    PacketFrameData, SocketAddr, SocketReady,
+    PacketFrameData, SocketAddr, SocketReady, UdpPktInfo, UdpRecvError, UdpRecvPacket, UdpSendInfo,
 };
 pub use system::{
     CAP_CHOWN, CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FOWNER, CAP_FSETID, CAP_FULL_SET,
