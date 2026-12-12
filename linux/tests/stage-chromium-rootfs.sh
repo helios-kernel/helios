@@ -199,6 +199,7 @@ verify_staged_rootfs() {
         "etc/nsswitch.conf" \
         "etc/passwd" \
         "etc/group" \
+        "etc/machine-id" \
         "usr/local/bin/chromium-smoke.sh" \
         "usr/local/share/chromium-smoke/test.html"; do
         if [[ ! -e "$rootfs/$req" ]]; then
@@ -582,6 +583,13 @@ for entry in sorted(os.listdir(os.path.join(stage, "opt/chromium"))):
     if os.path.isfile(p) and (".so" in entry or entry == "chrome_crashpad_handler"):
         roots.append(p)
 
+search_dirs = [
+    "/lib/x86_64-linux-gnu",
+    "/usr/lib/x86_64-linux-gnu",
+    "/lib64",
+    "/usr/lib64",
+]
+
 # Runtime-dlopen'd NSS crypto modules + .chk files.
 nss_dirs = [
     "/usr/lib/x86_64-linux-gnu/nss",
@@ -600,6 +608,40 @@ for d in nss_dirs:
                 if name.endswith(".so"):
                     roots.append(dst)
 
+# Ubuntu 24.04+/26.04+ and some distros place NSS crypto modules directly under
+# /usr/lib/x86_64-linux-gnu/ (or p11-kit/pkcs11) instead of .../nss/.
+nss_crypto_files = [
+    "libsoftokn3.so",
+    "libsoftokn3.chk",
+    "libfreebl3.so",
+    "libfreebl3.chk",
+    "libfreeblpriv3.so",
+    "libfreeblpriv3.chk",
+    "libnssdbm3.so",
+    "libnssdbm3.chk",
+    "libnssckbi.so",
+]
+nss_search_dirs = search_dirs + nss_dirs + [
+    "/usr/lib/x86_64-linux-gnu/p11-kit",
+    "/usr/lib/x86_64-linux-gnu/pkcs11",
+]
+for name in nss_crypto_files:
+    for d in nss_search_dirs:
+        cand = os.path.join(d, name)
+        if os.path.isfile(cand):
+            dst = os.path.join(dest_lib, name)
+            if not os.path.exists(dst):
+                shutil.copy2(os.path.realpath(cand), dst)
+            if name.endswith(".so") and dst not in roots:
+                roots.append(dst)
+            break
+
+if not (
+    os.path.isfile(os.path.join(dest_lib, "libsoftokn3.so"))
+    or os.path.isfile(os.path.join(dest_nss, "libsoftokn3.so"))
+):
+    raise SystemExit("stage-chromium-rootfs: libsoftokn3.so not found in NSS or system library directories")
+
 # Runtime-dlopen'd glibc NSS + resolver + libgcc_s / libstdc++ helpers.
 runtime_libs = [
     "libnss_files.so.2",
@@ -609,12 +651,6 @@ runtime_libs = [
     "libgcc_s.so.1",
     "libstdc++.so.6",
     "libpci.so.3",
-]
-search_dirs = [
-    "/lib/x86_64-linux-gnu",
-    "/usr/lib/x86_64-linux-gnu",
-    "/lib64",
-    "/usr/lib64",
 ]
 for name in runtime_libs:
     for d in search_dirs:
@@ -731,6 +767,7 @@ XML
     printf 'passwd: files\ngroup: files\nhosts: files dns\n' > "$stage/etc/nsswitch.conf"
     printf 'root:x:0:0:root:/root:/bin/sh\nnobody:x:65534:65534:nobody:/nonexistent:/bin/sh\n' > "$stage/etc/passwd"
     printf 'root:x:0:\nnogroup:x:65534:\n' > "$stage/etc/group"
+    printf '0123456789abcdef0123456789abcdef\n' > "$stage/etc/machine-id"
 
     write_smoke_html "$stage/usr/local/share/chromium-smoke/test.html"
 
