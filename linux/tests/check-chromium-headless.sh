@@ -247,24 +247,28 @@ fi
 nu_script=$(cat <<NU
 mount ${mount_source} /run/chromium --ro
 let ctr = (container create --rootfs /run/chromium --hostname chromium-smoke --grants ["net:all" "tty:all" "process:all" "link:all"])
-let res = (container exec \$ctr /usr/local/bin/chromium-smoke.sh "${target_url}")
-print -n \$res.stdout
-print -e -n \$res.stderr
+container spawn \$ctr /usr/local/bin/chromium-smoke.sh "${target_url}"
+let code = \$env.LAST_EXIT_CODE
 container rm \$ctr
 let remaining = (container ls | where hostname == "chromium-smoke" | length)
 if \$remaining != 0 {
   error make { msg: \$"container leak: (\$remaining) chromium-smoke container(s) remained" }
 }
-if \$res.exit_code != 0 {
-  error make { msg: \$"chromium-smoke exited with (\$res.exit_code)" }
+if \$code != 0 {
+  error make { msg: \$"chromium-smoke exited with (\$code)" }
 }
 NU
 )
 
 echo "check-chromium-headless: booting Helios x86-64 ($vm_accel, $vm_memory, $format) for $target_url"
 set -o pipefail
-"$inspector_bin" "${vm_args[@]}" nu -c "$nu_script" \
-    > "$runtime_dir/dom.html" 2> "$runtime_dir/inspector.log"
+if command -v timeout >/dev/null 2>&1; then
+    timeout -k 10 300 "$inspector_bin" "${vm_args[@]}" nu -c "$nu_script" \
+        > "$runtime_dir/dom.html" 2> "$runtime_dir/inspector.log"
+else
+    "$inspector_bin" "${vm_args[@]}" nu -c "$nu_script" \
+        > "$runtime_dir/dom.html" 2> "$runtime_dir/inspector.log"
+fi
 
 if [[ -f "$runtime_dir/debug-serial.log" ]] && grep -Fq 'Kernel panic' "$runtime_dir/debug-serial.log"; then
     echo "check-chromium-headless: kernel panic detected in debug-serial.log" >&2
