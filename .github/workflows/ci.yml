@@ -151,6 +151,11 @@ jobs:
               - 'linux/**'
               - 'unix/**'
               - 'sync/**'
+            # `helios-sync` and the local interrupt-mask contract it rests on.
+            sync:
+              - '!**/*.md'
+              - 'sync/**'
+              - 'hal/src/critical_section.rs'
             # The Btrfs library the kernel mounts; `btrfs` below is the
             # surface of its own test lanes.
             btrfs_src:
