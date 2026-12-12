@@ -164,9 +164,11 @@ pub(super) async fn fstatfs<R: Resources, M: UserMemory, F: Filesystem<R>>(
             ..FsStat::synthetic_virtual(PIPEFS_MAGIC)
         },
         FileDescriptor::Socket(_) => FsStat::synthetic_virtual(SOCKFS_MAGIC),
-        FileDescriptor::Event(_) | FileDescriptor::Epoll(_) => {
-            FsStat::synthetic_virtual(ANON_INODE_FS_MAGIC)
-        }
+        FileDescriptor::Event(_)
+        | FileDescriptor::Timer(_)
+        | FileDescriptor::Signal(_)
+        | FileDescriptor::PidFd(_)
+        | FileDescriptor::Epoll(_) => FsStat::synthetic_virtual(ANON_INODE_FS_MAGIC),
         FileDescriptor::NullDevice
         | FileDescriptor::PseudoDevice(_)
         | FileDescriptor::PtyMaster(_)

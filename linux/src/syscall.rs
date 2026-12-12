@@ -18,6 +18,7 @@ use helios_unix::{
 };
 
 mod drm;
+mod event_fds;
 mod fs;
 mod fs_extra;
 mod futex;
@@ -1750,6 +1751,42 @@ pub async fn dispatch<
             }
             SyscallOutcome::Return(res)
         }
+        Operation::TimerfdCreate => {
+            let res = event_fds::timerfd_create(process, arguments);
+            if res <= i32::MAX as u64 {
+                output.sync_process_fds(process.pid().get());
+            }
+            SyscallOutcome::Return(res)
+        }
+        Operation::TimerfdSettime => SyscallOutcome::Return(
+            event_fds::timerfd_settime(process, arguments, memory, output).await,
+        ),
+        Operation::TimerfdGettime => SyscallOutcome::Return(
+            event_fds::timerfd_gettime(process, arguments, memory, output).await,
+        ),
+        Operation::Signalfd | Operation::Signalfd4 => {
+            let res = event_fds::signalfd(
+                process,
+                arguments,
+                memory,
+                operation == Operation::Signalfd4,
+            )
+            .await;
+            if res <= i32::MAX as u64 {
+                output.sync_process_fds(process.pid().get());
+            }
+            SyscallOutcome::Return(res)
+        }
+        Operation::PidfdOpen => {
+            let res = event_fds::pidfd_open(process, arguments);
+            if res <= i32::MAX as u64 {
+                output.sync_process_fds(process.pid().get());
+            }
+            SyscallOutcome::Return(res)
+        }
+        Operation::PidfdSendSignal => {
+            SyscallOutcome::Return(event_fds::pidfd_send_signal(process, arguments, memory).await)
+        }
         Operation::EpollCreate | Operation::EpollCreate1 => {
             let res = io::epoll_create::<R>(
                 &mut process.shared.descriptors.lock(),
@@ -2679,7 +2716,7 @@ async fn dispatch_socket<
 async fn read<
     R: Resources,
     M: UserMemory,
-    O: Stdio + System + Filesystem<R> + Network<R::Network>,
+    O: Stdio + Clock + System + Filesystem<R> + Network<R::Network>,
 >(
     process: &Process<R>,
     args: [u64; 6],

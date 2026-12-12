@@ -1,6 +1,6 @@
 use crate::{
-    DescriptorSlots, Epoll, EventFd, FifoReadWrite, FifoReader, FifoWriter, OpenFile, PseudoDevice,
-    PtyMaster, PtySlave, ReadinessEpoch, Socket, SocketNetwork,
+    DescriptorSlots, Epoll, EventFd, FifoReadWrite, FifoReader, FifoWriter, OpenFile, PidFd,
+    PseudoDevice, PtyMaster, PtySlave, ReadinessEpoch, SignalFd, Socket, SocketNetwork, TimerFd,
 };
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
@@ -200,6 +200,9 @@ pub enum FileDescriptor<File: Clone, Net: SocketNetwork, Data: Clone> {
     FifoWrite(FifoWriter),
     FifoReadWrite(FifoReadWrite),
     Event(EventFd),
+    Timer(TimerFd),
+    Signal(SignalFd),
+    PidFd(PidFd),
     Preopen {
         guest_name: String,
         descriptor: File,
@@ -230,6 +233,9 @@ impl<File: Clone, Net: SocketNetwork, Data: Clone> FileDescriptor<File, Net, Dat
             Self::FifoWrite(writer) => writer.readiness_epoch(),
             Self::FifoReadWrite(rw) => rw.readiness_epoch(),
             Self::Event(event) => event.readiness_epoch(),
+            Self::Timer(timer) => timer.readiness_epoch(),
+            Self::Signal(signal) => signal.readiness_epoch(),
+            Self::PidFd(pidfd) => pidfd.readiness_epoch(),
             Self::PtyMaster(master) => master.readiness_epoch(),
             Self::PtySlave(slave) => slave.readiness_epoch(),
             Self::Socket(socket) => socket.readiness_epoch(),

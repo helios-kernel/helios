@@ -2026,6 +2026,9 @@ fn snapshot_process_fds<Net: ComponentHostNetwork, VsockImpl: crate::ComponentVs
             helios_unix::FileDescriptor::PtySlave(s) => alloc::format!("/dev/pts/{}", s.index()),
             helios_unix::FileDescriptor::Socket(_) => alloc::format!("socket:[{idx}]"),
             helios_unix::FileDescriptor::Event(_) => String::from("anon_inode:[eventfd]"),
+            helios_unix::FileDescriptor::Timer(_) => String::from("anon_inode:[timerfd]"),
+            helios_unix::FileDescriptor::Signal(_) => String::from("anon_inode:[signalfd]"),
+            helios_unix::FileDescriptor::PidFd(_) => String::from("anon_inode:[pidfd]"),
             helios_unix::FileDescriptor::Epoll(_) => String::from("anon_inode:[eventpoll]"),
         };
         let pos = match &entry.descriptor {
@@ -11112,5 +11115,46 @@ mod tests {
                 && m.pathname.is_empty()),
             "live maps: {live:?}"
         );
+    }
+
+    #[test]
+    fn snapshot_process_fds_labels_timerfd_signalfd_and_pidfd() {
+        type TestRes = LinuxResources<crate::test_support::TestNetworkService, crate::NoVsock>;
+        let mut table = Descriptors::<TestRes>::new();
+        let tfd = table
+            .insert_entry(helios_unix::FileDescriptorEntry::new(
+                helios_unix::FileDescriptor::Timer(helios_unix::TimerFd::new(
+                    helios_unix::TimerClock::Monotonic,
+                )),
+                true,
+            ))
+            .unwrap();
+        let sfd = table
+            .insert_entry(helios_unix::FileDescriptorEntry::new(
+                helios_unix::FileDescriptor::Signal(helios_unix::SignalFd::new(
+                    helios_unix::SignalSet::EMPTY.with(helios_unix::Signal::SIGUSR1),
+                )),
+                true,
+            ))
+            .unwrap();
+        let pfd = table
+            .insert_entry(helios_unix::FileDescriptorEntry::new(
+                helios_unix::FileDescriptor::PidFd(helios_unix::PidFd::new(
+                    core::num::NonZeroU32::new(7).unwrap(),
+                    1,
+                )),
+                true,
+            ))
+            .unwrap();
+        let entries = snapshot_process_fds(&table);
+        let target_for = |fd: u32| {
+            entries
+                .iter()
+                .find(|entry| entry.fd == fd as i32)
+                .map(|entry| entry.target.as_str())
+        };
+        assert_eq!(target_for(tfd), Some("anon_inode:[timerfd]"));
+        assert_eq!(target_for(sfd), Some("anon_inode:[signalfd]"));
+        assert_eq!(target_for(pfd), Some("anon_inode:[pidfd]"));
     }
 }

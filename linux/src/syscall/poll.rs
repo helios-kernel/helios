@@ -1,15 +1,15 @@
 //! Readiness multiplexing system calls: `poll`, `ppoll`, `select`, `pselect6`,
 //! and the shared readiness/wait machinery also used by `epoll_wait`.
 
-use super::signal::ThreadSignalSlot;
+use super::signal::{ProcessSignals, ThreadSignalSlot};
 use super::*;
 use alloc::vec::Vec;
 use core::future::{Future, poll_fn};
 use core::task::{Context, Poll};
 use helios_sync::{ByteReadWait, ByteReader, ByteWriteWait, ByteWriter, NotifyWaiter};
 use helios_unix::{
-    Epoll, EventFd, FifoReadWrite, FifoReader, FifoWriter, PseudoDeviceKind, PtyMaster, PtySlave,
-    SignalSet,
+    Epoll, EventFd, FifoReadWrite, FifoReader, FifoWriter, PidFd, PseudoDeviceKind, PtyMaster,
+    PtySlave, SignalFd, SignalSet, TimerFd,
 };
 
 // Linux UAPI `include/uapi/asm-generic/poll.h` and `eventpoll.h`.
@@ -33,6 +33,9 @@ const MICROS_PER_SECOND: u64 = 1_000_000;
 
 pub(super) enum Wait {
     Event(EventFd, NotifyWaiter),
+    Timer(TimerFd, NotifyWaiter),
+    SignalFd(SignalFd, NotifyWaiter, Arc<ProcessSignals>, NotifyWaiter),
+    PidFd(PidFd, NotifyWaiter),
     Read(ByteReader, ByteReadWait),
     ReadChanged(ByteReader, ByteReadWait),
     Write(ByteWriter, ByteWriteWait),
@@ -53,6 +56,8 @@ impl Wait {
     ) -> Option<Self> {
         match &entry.descriptor {
             FileDescriptor::Event(event) => Some(Self::Event(event.clone(), event.wait_state())),
+            FileDescriptor::Timer(timer) => Some(Self::Timer(timer.clone(), timer.wait_state())),
+            FileDescriptor::PidFd(pidfd) => Some(Self::PidFd(pidfd.clone(), pidfd.wait_state())),
             FileDescriptor::PipeRead { reader, .. } if events & (POLLIN | POLLRDNORM) != 0 => {
                 if edge_triggered {
                     Some(Self::ReadChanged(reader.clone(), reader.wait_state()))
@@ -89,6 +94,17 @@ impl Wait {
     pub(super) fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         match self {
             Self::Event(event, wait) => event.poll_changed(cx, wait),
+            Self::Timer(timer, wait) => timer.poll_changed(cx, wait),
+            Self::SignalFd(sfd, sfd_wait, signals, sig_wait) => {
+                if sfd.poll_changed(cx, sfd_wait).is_ready()
+                    || signals.poll_signalfd_changed(cx, sig_wait).is_ready()
+                {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            }
+            Self::PidFd(pidfd, wait) => pidfd.poll_changed(cx, wait),
             Self::Read(reader, wait) => reader.poll_readable(cx, wait),
             Self::ReadChanged(reader, wait) => reader.poll_changed(cx, wait),
             Self::Write(writer, wait) => writer.poll_writable(cx, wait),
@@ -103,7 +119,7 @@ impl Wait {
     }
 }
 
-pub(super) fn ready_mask<R: Resources, O: Stdio + Drm<R>>(
+pub(super) fn ready_mask<R: Resources, O: Stdio + Clock + System + Drm<R>>(
     process: &Process<R>,
     entry: &Entry<R>,
     table: &Descriptors<R>,
@@ -121,6 +137,32 @@ pub(super) fn ready_mask<R: Resources, O: Stdio + Drm<R>>(
             } else {
                 0
             })
+        }
+        FileDescriptor::Timer(timer) => {
+            if timer.is_readable(stdio.now_nanos(), stdio.realtime_nanos()) {
+                POLLIN | POLLRDNORM
+            } else {
+                0
+            }
+        }
+        FileDescriptor::Signal(sfd) => {
+            if !process
+                .signals
+                .pending_set()
+                .intersection(sfd.mask())
+                .is_empty()
+            {
+                POLLIN | POLLRDNORM
+            } else {
+                0
+            }
+        }
+        FileDescriptor::PidFd(pidfd) => {
+            if pidfd.is_exited() {
+                POLLIN | POLLRDNORM
+            } else {
+                0
+            }
         }
         FileDescriptor::PipeRead { reader, .. } => {
             (if reader.has_buffered_data() {
@@ -290,9 +332,42 @@ pub(super) struct WaitSet {
     pub(super) waits: Vec<Wait>,
     pub(super) watch_stdin: bool,
     pub(super) repoll: bool,
+    pub(super) earliest_timer_deadline: Option<u64>,
 }
 
-pub(super) fn arm_entry_wait<R: Resources, O: Stdio + Drm<R>>(
+impl WaitSet {
+    pub(super) fn record_timer_deadline(&mut self, deadline: u64) {
+        self.earliest_timer_deadline = Some(match self.earliest_timer_deadline {
+            Some(current) => current.min(deadline),
+            None => deadline,
+        });
+    }
+
+    pub(super) fn wake_at(
+        &self,
+        deadline: Option<u64>,
+        now: u64,
+        repoll_nanos: u64,
+    ) -> Option<u64> {
+        let mut wake = deadline;
+        if let Some(timer_end) = self.earliest_timer_deadline {
+            wake = Some(match wake {
+                Some(current) => current.min(timer_end),
+                None => timer_end,
+            });
+        }
+        if self.repoll {
+            let repoll_at = now.saturating_add(repoll_nanos);
+            wake = Some(match wake {
+                Some(current) => current.min(repoll_at),
+                None => repoll_at,
+            });
+        }
+        wake
+    }
+}
+
+pub(super) fn arm_entry_wait<R: Resources, O: Stdio + Clock + System + Drm<R>>(
     process: &Process<R>,
     entry: &Entry<R>,
     events: u32,
@@ -304,6 +379,26 @@ pub(super) fn arm_entry_wait<R: Resources, O: Stdio + Drm<R>>(
     match &entry.descriptor {
         FileDescriptor::Epoll(child) if events & (POLLIN | POLLRDNORM) != 0 => {
             arm_epoll_waits::<R, O>(process, child, table, stdio, wait_set);
+        }
+        FileDescriptor::Timer(timer) => {
+            wait_set
+                .waits
+                .push(Wait::Timer(timer.clone(), timer.wait_state()));
+            if let Some(deadline) =
+                timer.next_monotonic_deadline(stdio.now_nanos(), stdio.realtime_nanos())
+            {
+                wait_set.record_timer_deadline(deadline);
+            }
+        }
+        FileDescriptor::Signal(sfd) => {
+            let sigs = process.shared.signals.clone();
+            let sig_wait = sigs.signalfd_waiter();
+            wait_set.waits.push(Wait::SignalFd(
+                sfd.clone(),
+                sfd.wait_state(),
+                sigs,
+                sig_wait,
+            ));
         }
         FileDescriptor::Stdin { .. } => {
             // Only arm stdin wait when stdin is currently quiet; if data or EOF
@@ -368,7 +463,7 @@ pub(super) fn arm_entry_wait<R: Resources, O: Stdio + Drm<R>>(
     }
 }
 
-pub(super) fn arm_epoll_waits<R: Resources, O: Stdio + Drm<R>>(
+pub(super) fn arm_epoll_waits<R: Resources, O: Stdio + Clock + System + Drm<R>>(
     process: &Process<R>,
     epoll: &Epoll<R::Data>,
     table: &Descriptors<R>,
@@ -478,7 +573,7 @@ const NETWORK_REPOLL_NANOS: u64 = 1_000_000;
 pub(super) async fn poll<
     R: Resources,
     M: UserMemory,
-    O: Stdio + Clock + socket::Network<R::Network> + Drm<R>,
+    O: Stdio + Clock + System + socket::Network<R::Network> + Drm<R>,
 >(
     process: &Process<R>,
     args: [u64; 6],
@@ -494,7 +589,7 @@ pub(super) async fn poll<
 pub(super) async fn ppoll<
     R: Resources,
     M: UserMemory,
-    O: Stdio + Clock + socket::Network<R::Network> + Drm<R>,
+    O: Stdio + Clock + System + socket::Network<R::Network> + Drm<R>,
 >(
     process: &Process<R>,
     args: [u64; 6],
@@ -515,7 +610,7 @@ pub(super) async fn ppoll<
 async fn poll_common<
     R: Resources,
     M: UserMemory,
-    O: Stdio + Clock + socket::Network<R::Network> + Drm<R>,
+    O: Stdio + Clock + System + socket::Network<R::Network> + Drm<R>,
 >(
     process: &Process<R>,
     fds_ptr: u64,
@@ -587,7 +682,13 @@ async fn poll_common<
                 }
                 // Arm DRM/sync_file waiters before probing readiness so a
                 // fence completion between the probe and park cannot be lost.
-                let armed_before = matches!(entry.descriptor, FileDescriptor::File(_));
+                let armed_before = matches!(
+                    entry.descriptor,
+                    FileDescriptor::File(_)
+                        | FileDescriptor::Timer(_)
+                        | FileDescriptor::Signal(_)
+                        | FileDescriptor::PidFd(_)
+                );
                 if armed_before {
                     arm_entry_wait::<R, O>(
                         process,
@@ -639,12 +740,7 @@ async fn poll_common<
             }
             return SyscallOutcome::Return(ready_count);
         }
-        let wake_at = match (deadline, wait_set.repoll) {
-            (Some(end), true) => Some(end.min(now.saturating_add(NETWORK_REPOLL_NANOS))),
-            (Some(end), false) => Some(end),
-            (None, true) => Some(now.saturating_add(NETWORK_REPOLL_NANOS)),
-            (None, false) => None,
-        };
+        let wake_at = wait_set.wake_at(deadline, now, NETWORK_REPOLL_NANOS);
         if wait_once(
             &process.signals,
             wake_at,
@@ -687,7 +783,7 @@ fn set_bit(bits: &mut [u8], fd: usize) {
 pub(super) async fn select<
     R: Resources,
     M: UserMemory,
-    O: Stdio + Clock + socket::Network<R::Network> + Drm<R>,
+    O: Stdio + Clock + System + socket::Network<R::Network> + Drm<R>,
 >(
     process: &Process<R>,
     args: [u64; 6],
@@ -749,7 +845,7 @@ pub(super) async fn select<
 pub(super) async fn pselect6<
     R: Resources,
     M: UserMemory,
-    O: Stdio + Clock + socket::Network<R::Network> + Drm<R>,
+    O: Stdio + Clock + System + socket::Network<R::Network> + Drm<R>,
 >(
     process: &Process<R>,
     args: [u64; 6],
@@ -801,7 +897,7 @@ struct SelectFdSets {
 async fn select_common<
     R: Resources,
     M: UserMemory,
-    O: Stdio + Clock + socket::Network<R::Network> + Drm<R>,
+    O: Stdio + Clock + System + socket::Network<R::Network> + Drm<R>,
 >(
     process: &Process<R>,
     sets: SelectFdSets,
@@ -905,7 +1001,13 @@ async fn select_common<
                     pending_sockets.push((fd, entry.clone(), want_r, want_w, want_x, events));
                     continue;
                 }
-                let armed_before = matches!(entry.descriptor, FileDescriptor::File(_));
+                let armed_before = matches!(
+                    entry.descriptor,
+                    FileDescriptor::File(_)
+                        | FileDescriptor::Timer(_)
+                        | FileDescriptor::Signal(_)
+                        | FileDescriptor::PidFd(_)
+                );
                 if armed_before {
                     arm_entry_wait::<R, O>(
                         process,
@@ -990,12 +1092,7 @@ async fn select_common<
             }
             return SyscallOutcome::Return(ready_bits);
         }
-        let wake_at = match (deadline, wait_set.repoll) {
-            (Some(end), true) => Some(end.min(now.saturating_add(NETWORK_REPOLL_NANOS))),
-            (Some(end), false) => Some(end),
-            (None, true) => Some(now.saturating_add(NETWORK_REPOLL_NANOS)),
-            (None, false) => None,
-        };
+        let wake_at = wait_set.wake_at(deadline, now, NETWORK_REPOLL_NANOS);
         if wait_once(
             &process.signals,
             wake_at,

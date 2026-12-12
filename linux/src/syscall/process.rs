@@ -30,8 +30,8 @@ use super::signal::ProcessSignals;
 use super::system::Credentials;
 use super::thread::{
     CLONE_CHILD_CLEARTID, CLONE_CHILD_SETTID, CLONE_CLEAR_SIGHAND, CLONE_DETACHED, CLONE_FILES,
-    CLONE_FS, CLONE_IO, CLONE_PARENT, CLONE_PARENT_SETTID, CLONE_SETTLS, CLONE_SIGHAND,
-    CLONE_SYSVSEM, CLONE_UNTRACED, CLONE_VFORK, CLONE_VM, ParsedClone, write_tid,
+    CLONE_FS, CLONE_IO, CLONE_PARENT, CLONE_PARENT_SETTID, CLONE_PIDFD, CLONE_SETTLS,
+    CLONE_SIGHAND, CLONE_SYSVSEM, CLONE_UNTRACED, CLONE_VFORK, CLONE_VM, ParsedClone, write_tid,
 };
 use super::{
     EFAULT, EINVAL, ENOMEM, EPERM, ESRCH, GroupLifecycle, Process, ProcessShared, Resources,
@@ -71,6 +71,7 @@ const __WCLONE: u32 = 0x8000_0000;
 const P_ALL: u32 = 0;
 const P_PID: u32 = 1;
 const P_PGID: u32 = 2;
+const P_PIDFD: u32 = 3;
 
 const AT_FDCWD: i32 = -100;
 pub const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
@@ -88,6 +89,7 @@ const ALLOWED_PROCESS_CLONE_FLAGS: u64 = CLONE_VM
     | CLONE_FS
     | CLONE_FILES
     | CLONE_SIGHAND
+    | CLONE_PIDFD
     | CLONE_VFORK
     | CLONE_PARENT
     | CLONE_SYSVSEM
@@ -354,6 +356,7 @@ pub(super) struct ProcessTreeRecord {
     pub pdeathsig: Option<Signal>,
     pub usage: super::system::CpuUsage,
     pub state: ChildWaitState,
+    pub pidfd: helios_unix::PidFd,
     pub signals: Arc<ProcessSignals>,
     pub credentials: Arc<spin::Mutex<Credentials>>,
     pub sched: Arc<spin::Mutex<super::thread::ThreadSchedState>>,
@@ -362,6 +365,7 @@ pub(super) struct ProcessTreeRecord {
 impl ProcessTreeRecord {
     pub fn new_root(
         pid: NonZeroU32,
+        namespace_id: u64,
         signals: Arc<ProcessSignals>,
         credentials: Arc<spin::Mutex<Credentials>>,
         sched: Arc<spin::Mutex<super::thread::ThreadSchedState>>,
@@ -377,6 +381,7 @@ impl ProcessTreeRecord {
             pdeathsig: None,
             usage: super::system::CpuUsage::default(),
             state: ChildWaitState::Running,
+            pidfd: helios_unix::PidFd::new(pid, namespace_id),
             signals,
             credentials,
             sched,
@@ -396,12 +401,23 @@ impl ProcessTreeRecord {
 pub(super) fn validate_process_clone_flags(
     flags: u64,
     exit_signal_raw: u64,
+    is_clone3: bool,
 ) -> Result<Option<Signal>, u64> {
     if flags & CLONE_SIGHAND != 0 && flags & CLONE_VM == 0 {
         return Err(EINVAL);
     }
     if flags & CLONE_SIGHAND != 0 && flags & CLONE_CLEAR_SIGHAND != 0 {
         return Err(EINVAL);
+    }
+    if flags & CLONE_PIDFD != 0 {
+        if flags & CLONE_DETACHED != 0 {
+            return Err(EINVAL);
+        }
+        // Legacy `clone(2)` reuses `parent_tid` for `CLONE_PIDFD`, so combining
+        // `CLONE_PIDFD` with `CLONE_PARENT_SETTID` is rejected (`kernel/fork.c`).
+        if !is_clone3 && flags & CLONE_PARENT_SETTID != 0 {
+            return Err(EINVAL);
+        }
     }
     if flags & !ALLOWED_PROCESS_CLONE_FLAGS != 0 {
         return Err(ENOSYS);
@@ -429,6 +445,7 @@ pub(super) async fn fork<R: Resources, M: UserMemory, T: Thread<R>, F: super::fs
         ParsedClone {
             flags: 0,
             stack: None,
+            pidfd: 0,
             parent_tid: 0,
             child_tid: 0,
             tls: 0,
@@ -458,6 +475,7 @@ pub(super) async fn vfork<
         ParsedClone {
             flags: CLONE_VM | CLONE_VFORK,
             stack: None,
+            pidfd: 0,
             parent_tid: 0,
             child_tid: 0,
             tls: 0,
@@ -524,6 +542,12 @@ pub(super) async fn clone_process<
             .unwrap_or(parent_pid);
         (parent_pid.get(), pgid, sid)
     };
+
+    if parsed.flags & CLONE_PIDFD != 0
+        && (parsed.pidfd == 0 || memory.check_writable(parsed.pidfd, 4).await.is_err())
+    {
+        return errno(EFAULT);
+    }
 
     // Enforce container `RLIMIT_NPROC`.
     let nproc = process.limit(super::Resource::Nproc).current;
@@ -600,7 +624,7 @@ pub(super) async fn clone_process<
     } else {
         process.tid.get()
     };
-    process.shared.pids.register_child_process(
+    let child_pidfd = process.shared.pids.register_child_process(
         child_pid,
         ppid,
         parent_tid_val,
@@ -611,6 +635,28 @@ pub(super) async fn clone_process<
         child_creds.clone(),
         child_sched.clone(),
     );
+    let installed_pidfd = if parsed.flags & CLONE_PIDFD != 0 {
+        let entry = super::Entry::<R>::new(helios_unix::FileDescriptor::PidFd(child_pidfd), true);
+        let fd_num = match process.shared.descriptors.lock().insert_entry(entry) {
+            Ok(fd) => fd,
+            Err(err) => {
+                process.shared.pids.release_process(child_pid);
+                return super::io::descriptor_errno(err);
+            }
+        };
+        if memory
+            .write(parsed.pidfd, &(fd_num as i32).to_le_bytes())
+            .await
+            .is_err()
+        {
+            let _ = process.shared.descriptors.lock().close(fd_num as i32);
+            process.shared.pids.release_process(child_pid);
+            return errno(EFAULT);
+        }
+        Some(fd_num as i32)
+    } else {
+        None
+    };
     process.shared.pids.register_thread(
         child_pid,
         child_thread_signals.clone(),
@@ -740,6 +786,9 @@ pub(super) async fn clone_process<
             u64::from(child_pid.get())
         }
         Err(error) => {
+            if let Some(pidfd_num) = installed_pidfd {
+                let _ = process.shared.descriptors.lock().close(pidfd_num);
+            }
             for shmid in inherited_shmids {
                 fs.shm_fork_rollback(shmid);
             }
@@ -1075,6 +1124,26 @@ pub(super) async fn waitid<R: Resources, M: UserMemory>(
                 id
             };
             WaitTarget::Pgid(pgid)
+        }
+        P_PIDFD => {
+            let pidfd_num = id as i32;
+            if pidfd_num < 0 {
+                return SyscallOutcome::Return(errno(EBADF));
+            }
+            let pidfd = {
+                let table = process.shared.descriptors.lock();
+                let Some(entry) = table.get_entry(pidfd_num) else {
+                    return SyscallOutcome::Return(errno(EBADF));
+                };
+                match &entry.descriptor {
+                    helios_unix::FileDescriptor::PidFd(handle) => handle.clone(),
+                    _ => return SyscallOutcome::Return(errno(EINVAL)),
+                }
+            };
+            if pidfd.namespace_id() != process.shared.pids.id() {
+                return SyscallOutcome::Return(errno(ECHILD));
+            }
+            WaitTarget::Pid(pidfd.pid().get())
         }
         _ => return SyscallOutcome::Return(errno(EINVAL)),
     };
