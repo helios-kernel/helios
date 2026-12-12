@@ -195,6 +195,10 @@ impl ActionsState {
         out
     }
 
+    fn has_custom_handler(&self, signal: Signal) -> bool {
+        matches!(self.dispositions.get(signal), SignalDisposition::Catch(_))
+    }
+
     fn sigchld_auto_reap(&self) -> bool {
         let index = (Signal::SIGCHLD.raw() - 1) as usize;
         matches!(
@@ -306,6 +310,10 @@ struct IntervalTimers {
 pub struct ProcessSignals {
     tgid: NonZeroU32,
     pgid: AtomicU32,
+    /// Non-zero when this process is PID 1 of a child PID namespace (stores
+    /// that PID namespace's nesting `level`, `>= 1`), enabling Linux
+    /// `SIGNAL_UNKILLABLE` init semantics (`kernel/signal.c` `sig_task_ignored`).
+    init_pid_ns_level: AtomicU32,
     actions: Mutex<Arc<Mutex<ActionsState>>>,
     shared_pending: Mutex<PendingQueue>,
     shared_bits: AtomicU64,
@@ -323,6 +331,7 @@ impl ProcessSignals {
         Arc::new(Self {
             tgid,
             pgid: AtomicU32::new(tgid.get()),
+            init_pid_ns_level: AtomicU32::new(0),
             actions: Mutex::new(Arc::new(Mutex::new(ActionsState::new()))),
             shared_pending: Mutex::new(PendingQueue::new()),
             shared_bits: AtomicU64::new(0),
@@ -352,6 +361,53 @@ impl ProcessSignals {
         self.pgid.store(pgid, Ordering::Release);
     }
 
+    /// Marks this process as PID 1 (init) of a child PID namespace at `level`
+    /// (`>= 1`), activating Linux `SIGNAL_UNKILLABLE` semantics.
+    pub fn mark_child_ns_init(&self, level: u32) {
+        self.init_pid_ns_level.store(level, Ordering::Release);
+    }
+
+    /// Returns `Some(level)` if this process is PID 1 of a child PID namespace.
+    pub fn init_pid_ns_level(&self) -> Option<u32> {
+        let lvl = self.init_pid_ns_level.load(Ordering::Acquire);
+        (lvl > 0).then_some(lvl)
+    }
+
+    /// Returns `true` if `signal` should be dropped by Linux's
+    /// `SIGNAL_UNKILLABLE` rule (`kernel/signal.c` `sig_task_ignored`):
+    /// - A child-namespace init ignores unhandled signals (including `SIGKILL`
+    ///   and `SIGSTOP`) sent from within its own or a descendant PID namespace.
+    /// - `SIGKILL` and `SIGSTOP` sent from a strict ancestor PID namespace (or
+    ///   kernel-forced zap on ancestor init exit) are forced through.
+    fn ignored_by_init_immunity(&self, signal: Signal, from_ancestor_ns: bool) -> bool {
+        let Some(_init_level) = self.init_pid_ns_level() else {
+            return false;
+        };
+        if from_ancestor_ns && signal.is_uncatchable() {
+            return false;
+        }
+        !self.actions_handle().lock().has_custom_handler(signal)
+    }
+
+    /// Sends a kernel-forced `SIGKILL` bypassing `SIGNAL_UNKILLABLE` (used when
+    /// an ancestor PID namespace's init exits and zaps all descendants,
+    /// `kernel/pid_namespace.c` `zap_pid_ns_processes`).
+    pub fn raise_forced_kill(&self) {
+        let _ = self.raise_process_inner(SigInfo::from_kernel(Signal::SIGKILL), true);
+    }
+
+    /// Enqueues a process-directed signal sent from a caller in a PID namespace
+    /// at nesting depth `caller_pid_ns_level`.
+    pub fn raise_process_from_ns(&self, info: SigInfo, caller_pid_ns_level: u32) -> bool {
+        let from_ancestor = self
+            .init_pid_ns_level()
+            .is_some_and(|init_lvl| caller_pid_ns_level < init_lvl);
+        if self.ignored_by_init_immunity(info.signo, from_ancestor) {
+            return false;
+        }
+        self.raise_process_inner(info, from_ancestor)
+    }
+
     /// Creates a child process's signal state for `fork`/`clone`: inherits
     /// `pgid` and signal dispositions (sharing the table when `share_sighand`
     /// is set, or resetting to defaults when `clear_sighand` is set), while
@@ -374,6 +430,7 @@ impl ProcessSignals {
         Arc::new(Self {
             tgid: child_tgid,
             pgid: AtomicU32::new(self.pgid()),
+            init_pid_ns_level: AtomicU32::new(0),
             actions: Mutex::new(actions),
             shared_pending: Mutex::new(PendingQueue::new()),
             shared_bits: AtomicU64::new(0),
@@ -577,6 +634,10 @@ impl ProcessSignals {
     /// `__send_signal_locked` / `complete_signal`). Returns `true` when
     /// `SIGCONT` resumed a stopped process.
     pub fn raise_process(&self, info: SigInfo) -> bool {
+        self.raise_process_inner(info, false)
+    }
+
+    fn raise_process_inner(&self, info: SigInfo, _forced: bool) -> bool {
         let signal = info.signo;
         let resumed = self.apply_stop_continue_side_effects(signal);
 
@@ -1578,12 +1639,23 @@ pub(super) async fn sigaltstack<M: UserMemory>(
     0
 }
 
-/// Checks whether `sender` may signal `target` inside the container
-/// (`kernel/signal.c` `check_kill_permission`).
+/// Checks whether `sender` (in `caller_user_ns`) may signal `target` (in
+/// `target_user_ns`) inside the container (`kernel/signal.c`
+/// `check_kill_permission`, Linux v6.12).
+///
+/// A child user namespace's `CAP_KILL` only authorizes signaling targets inside
+/// that child user namespace (or its descendants), never parent/sibling user
+/// namespaces.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors Linux check_kill_permission with explicit PID and user namespaces for sender and target"
+)]
 pub(super) fn can_signal(
     pids: &PidNamespace,
+    caller_user_ns: &super::namespace::UserNamespace,
     sender_tgid: NonZeroU32,
     sender: &Credentials,
+    target_user_ns: &super::namespace::UserNamespace,
     target_tgid: NonZeroU32,
     target: &Credentials,
     signal: Option<Signal>,
@@ -1591,7 +1663,7 @@ pub(super) fn can_signal(
     if sender_tgid == target_tgid {
         return true;
     }
-    if sender.capabilities.has_effective(CAP_KILL) {
+    if caller_user_ns.ns_capable(sender, target_user_ns, CAP_KILL) {
         return true;
     }
     let su = sender.user;
@@ -1624,6 +1696,7 @@ pub(super) fn decode_optional_signal(raw: i32) -> Result<Option<Signal>, u64> {
 /// to the calling process's container [`PidNamespace`].
 pub(super) fn kill(
     pids: &PidNamespace,
+    caller_user_ns: &super::namespace::UserNamespace,
     caller_tgid: NonZeroU32,
     caller_pgid: u32,
     caller_creds: &Credentials,
@@ -1636,55 +1709,62 @@ pub(super) fn kill(
     };
 
     if pid > 0 {
-        let Some((target_signals, target_creds)) = pids.lookup_process(pid as u32) else {
+        let Some((target_signals, target_creds, target_user_ns)) =
+            pids.lookup_process_with_ns(pid as u32)
+        else {
             return errno(ESRCH);
         };
         let target_creds = target_creds.lock().clone();
+        let target_uns = target_user_ns.lock().clone();
         if !can_signal(
             pids,
+            caller_user_ns,
             caller_tgid,
             caller_creds,
-            target_signals.tgid(),
+            &target_uns,
+            NonZeroU32::new(pid as u32).expect("pid > 0"),
             &target_creds,
             signal,
         ) {
             return errno(EPERM);
         }
         if let Some(sig) = signal
-            && target_signals.raise_process(SigInfo::from_kill(
-                sig,
-                caller_tgid.get(),
-                caller_creds.user.real,
-            ))
+            && target_signals.raise_process_from_ns(
+                SigInfo::from_kill(sig, caller_tgid.get(), caller_creds.user.real),
+                pids.level(),
+            )
         {
-            pids.mark_continued(target_signals.tgid());
+            pids.mark_continued(NonZeroU32::new(pid as u32).expect("pid > 0"));
         }
         return 0;
     }
 
     let targets = if pid == 0 {
-        pids.processes_in_group(caller_pgid)
+        pids.processes_in_group_with_ns(caller_pgid)
     } else if pid == -1 {
         // Linux `kill(-1, sig)`: all processes in the PID namespace except
         // init (PID 1) and the caller.
-        pids.all_processes_except(caller_tgid.get())
+        pids.all_processes_except_with_ns(caller_tgid.get())
     } else if pid == i32::MIN {
         return errno(ESRCH);
     } else {
-        pids.processes_in_group((-pid) as u32)
+        pids.processes_in_group_with_ns((-pid) as u32)
     };
 
     if targets.is_empty() {
         return errno(ESRCH);
     }
     let mut delivered_any = false;
-    for (target_signals, target_creds) in targets {
+    for (target_pid, target_signals, target_creds, target_user_ns) in targets {
         let creds = target_creds.lock().clone();
+        let target_uns = target_user_ns.lock().clone();
         if !can_signal(
             pids,
+            caller_user_ns,
             caller_tgid,
             caller_creds,
-            target_signals.tgid(),
+            &target_uns,
+            target_pid,
             &creds,
             signal,
         ) {
@@ -1692,13 +1772,12 @@ pub(super) fn kill(
         }
         delivered_any = true;
         if let Some(sig) = signal
-            && target_signals.raise_process(SigInfo::from_kill(
-                sig,
-                caller_tgid.get(),
-                caller_creds.user.real,
-            ))
+            && target_signals.raise_process_from_ns(
+                SigInfo::from_kill(sig, caller_tgid.get(), caller_creds.user.real),
+                pids.level(),
+            )
         {
-            pids.mark_continued(target_signals.tgid());
+            pids.mark_continued(target_pid);
         }
     }
     if delivered_any { 0 } else { errno(EPERM) }
@@ -1707,6 +1786,7 @@ pub(super) fn kill(
 /// `tkill(tid, sig)` (`kernel/signal.c` `SYSCALL_DEFINE2(tkill)`).
 pub(super) fn tkill(
     pids: &PidNamespace,
+    caller_user_ns: &super::namespace::UserNamespace,
     caller_tgid: NonZeroU32,
     caller_creds: &Credentials,
     args: [u64; 6],
@@ -1719,20 +1799,40 @@ pub(super) fn tkill(
         Ok(sig) => sig,
         Err(err) => return err,
     };
-    let Some((target_tgid, target_slot, target_creds)) = pids.lookup_thread(tid as u32) else {
+    let Some((target_tgid, target_slot, target_creds, target_user_ns)) =
+        pids.lookup_thread_with_ns(tid as u32)
+    else {
         return errno(ESRCH);
     };
     let creds = target_creds.lock().clone();
-    if !can_signal(pids, caller_tgid, caller_creds, target_tgid, &creds, signal) {
+    let target_uns = target_user_ns.lock().clone();
+    if !can_signal(
+        pids,
+        caller_user_ns,
+        caller_tgid,
+        caller_creds,
+        &target_uns,
+        target_tgid,
+        &creds,
+        signal,
+    ) {
         return errno(EPERM);
     }
-    if let Some(sig) = signal
-        && target_slot.process.raise_thread(
-            &target_slot,
-            SigInfo::from_tkill(sig, caller_tgid.get(), caller_creds.user.real),
-        )
-    {
-        pids.mark_continued(target_tgid);
+    if let Some(sig) = signal {
+        let from_ancestor = target_slot
+            .process
+            .init_pid_ns_level()
+            .is_some_and(|lvl| pids.level() < lvl);
+        if !target_slot
+            .process
+            .ignored_by_init_immunity(sig, from_ancestor)
+            && target_slot.process.raise_thread(
+                &target_slot,
+                SigInfo::from_tkill(sig, caller_tgid.get(), caller_creds.user.real),
+            )
+        {
+            pids.mark_continued(target_tgid);
+        }
     }
     0
 }
@@ -1740,6 +1840,7 @@ pub(super) fn tkill(
 /// `tgkill(tgid, tid, sig)` (`kernel/signal.c` `SYSCALL_DEFINE3(tgkill)`).
 pub(super) fn tgkill(
     pids: &PidNamespace,
+    caller_user_ns: &super::namespace::UserNamespace,
     caller_tgid: NonZeroU32,
     caller_creds: &Credentials,
     args: [u64; 6],
@@ -1753,23 +1854,43 @@ pub(super) fn tgkill(
         Ok(sig) => sig,
         Err(err) => return err,
     };
-    let Some((target_tgid, target_slot, target_creds)) = pids.lookup_thread(tid as u32) else {
+    let Some((target_tgid, target_slot, target_creds, target_user_ns)) =
+        pids.lookup_thread_with_ns(tid as u32)
+    else {
         return errno(ESRCH);
     };
     if target_tgid.get() != tgid as u32 {
         return errno(ESRCH);
     }
     let creds = target_creds.lock().clone();
-    if !can_signal(pids, caller_tgid, caller_creds, target_tgid, &creds, signal) {
+    let target_uns = target_user_ns.lock().clone();
+    if !can_signal(
+        pids,
+        caller_user_ns,
+        caller_tgid,
+        caller_creds,
+        &target_uns,
+        target_tgid,
+        &creds,
+        signal,
+    ) {
         return errno(EPERM);
     }
-    if let Some(sig) = signal
-        && target_slot.process.raise_thread(
-            &target_slot,
-            SigInfo::from_tkill(sig, caller_tgid.get(), caller_creds.user.real),
-        )
-    {
-        pids.mark_continued(target_tgid);
+    if let Some(sig) = signal {
+        let from_ancestor = target_slot
+            .process
+            .init_pid_ns_level()
+            .is_some_and(|lvl| pids.level() < lvl);
+        if !target_slot
+            .process
+            .ignored_by_init_immunity(sig, from_ancestor)
+            && target_slot.process.raise_thread(
+                &target_slot,
+                SigInfo::from_tkill(sig, caller_tgid.get(), caller_creds.user.real),
+            )
+        {
+            pids.mark_continued(target_tgid);
+        }
     }
     0
 }

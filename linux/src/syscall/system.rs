@@ -141,6 +141,52 @@ pub trait System {
     fn serialize_container_slices(&self) {
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
     }
+
+    /// Checks whether a caller with `(creds, user_ns)` holds `CAP_SYS_ADMIN`
+    /// over the calling process's current UTS namespace (`sethostname` /
+    /// `setdomainname`, `kernel/sys.c`).
+    fn can_set_uts(&self, creds: &Credentials, user_ns: &super::namespace::UserNamespace) -> bool {
+        user_ns.root_capable(creds, CAP_SYS_ADMIN)
+    }
+
+    /// Applies host-side namespace creation/unsharing (`CLONE_NEWNS`,
+    /// `CLONE_NEWNET`, `CLONE_NEWIPC`, `CLONE_NEWUTS`) and registers newly
+    /// created user/PID namespaces in the container's namespace registry.
+    fn unshare_namespaces(
+        &mut self,
+        _flags: u64,
+        _effective_user_ns: &super::namespace::UserNamespace,
+        _new_pid_for_children: Option<&super::PidNamespace>,
+    ) -> Result<(), u64> {
+        Ok(())
+    }
+
+    /// Switches one namespace of the calling process via an open `NsFd`
+    /// (`setns(fd, nstype)`).
+    fn setns_namespace(
+        &mut self,
+        _kind: helios_unix::NamespaceKind,
+        _ns_id: u64,
+        _caller_creds: &Credentials,
+        _caller_user_ns: &super::namespace::UserNamespace,
+        _caller_pid_ns: &super::PidNamespace,
+    ) -> Result<super::namespace::SetnsOutcome, u64> {
+        Err(ENOSYS)
+    }
+
+    /// Switches one or more namespaces of the calling process via an open
+    /// `PidFd` (`setns(pidfd, nstype)`).
+    fn setns_pidfd(
+        &mut self,
+        _pid_ns_id: u64,
+        _pid: NonZeroU32,
+        _nstype: u64,
+        _caller_creds: &Credentials,
+        _caller_user_ns: &super::namespace::UserNamespace,
+        _caller_pid_ns: &super::PidNamespace,
+    ) -> Result<super::namespace::SetnsOutcome, u64> {
+        Err(ENOSYS)
+    }
 }
 
 /// Maximum length of a `struct new_utsname` string field (`__NEW_UTS_LEN` in
@@ -416,11 +462,13 @@ impl LinuxCapabilities {
     }
 
     /// `security/commoncap.c` `cap_emulate_setxuid`: drops capabilities when
-    /// transitioning from UID 0 to all non-zero UIDs, and adjusts the
-    /// effective set on `euid` transitions between 0 and non-zero.
-    fn emulate_setxuid(&mut self, old: Ids, new: Ids, keep_caps: bool) {
-        let had_root = old.real == 0 || old.effective == 0 || old.saved == 0;
-        let all_nonzero = new.real != 0 && new.effective != 0 && new.saved != 0;
+    /// transitioning from namespace UID 0 (`root_kuid`) to all non-zero UIDs,
+    /// and adjusts the effective set on `euid` transitions between `root_kuid`
+    /// and non-root.
+    fn emulate_setxuid(&mut self, old: Ids, new: Ids, root_kuid: Option<u32>, keep_caps: bool) {
+        let is_root = |id: u32| root_kuid.is_some_and(|r| id == r);
+        let had_root = is_root(old.real) || is_root(old.effective) || is_root(old.saved);
+        let all_nonzero = !is_root(new.real) && !is_root(new.effective) && !is_root(new.saved);
         if had_root && all_nonzero {
             if !keep_caps {
                 self.permitted = 0;
@@ -431,9 +479,9 @@ impl LinuxCapabilities {
             // `PR_SET_KEEPCAPS` is active.
             self.ambient = 0;
         }
-        if old.effective == 0 && new.effective != 0 {
+        if is_root(old.effective) && !is_root(new.effective) {
             self.effective = 0;
-        } else if old.effective != 0 && new.effective == 0 {
+        } else if !is_root(old.effective) && is_root(new.effective) {
             self.effective = self.permitted;
         }
     }
@@ -584,6 +632,9 @@ pub struct Start {
     /// Container-local PID namespace shared by processes and threads in one
     /// container. When `None`, the process uses a private standalone namespace.
     pub pids: Option<super::PidNamespace>,
+    /// Container-local user namespace. When `None`, a root user namespace with
+    /// full capability ceiling is created.
+    pub user_ns: Option<super::namespace::UserNamespace>,
     /// Distinct process-memory identity for futex scoping; when `None`,
     /// derived from the process ID.
     pub memory_id: Option<u64>,
@@ -599,6 +650,7 @@ impl Default for Start {
             open_files_ceiling: NR_OPEN_DEFAULT,
             futex: helios_unix::FutexTable::new(),
             pids: None,
+            user_ns: None,
             memory_id: None,
             cwd: None,
         }
@@ -1061,12 +1113,16 @@ pub(super) async fn sysinfo<M: UserMemory, O: Clock + System>(
 }
 
 impl Credentials {
-    pub(super) fn id(&self, operation: Operation) -> u64 {
+    pub(super) fn id(
+        &self,
+        operation: Operation,
+        user_ns: &super::namespace::UserNamespace,
+    ) -> u64 {
         u64::from(match operation {
-            Operation::Getuid => self.user.real,
-            Operation::Geteuid => self.user.effective,
-            Operation::Getgid => self.group.real,
-            Operation::Getegid => self.group.effective,
+            Operation::Getuid => user_ns.map_uid_from_root_munged(self.user.real),
+            Operation::Geteuid => user_ns.map_uid_from_root_munged(self.user.effective),
+            Operation::Getgid => user_ns.map_gid_from_root_munged(self.group.real),
+            Operation::Getegid => user_ns.map_gid_from_root_munged(self.group.effective),
             _ => unreachable!("not an identity query"),
         })
     }
@@ -1076,14 +1132,23 @@ impl Credentials {
     pub(super) async fn resolve<M: UserMemory>(
         &self,
         operation: Operation,
+        user_ns: &super::namespace::UserNamespace,
         args: [u64; 6],
         memory: &mut M,
     ) -> u64 {
-        let ids = match operation {
-            Operation::Getresuid => self.user,
-            _ => self.group,
+        let mapped = match operation {
+            Operation::Getresuid => [
+                user_ns.map_uid_from_root_munged(self.user.real),
+                user_ns.map_uid_from_root_munged(self.user.effective),
+                user_ns.map_uid_from_root_munged(self.user.saved),
+            ],
+            _ => [
+                user_ns.map_gid_from_root_munged(self.group.real),
+                user_ns.map_gid_from_root_munged(self.group.effective),
+                user_ns.map_gid_from_root_munged(self.group.saved),
+            ],
         };
-        for (address, value) in args[..3].iter().zip([ids.real, ids.effective, ids.saved]) {
+        for (address, value) in args[..3].iter().zip(mapped) {
             if memory.write(*address, &value.to_le_bytes()).await.is_err() {
                 return errno(EFAULT);
             }
@@ -1092,7 +1157,12 @@ impl Credentials {
     }
 
     /// kernel/groups.c `getgroups`.
-    pub(super) async fn getgroups<M: UserMemory>(&self, args: [u64; 6], memory: &mut M) -> u64 {
+    pub(super) async fn getgroups<M: UserMemory>(
+        &self,
+        user_ns: &super::namespace::UserNamespace,
+        args: [u64; 6],
+        memory: &mut M,
+    ) -> u64 {
         let size = args[0] as u32 as i32;
         if size < 0 {
             return errno(EINVAL);
@@ -1105,7 +1175,7 @@ impl Credentials {
             let bytes: Vec<u8> = self
                 .supplementary_groups
                 .iter()
-                .flat_map(|group| group.to_le_bytes())
+                .flat_map(|&group| user_ns.map_gid_from_root_munged(group).to_le_bytes())
                 .collect();
             if !bytes.is_empty() && memory.write(args[1], &bytes).await.is_err() {
                 return errno(EFAULT);
@@ -1115,11 +1185,15 @@ impl Credentials {
     }
 
     /// `kernel/sys.c` `__sys_setuid`.
-    pub(super) fn setuid(&mut self, args: [u64; 6]) -> u64 {
-        let uid = args[0] as u32;
-        if uid == u32::MAX {
+    pub(super) fn setuid(
+        &mut self,
+        user_ns: &super::namespace::UserNamespace,
+        args: [u64; 6],
+    ) -> u64 {
+        let raw_uid = args[0] as u32;
+        let Some(uid) = user_ns.map_uid_to_root(raw_uid) else {
             return errno(EINVAL);
-        }
+        };
         let old = self.user;
         let mut new = old;
         if self.capabilities.has_effective(CAP_SETUID) {
@@ -1130,16 +1204,21 @@ impl Credentials {
         }
         new.effective = uid;
         self.user = new;
-        self.capabilities.emulate_setxuid(old, new, self.keep_caps);
+        self.capabilities
+            .emulate_setxuid(old, new, user_ns.map_uid_to_root(0), self.keep_caps);
         0
     }
 
     /// `kernel/sys.c` `__sys_setgid`.
-    pub(super) fn setgid(&mut self, args: [u64; 6]) -> u64 {
-        let gid = args[0] as u32;
-        if gid == u32::MAX {
+    pub(super) fn setgid(
+        &mut self,
+        user_ns: &super::namespace::UserNamespace,
+        args: [u64; 6],
+    ) -> u64 {
+        let raw_gid = args[0] as u32;
+        let Some(gid) = user_ns.map_gid_to_root(raw_gid) else {
             return errno(EINVAL);
-        }
+        };
         let old = self.group;
         let mut new = old;
         if self.capabilities.has_effective(CAP_SETGID) {
@@ -1154,52 +1233,93 @@ impl Credentials {
     }
 
     /// `kernel/sys.c` `__sys_setreuid`.
-    pub(super) fn setreuid(&mut self, args: [u64; 6]) -> u64 {
-        let ruid = args[0] as u32;
-        let euid = args[1] as u32;
+    pub(super) fn setreuid(
+        &mut self,
+        user_ns: &super::namespace::UserNamespace,
+        args: [u64; 6],
+    ) -> u64 {
+        let raw_ruid = args[0] as u32;
+        let raw_euid = args[1] as u32;
+        let ruid = if raw_ruid == u32::MAX {
+            None
+        } else {
+            match user_ns.map_uid_to_root(raw_ruid) {
+                Some(kuid) => Some(kuid),
+                None => return errno(EINVAL),
+            }
+        };
+        let euid = if raw_euid == u32::MAX {
+            None
+        } else {
+            match user_ns.map_uid_to_root(raw_euid) {
+                Some(kuid) => Some(kuid),
+                None => return errno(EINVAL),
+            }
+        };
         let old = self.user;
         let mut new = old;
         let privileged = self.capabilities.has_effective(CAP_SETUID);
-        if ruid != u32::MAX {
+        if let Some(ruid) = ruid {
             if !privileged && ruid != old.real && ruid != old.effective {
                 return errno(EPERM);
             }
             new.real = ruid;
         }
-        if euid != u32::MAX {
+        if let Some(euid) = euid {
             if !privileged && euid != old.real && euid != old.effective && euid != old.saved {
                 return errno(EPERM);
             }
             new.effective = euid;
         }
-        if ruid != u32::MAX || (euid != u32::MAX && euid != old.real) {
+        if ruid.is_some() || euid.is_some_and(|e| e != old.real) {
             new.saved = new.effective;
         }
         self.user = new;
-        self.capabilities.emulate_setxuid(old, new, self.keep_caps);
+        self.capabilities
+            .emulate_setxuid(old, new, user_ns.map_uid_to_root(0), self.keep_caps);
         0
     }
 
     /// `kernel/sys.c` `__sys_setregid`.
-    pub(super) fn setregid(&mut self, args: [u64; 6]) -> u64 {
-        let rgid = args[0] as u32;
-        let egid = args[1] as u32;
+    pub(super) fn setregid(
+        &mut self,
+        user_ns: &super::namespace::UserNamespace,
+        args: [u64; 6],
+    ) -> u64 {
+        let raw_rgid = args[0] as u32;
+        let raw_egid = args[1] as u32;
+        let rgid = if raw_rgid == u32::MAX {
+            None
+        } else {
+            match user_ns.map_gid_to_root(raw_rgid) {
+                Some(kgid) => Some(kgid),
+                None => return errno(EINVAL),
+            }
+        };
+        let egid = if raw_egid == u32::MAX {
+            None
+        } else {
+            match user_ns.map_gid_to_root(raw_egid) {
+                Some(kgid) => Some(kgid),
+                None => return errno(EINVAL),
+            }
+        };
         let old = self.group;
         let mut new = old;
         let privileged = self.capabilities.has_effective(CAP_SETGID);
-        if rgid != u32::MAX {
+        if let Some(rgid) = rgid {
             if !privileged && rgid != old.real && rgid != old.effective {
                 return errno(EPERM);
             }
             new.real = rgid;
         }
-        if egid != u32::MAX {
+        if let Some(egid) = egid {
             if !privileged && egid != old.real && egid != old.effective && egid != old.saved {
                 return errno(EPERM);
             }
             new.effective = egid;
         }
-        if rgid != u32::MAX || (egid != u32::MAX && egid != old.real) {
+        if rgid.is_some() || egid.is_some_and(|e| e != old.real) {
             new.saved = new.effective;
         }
         self.group = new;
@@ -1207,53 +1327,102 @@ impl Credentials {
     }
 
     /// `kernel/sys.c` `__sys_setresuid`.
-    pub(super) fn setresuid(&mut self, args: [u64; 6]) -> u64 {
-        let ruid = args[0] as u32;
-        let euid = args[1] as u32;
-        let suid = args[2] as u32;
+    pub(super) fn setresuid(
+        &mut self,
+        user_ns: &super::namespace::UserNamespace,
+        args: [u64; 6],
+    ) -> u64 {
+        let raw_ruid = args[0] as u32;
+        let raw_euid = args[1] as u32;
+        let raw_suid = args[2] as u32;
+        let ruid = if raw_ruid == u32::MAX {
+            None
+        } else {
+            match user_ns.map_uid_to_root(raw_ruid) {
+                Some(kuid) => Some(kuid),
+                None => return errno(EINVAL),
+            }
+        };
+        let euid = if raw_euid == u32::MAX {
+            None
+        } else {
+            match user_ns.map_uid_to_root(raw_euid) {
+                Some(kuid) => Some(kuid),
+                None => return errno(EINVAL),
+            }
+        };
+        let suid = if raw_suid == u32::MAX {
+            None
+        } else {
+            match user_ns.map_uid_to_root(raw_suid) {
+                Some(kuid) => Some(kuid),
+                None => return errno(EINVAL),
+            }
+        };
         let old = self.user;
         let is_known = |id| id == old.real || id == old.effective || id == old.saved;
-        let needs_cap = (ruid != u32::MAX && !is_known(ruid))
-            || (euid != u32::MAX && !is_known(euid))
-            || (suid != u32::MAX && !is_known(suid));
+        let needs_cap = ruid.is_some_and(|id| !is_known(id))
+            || euid.is_some_and(|id| !is_known(id))
+            || suid.is_some_and(|id| !is_known(id));
         if needs_cap && !self.capabilities.has_effective(CAP_SETUID) {
             return errno(EPERM);
         }
         let new = Ids {
-            real: if ruid == u32::MAX { old.real } else { ruid },
-            effective: if euid == u32::MAX {
-                old.effective
-            } else {
-                euid
-            },
-            saved: if suid == u32::MAX { old.saved } else { suid },
+            real: ruid.unwrap_or(old.real),
+            effective: euid.unwrap_or(old.effective),
+            saved: suid.unwrap_or(old.saved),
         };
         self.user = new;
-        self.capabilities.emulate_setxuid(old, new, self.keep_caps);
+        self.capabilities
+            .emulate_setxuid(old, new, user_ns.map_uid_to_root(0), self.keep_caps);
         0
     }
 
     /// `kernel/sys.c` `__sys_setresgid`.
-    pub(super) fn setresgid(&mut self, args: [u64; 6]) -> u64 {
-        let rgid = args[0] as u32;
-        let egid = args[1] as u32;
-        let sgid = args[2] as u32;
+    pub(super) fn setresgid(
+        &mut self,
+        user_ns: &super::namespace::UserNamespace,
+        args: [u64; 6],
+    ) -> u64 {
+        let raw_rgid = args[0] as u32;
+        let raw_egid = args[1] as u32;
+        let raw_sgid = args[2] as u32;
+        let rgid = if raw_rgid == u32::MAX {
+            None
+        } else {
+            match user_ns.map_gid_to_root(raw_rgid) {
+                Some(kgid) => Some(kgid),
+                None => return errno(EINVAL),
+            }
+        };
+        let egid = if raw_egid == u32::MAX {
+            None
+        } else {
+            match user_ns.map_gid_to_root(raw_egid) {
+                Some(kgid) => Some(kgid),
+                None => return errno(EINVAL),
+            }
+        };
+        let sgid = if raw_sgid == u32::MAX {
+            None
+        } else {
+            match user_ns.map_gid_to_root(raw_sgid) {
+                Some(kgid) => Some(kgid),
+                None => return errno(EINVAL),
+            }
+        };
         let old = self.group;
         let is_known = |id| id == old.real || id == old.effective || id == old.saved;
-        let needs_cap = (rgid != u32::MAX && !is_known(rgid))
-            || (egid != u32::MAX && !is_known(egid))
-            || (sgid != u32::MAX && !is_known(sgid));
+        let needs_cap = rgid.is_some_and(|id| !is_known(id))
+            || egid.is_some_and(|id| !is_known(id))
+            || sgid.is_some_and(|id| !is_known(id));
         if needs_cap && !self.capabilities.has_effective(CAP_SETGID) {
             return errno(EPERM);
         }
         self.group = Ids {
-            real: if rgid == u32::MAX { old.real } else { rgid },
-            effective: if egid == u32::MAX {
-                old.effective
-            } else {
-                egid
-            },
-            saved: if sgid == u32::MAX { old.saved } else { sgid },
+            real: rgid.unwrap_or(old.real),
+            effective: egid.unwrap_or(old.effective),
+            saved: sgid.unwrap_or(old.saved),
         };
         0
     }
@@ -1262,9 +1431,13 @@ impl Credentials {
 /// `kernel/groups.c` `setgroups`.
 pub(super) async fn setgroups<M: UserMemory>(
     credentials: &spin::Mutex<Credentials>,
+    user_ns: &super::namespace::UserNamespace,
     args: [u64; 6],
     memory: &M,
 ) -> u64 {
+    if !user_ns.setgroups_allowed() {
+        return errno(EPERM);
+    }
     if !credentials.lock().capabilities.has_effective(CAP_SETGID) {
         return errno(EPERM);
     }
@@ -1283,11 +1456,11 @@ pub(super) async fn setgroups<M: UserMemory>(
     }
     let mut groups = Vec::with_capacity(count);
     for &chunk in raw.as_chunks::<4>().0 {
-        let gid = u32::from_le_bytes(chunk);
-        if gid == u32::MAX {
+        let raw_gid = u32::from_le_bytes(chunk);
+        let Some(kgid) = user_ns.map_gid_to_root(raw_gid) else {
             return errno(EINVAL);
-        }
-        groups.push(gid);
+        };
+        groups.push(kgid);
     }
     let mut creds = credentials.lock();
     if !creds.capabilities.has_effective(CAP_SETGID) {
@@ -1885,8 +2058,9 @@ pub(super) async fn syslog<R: Resources, M: UserMemory, O: System>(
     }
 
     let has_cap = {
-        let caps = process.credentials.lock().capabilities;
-        caps.has_effective(CAP_SYSLOG) || caps.has_effective(CAP_SYS_ADMIN)
+        let creds = process.credentials.lock().clone();
+        let user_ns = process.user_ns();
+        user_ns.root_capable(&creds, CAP_SYSLOG) || user_ns.root_capable(&creds, CAP_SYS_ADMIN)
     };
     if !has_cap || output.syslog_check_authority().is_err() {
         return errno(EPERM);

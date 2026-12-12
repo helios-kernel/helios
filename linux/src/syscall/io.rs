@@ -257,9 +257,10 @@ pub(super) async fn write_resource<R: Resources, M: UserMemory, O: Stdio + Syste
                 }
             }
         }
-        FileDescriptor::Timer(_) | FileDescriptor::Signal(_) | FileDescriptor::PidFd(_) => {
-            SyscallOutcome::Return(errno(EINVAL))
-        }
+        FileDescriptor::Timer(_)
+        | FileDescriptor::Signal(_)
+        | FileDescriptor::PidFd(_)
+        | FileDescriptor::NsFd(_) => SyscallOutcome::Return(errno(EINVAL)),
         FileDescriptor::PipeWrite { writer, .. } => {
             let mut total = 0;
             let mut bytes = [0; 4096];
@@ -353,8 +354,10 @@ pub(super) async fn write_resource<R: Resources, M: UserMemory, O: Stdio + Syste
                 }
                 let (written, pending_sig) = master.write(&bytes[..size]);
                 if let Some((pgid, sig)) = pending_sig {
+                    let caller_user_ns = process.user_ns();
                     let _ = super::signal::kill(
                         &process.shared.pids,
+                        &caller_user_ns,
                         process.pid(),
                         process.shared.signals.pgid(),
                         &Credentials::root(),
@@ -682,7 +685,7 @@ pub(super) async fn read_resource<R: Resources, M: UserMemory, O: Stdio + Clock 
             }
             SyscallOutcome::Return(total)
         }
-        FileDescriptor::PidFd(_) => SyscallOutcome::Return(errno(EINVAL)),
+        FileDescriptor::PidFd(_) | FileDescriptor::NsFd(_) => SyscallOutcome::Return(errno(EINVAL)),
         FileDescriptor::Inotify(watch) => {
             let count = args[2].min(MAX_RW_COUNT) as usize;
             if count == 0 {

@@ -1052,6 +1052,52 @@ pub trait Filesystem<R: Resources> {
     fn shm_ctl_info(&self) -> (i32, super::shm::ShmUsageInfo) {
         (0, super::shm::ShmUsageInfo::default())
     }
+
+    /// `mount(source, target, fstype, flags, data)` inside the caller's mount
+    /// namespace (`fs/namespace.c`, Linux v6.12).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors Linux mount(source, target, fstype, flags, data) with explicit cwd, credentials, and user namespace"
+    )]
+    fn mount(
+        &mut self,
+        _source: Option<&str>,
+        _target: &str,
+        _fstype: Option<&str>,
+        _flags: u64,
+        _data: Option<&str>,
+        _cwd: &str,
+        _creds: &Credentials,
+        _user_ns: &super::namespace::UserNamespace,
+    ) -> impl Future<Output = Result<(), FsOpError>> + Send {
+        async { Err(FsOpError::Fs(FsError::Unsupported)) }
+    }
+
+    /// `umount2(target, flags)` inside the caller's mount namespace
+    /// (`fs/namespace.c`, Linux v6.12).
+    fn umount2(
+        &mut self,
+        _target: &str,
+        _flags: u64,
+        _cwd: &str,
+        _creds: &Credentials,
+        _user_ns: &super::namespace::UserNamespace,
+    ) -> impl Future<Output = Result<(), FsOpError>> + Send {
+        async { Err(FsOpError::Fs(FsError::Unsupported)) }
+    }
+
+    /// `pivot_root(new_root, put_old)` inside the caller's mount namespace
+    /// (`fs/namespace.c`, Linux v6.12).
+    fn pivot_root(
+        &mut self,
+        _new_root: &str,
+        _put_old: &str,
+        _cwd: &str,
+        _creds: &Credentials,
+        _user_ns: &super::namespace::UserNamespace,
+    ) -> impl Future<Output = Result<(), FsOpError>> + Send {
+        async { Err(FsOpError::Fs(FsError::Unsupported)) }
+    }
 }
 
 pub(super) fn fs_errno(error: FsOpError) -> u64 {
@@ -1796,6 +1842,22 @@ fn synthetic_stat<R: Resources, T: tty::Tty>(entry: &Entry<R>, tty: &T) -> FileS
         | FileDescriptor::PidFd(_)
         | FileDescriptor::Epoll(_)
         | FileDescriptor::Inotify(_) => (NodeKind::File, 0o600, 0, 0),
+        FileDescriptor::NsFd(nsfd) => {
+            return FileStat {
+                dev: 4,
+                ino: nsfd.id(),
+                kind: NodeKind::File,
+                permissions: 0o444,
+                nlink: 1,
+                uid: 0,
+                gid: 0,
+                rdev: 0,
+                size: 0,
+                access_nanos: 0,
+                modified_nanos: 0,
+                status_nanos: 0,
+            };
+        }
         FileDescriptor::File(_) | FileDescriptor::Preopen { .. } => (NodeKind::File, 0o644, 0, 0),
         FileDescriptor::PseudoDevice(_)
         | FileDescriptor::FifoRead(_)
