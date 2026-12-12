@@ -342,6 +342,37 @@ def test_sync_surface_selects_miri_sync_without_triggering_on_unrelated_crates(c
     assert "tsan-sync" not in kernel_lanes
 
 
+def test_vmm_surfaces_select_miri_lanes_without_cross_triggering(ci_jobs, tmp_path):
+    aarch64_vmm_changed = changed_surfaces(ci_jobs, ["aarch64-vmm/src/address_space.rs"])
+    assert "aarch64_vmm" in aarch64_vmm_changed
+    assert "aarch64" in aarch64_vmm_changed
+    assert "shared" not in aarch64_vmm_changed
+    aarch64_lanes = json.loads(select_lanes(ci_jobs, tmp_path, aarch64_vmm_changed)["lanes"])
+    assert "miri-aarch64-vmm" in aarch64_lanes
+    assert "lint-aarch64" in aarch64_lanes
+    assert "lint-host" in aarch64_lanes
+    assert "test-kernel" in aarch64_lanes
+    assert "miri-riscv-vmm" not in aarch64_lanes
+    assert "lint-riscv" not in aarch64_lanes
+
+    riscv_vmm_changed = changed_surfaces(ci_jobs, ["riscv-vmm/src/address_space.rs"])
+    assert "riscv_vmm" in riscv_vmm_changed
+    assert "riscv" in riscv_vmm_changed
+    assert "shared" not in riscv_vmm_changed
+    riscv_lanes = json.loads(select_lanes(ci_jobs, tmp_path, riscv_vmm_changed)["lanes"])
+    assert "miri-riscv-vmm" in riscv_lanes
+    assert "lint-riscv" in riscv_lanes
+    assert "lint-host" in riscv_lanes
+    assert "test-kernel" in riscv_lanes
+    assert "miri-aarch64-vmm" not in riscv_lanes
+    assert "lint-aarch64" not in riscv_lanes
+
+    kernel_changed = changed_surfaces(ci_jobs, ["kernel/src/lib.rs"])
+    kernel_lanes = json.loads(select_lanes(ci_jobs, tmp_path, kernel_changed)["lanes"])
+    assert "miri-aarch64-vmm" not in kernel_lanes
+    assert "miri-riscv-vmm" not in kernel_lanes
+
+
 def test_helios_cli_producer_covers_every_selected_consumer_and_consumers_only_download(ci_jobs, tmp_path):
     assert ci_jobs["build-helios-cli-x64"]["runs-on"] == "ubuntu-24.04"
     assert ci_jobs["build-helios-cli-arm64"]["runs-on"] == "ubuntu-24.04-arm"

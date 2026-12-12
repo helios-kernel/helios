@@ -99,7 +99,9 @@ jobs:
             shared:
               - '**'
               - '!aarch64/**'
+              - '!aarch64-vmm/**'
               - '!riscv/**'
+              - '!riscv-vmm/**'
               - '!x86/**'
               - '!kernel/**'
               - '!virtio/**'
@@ -131,9 +133,17 @@ jobs:
             aarch64:
               - '!**/*.md'
               - 'aarch64/**'
+              - 'aarch64-vmm/**'
+            aarch64_vmm:
+              - '!**/*.md'
+              - 'aarch64-vmm/**'
             riscv:
               - '!**/*.md'
               - 'riscv/**'
+              - 'riscv-vmm/**'
+            riscv_vmm:
+              - '!**/*.md'
+              - 'riscv-vmm/**'
             x86:
               - '!**/*.md'
               - 'x86/**'

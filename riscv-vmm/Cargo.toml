@@ -1,0 +1,20 @@
+[package]
+name = "helios-riscv-vmm"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[dependencies]
+helios-hal.workspace = true
+# The backend that links this crate selects the kernel's runtime feature.
+helios-kernel.workspace = true
+spin = { version = "0.12.3", default-features = false, features = ["mutex", "spin_mutex"] }
+
+[dev-dependencies]
+critical-section = { version = "1.2.0", features = ["std"] }
+# The kernel builds only with a runtime selected; the host tests take the
+# one its own unit tests run with.
+helios-kernel = { workspace = true, features = ["wasmtime-host"] }
+
+[lints]
+workspace = true

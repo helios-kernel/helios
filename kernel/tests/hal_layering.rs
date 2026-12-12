@@ -80,7 +80,9 @@ const PACKAGE_LAYERS: &[(&str, Layer)] = &[
     ("helios-kernel", Layer::Kernel),
     // Backends
     ("helios-aarch64", Layer::Backends),
+    ("helios-aarch64-vmm", Layer::Backends),
     ("helios-riscv", Layer::Backends),
+    ("helios-riscv-vmm", Layer::Backends),
     ("helios-x86", Layer::Backends),
     ("helios-x86-vmm", Layer::Backends),
     ("helios-hosted", Layer::Backends),
@@ -332,10 +334,15 @@ fn workspace_dependencies_respect_layering() {
                 }
                 Layer::Backends => {
                     let allowed = dep_layer < Layer::Backends
-                        || (package.name == "helios-x86" && dependency.name == "helios-x86-vmm");
+                        || matches!(
+                            (package.name.as_str(), dependency.name.as_str()),
+                            ("helios-aarch64", "helios-aarch64-vmm")
+                                | ("helios-riscv", "helios-riscv-vmm")
+                                | ("helios-x86", "helios-x86-vmm")
+                        );
                     if !allowed {
                         violations.push(format!(
-                            "backend must not depend on another backend (except x86/ -> x86-vmm/): {} -> {}",
+                            "backend must not depend on another backend (except <arch>/ -> <arch>-vmm/): {} -> {}",
                             package.name, dependency.name
                         ));
                     }

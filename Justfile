@@ -197,11 +197,11 @@ test-kernel run_ignored="default":
     cargo nextest run {{ kernel_unit_packages }} --run-ignored "{{ run_ignored }}"
     # The Linux process host is behind a feature the run above leaves off.
     cargo nextest run -p helios-kernel --lib --features linux --run-ignored "{{ run_ignored }}"
-    # The x86 user address space's page-table code (over host memory and real
+    # The user address spaces' page-table code (over host memory and real
     # threads), the hosted backend (memory-policy density checks, OOM killer,
     # and `embedded_debugger_is_provisioned` reading the prebuild payload above),
     # and the root kernel image package.
-    HELIOS_BOOTFS="${out_dir}/helios-bootfs" cargo nextest run -p helios-x86-vmm -p helios-hosted -p helios
+    HELIOS_BOOTFS="${out_dir}/helios-bootfs" cargo nextest run -p helios-x86-vmm -p helios-aarch64-vmm -p helios-riscv-vmm -p helios-hosted -p helios
 
 # Compile every test binary `test-kernel` runs and run none of them. The
 # binaries depend on the trusted-root keys and on nothing the prebuild's
@@ -218,7 +218,7 @@ warm-test-kernel:
     export HELIOS_KERNEL_ROOT_SECRET_KEY="${out_dir}/helios-root-secret.key"
     cargo nextest run --no-run {{ kernel_unit_packages }}
     cargo nextest run --no-run -p helios-kernel --lib --features linux
-    HELIOS_BOOTFS="${out_dir}/helios-bootfs" cargo nextest run --no-run -p helios-x86-vmm -p helios-hosted -p helios
+    HELIOS_BOOTFS="${out_dir}/helios-bootfs" cargo nextest run --no-run -p helios-x86-vmm -p helios-aarch64-vmm -p helios-riscv-vmm -p helios-hosted -p helios
 
 test-libraries:
     just test-libraries-core
@@ -275,6 +275,46 @@ miri-sync:
     MIRIFLAGS="-Zmiri-tree-borrows -Zmiri-strict-provenance -Zmiri-preemption-rate=0.1" \
         cargo miri test -p helios-sync --features runtime
 
+# Run `helios-aarch64-vmm` tests under Miri with both Stacked Borrows and Tree
+# Borrows, strict pointer provenance, and aggressive thread preemption.
+miri-aarch64-vmm:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if ! rustup component list --installed | grep -q '^miri'; then
+        rustup component add miri
+    fi
+    host_triple="$(rustc -vV | sed -n 's/^host: //p')"
+    out_dir="{{ repo_root }}/target/kernel-prebuild/${host_triple}/{{ default_profile }}"
+    just kernel-keys "${out_dir}"
+    export HELIOS_KERNEL_ROOT_PUBLIC_KEY="${out_dir}/helios-root-public.key"
+    runner_env="CARGO_TARGET_$(tr '[:lower:]-' '[:upper:]_' <<< "${host_triple}")_RUNNER"
+    cargo_miri="$(rustup which cargo-miri)"
+    export "${runner_env}=${cargo_miri} runner"
+    MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-preemption-rate=0.1" \
+        cargo miri test -p helios-aarch64-vmm
+    MIRIFLAGS="-Zmiri-tree-borrows -Zmiri-strict-provenance -Zmiri-preemption-rate=0.1" \
+        cargo miri test -p helios-aarch64-vmm
+
+# Run `helios-riscv-vmm` tests under Miri with both Stacked Borrows and Tree
+# Borrows, strict pointer provenance, and aggressive thread preemption.
+miri-riscv-vmm:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if ! rustup component list --installed | grep -q '^miri'; then
+        rustup component add miri
+    fi
+    host_triple="$(rustc -vV | sed -n 's/^host: //p')"
+    out_dir="{{ repo_root }}/target/kernel-prebuild/${host_triple}/{{ default_profile }}"
+    just kernel-keys "${out_dir}"
+    export HELIOS_KERNEL_ROOT_PUBLIC_KEY="${out_dir}/helios-root-public.key"
+    runner_env="CARGO_TARGET_$(tr '[:lower:]-' '[:upper:]_' <<< "${host_triple}")_RUNNER"
+    cargo_miri="$(rustup which cargo-miri)"
+    export "${runner_env}=${cargo_miri} runner"
+    MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-preemption-rate=0.1" \
+        cargo miri test -p helios-riscv-vmm
+    MIRIFLAGS="-Zmiri-tree-borrows -Zmiri-strict-provenance -Zmiri-preemption-rate=0.1" \
+        cargo miri test -p helios-riscv-vmm
+
 # Run `helios-sync` weak-memory-order model checks under Loom.
 loom-sync:
     #!/usr/bin/env bash
@@ -315,7 +355,7 @@ test-libraries-user:
         {{ bare_metal_packages }} \
         {{ guest_program_packages }} \
         helios-hal helios-virtio helios-netstack helios-artifact helios-kernel \
-        helios-x86-vmm helios-hosted helios \
+        helios-x86-vmm helios-aarch64-vmm helios-riscv-vmm helios-hosted helios \
         helios-ops helios-inspector-shell helios-inspector helios-nu \
         helios-profdata helios-cli helios-compiler-support helios-compiler-host \
         helios-compiler-plugin helios-branch-hints \

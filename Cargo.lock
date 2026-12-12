@@ -3020,6 +3020,7 @@ dependencies = [
  "critical-section",
  "crossbeam-utils",
  "fdt",
+ "helios-aarch64-vmm",
  "helios-acpi",
  "helios-artifact",
  "helios-firmware",
@@ -3036,6 +3037,16 @@ dependencies = [
  "tracing",
  "triomphe",
  "zeroize",
+]
+
+[[package]]
+name = "helios-aarch64-vmm"
+version = "0.1.0"
+dependencies = [
+ "critical-section",
+ "helios-hal",
+ "helios-kernel",
+ "spin",
 ]
 
 [[package]]
@@ -3861,6 +3872,7 @@ dependencies = [
  "helios-firmware",
  "helios-hal",
  "helios-kernel",
+ "helios-riscv-vmm",
  "helios-tpm",
  "helios-virtio",
  "i6300esb",
@@ -3875,6 +3887,16 @@ dependencies = [
  "spin",
  "thiserror 2.0.21",
  "tracing",
+]
+
+[[package]]
+name = "helios-riscv-vmm"
+version = "0.1.0"
+dependencies = [
+ "critical-section",
+ "helios-hal",
+ "helios-kernel",
+ "spin",
 ]
 
 [[package]]
