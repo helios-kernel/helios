@@ -101,6 +101,9 @@ struct AbiNums {
     fallocate: u64,
     memfd_create: u64,
     copy_file_range: u64,
+    socketpair: u64,
+    sendmsg: u64,
+    recvmsg: u64,
 }
 
 impl AbiNums {
@@ -131,6 +134,9 @@ impl AbiNums {
         fallocate: 285,
         memfd_create: 319,
         copy_file_range: 326,
+        socketpair: 53,
+        sendmsg: 46,
+        recvmsg: 47,
     };
 
     const AARCH64: Self = Self {
@@ -160,6 +166,9 @@ impl AbiNums {
         fallocate: 47,
         memfd_create: 279,
         copy_file_range: 285,
+        socketpair: 199,
+        sendmsg: 211,
+        recvmsg: 212,
     };
 
     const ALL: [Self; 2] = [Self::X86_64, Self::AARCH64];
@@ -2291,5 +2300,235 @@ fn sysv_shm_lifecycle_lp64_layout_and_fork_exec_exit_both_arches() {
             0
         );
         assert_eq!(backing.active_shm_segments(), 0);
+    }
+}
+
+#[test]
+fn af_unix_scm_rights_transfers_memfd_preserves_access_and_reaps_cycles() {
+    const AF_UNIX: u64 = 1;
+    const SOCK_SEQPACKET: u64 = 5;
+    const SOCK_NONBLOCK: u64 = 0x0800;
+    const F_ADD_SEALS: u64 = 1033;
+    const F_GET_SEALS: u64 = 1034;
+    const MSG_CMSG_CLOEXEC: u64 = 0x4000_0000;
+    const EBADF: u64 = 9;
+
+    fn setup_msghdr(
+        guest: &mut Guest,
+        msg_ptr: u64,
+        iov_ptr: u64,
+        buf_ptr: u64,
+        buf_len: u64,
+        ctl_ptr: u64,
+        ctl_len: u64,
+    ) {
+        let mut iov = [0u8; 16];
+        iov[0..8].copy_from_slice(&buf_ptr.to_le_bytes());
+        iov[8..16].copy_from_slice(&buf_len.to_le_bytes());
+        guest.memory.write(iov_ptr, &iov).unwrap();
+
+        let mut hdr = [0u8; 56];
+        hdr[16..24].copy_from_slice(&iov_ptr.to_le_bytes());
+        hdr[24..32].copy_from_slice(&1u64.to_le_bytes());
+        hdr[32..40].copy_from_slice(&ctl_ptr.to_le_bytes());
+        hdr[40..48].copy_from_slice(&ctl_len.to_le_bytes());
+        guest.memory.write(msg_ptr, &hdr).unwrap();
+    }
+
+    fn encode_rights(fds: &[i32]) -> Vec<u8> {
+        let cmsg_len = 16usize + fds.len() * 4;
+        let space = (cmsg_len + 7) & !7;
+        let mut buf = vec![0u8; space];
+        buf[0..8].copy_from_slice(&(cmsg_len as u64).to_le_bytes());
+        buf[8..12].copy_from_slice(&1i32.to_le_bytes());
+        buf[12..16].copy_from_slice(&1i32.to_le_bytes());
+        for (i, &fd) in fds.iter().enumerate() {
+            buf[16 + i * 4..20 + i * 4].copy_from_slice(&fd.to_le_bytes());
+        }
+        buf
+    }
+
+    for nums in AbiNums::ALL {
+        let backing = MockBacking::new();
+        let pids = PidNamespace::new();
+        let mut parent = Guest::new(
+            nums,
+            backing.clone(),
+            pids.clone(),
+            1,
+            Credentials::for_ids(1000, 1000, Vec::new()),
+        );
+
+        // Create SOCK_SEQPACKET socketpair BEFORE fork so parent and child share the endpoints.
+        assert_eq!(
+            parent.call(
+                nums.socketpair,
+                [
+                    AF_UNIX,
+                    SOCK_SEQPACKET | SOCK_NONBLOCK,
+                    0,
+                    parent.scratch,
+                    0,
+                    0
+                ]
+            ),
+            0
+        );
+        let mut sv = [0u8; 8];
+        parent.memory.read(parent.scratch, &mut sv).unwrap();
+        let s0 = i32::from_le_bytes(sv[0..4].try_into().unwrap()) as u64;
+        let s1 = i32::from_le_bytes(sv[4..8].try_into().unwrap()) as u64;
+
+        let mut child = parent.fork();
+        // Parent uses s0, child uses s1.
+        assert_eq!(parent.call(nums.close, [s1, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(child.call(nums.close, [s0, 0, 0, 0, 0, 0]), 0);
+
+        // Parent creates a memfd AFTER fork, writes data, adds F_SEAL_GROW, and opens a
+        // read-only handle via `/proc/self/fd/<mfd>` to verify access rights are never widened.
+        let name_ptr = parent.scratch + 64;
+        parent.memory.put_cstr(name_ptr, b"scm-buf");
+        let mfd = parent.call(
+            nums.memfd_create,
+            [
+                name_ptr,
+                u64::from(MFD_ALLOW_SEALING | MFD_CLOEXEC),
+                0,
+                0,
+                0,
+                0,
+            ],
+        );
+        assert!(mfd >= 0);
+        assert_eq!(backing.active_memfds(), 1);
+        let data_ptr = parent.scratch + 128;
+        parent.memory.write(data_ptr, b"shared-memfd").unwrap();
+        assert_eq!(
+            parent.call(nums.write, [mfd as u64, data_ptr, 12, 0, 0, 0]),
+            12
+        );
+        assert_eq!(parent.call(nums.lseek, [mfd as u64, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(
+            parent.call(
+                nums.fcntl,
+                [mfd as u64, F_ADD_SEALS, u64::from(F_SEAL_GROW), 0, 0, 0]
+            ),
+            0
+        );
+
+        let proc_path_ptr = parent.scratch + 192;
+        let proc_path = format!("/proc/self/fd/{mfd}");
+        parent.memory.put_cstr(proc_path_ptr, proc_path.as_bytes());
+        let ro_mfd = parent.call(nums.openat, [AT_FDCWD, proc_path_ptr, O_RDONLY, 0, 0, 0]);
+        assert!(ro_mfd >= 0);
+
+        // Pass BOTH the read-write memfd and the read-only memfd handle to child over SCM_RIGHTS,
+        // then immediately close both in parent while they are in flight!
+        let ctl = encode_rights(&[mfd as i32, ro_mfd as i32]);
+        let msg_ptr = parent.scratch + 256;
+        let iov_ptr = parent.scratch + 320;
+        let pay_ptr = parent.scratch + 352;
+        let ctl_ptr = parent.scratch + 384;
+        parent.memory.write(pay_ptr, b"fd").unwrap();
+        parent.memory.write(ctl_ptr, &ctl).unwrap();
+        setup_msghdr(
+            &mut parent,
+            msg_ptr,
+            iov_ptr,
+            pay_ptr,
+            2,
+            ctl_ptr,
+            ctl.len() as u64,
+        );
+        assert_eq!(parent.call(nums.sendmsg, [s0, msg_ptr, 0, 0, 0, 0]), 2);
+
+        assert_eq!(parent.call(nums.close, [mfd as u64, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(parent.call(nums.close, [ro_mfd as u64, 0, 0, 0, 0, 0]), 0);
+        // In-flight holds keep the memfd inode alive even after parent closed all its fds.
+        assert_eq!(backing.active_memfds(), 1);
+
+        // Child receives both fds with MSG_CMSG_CLOEXEC.
+        let c_msg = child.scratch + 256;
+        let c_iov = child.scratch + 320;
+        let c_pay = child.scratch + 352;
+        let c_ctl = child.scratch + 384;
+        setup_msghdr(&mut child, c_msg, c_iov, c_pay, 16, c_ctl, 64);
+        assert_eq!(
+            child.call(nums.recvmsg, [s1, c_msg, MSG_CMSG_CLOEXEC, 0, 0, 0]),
+            2
+        );
+        let mut rctl = [0u8; 24];
+        child.memory.read(c_ctl, &mut rctl).unwrap();
+        let child_rw = i32::from_le_bytes(rctl[16..20].try_into().unwrap()) as u64;
+        let child_ro = i32::from_le_bytes(rctl[20..24].try_into().unwrap()) as u64;
+
+        // Child reads exact contents & observes F_SEAL_GROW on the transferred memfd.
+        let read_ptr = child.scratch + 512;
+        assert_eq!(child.call(nums.read, [child_rw, read_ptr, 12, 0, 0, 0]), 12);
+        let mut got = [0u8; 12];
+        child.memory.read(read_ptr, &mut got).unwrap();
+        assert_eq!(&got, b"shared-memfd");
+        assert_eq!(
+            child.call(nums.fcntl, [child_rw, F_GET_SEALS, 0, 0, 0, 0]),
+            i64::from(F_SEAL_GROW)
+        );
+        // Read-only received fd preserves FileAccess::ReadOnly (write fails with EBADF).
+        assert_eq!(
+            child.call(nums.write, [child_ro, read_ptr, 4, 0, 0, 0]),
+            neg(EBADF)
+        );
+        // And reading from child_ro succeeds cleanly.
+        assert_eq!(child.call(nums.read, [child_ro, read_ptr, 6, 0, 0, 0]), 6);
+        let mut ro_got = [0u8; 6];
+        child.memory.read(read_ptr, &mut ro_got).unwrap();
+        assert_eq!(&ro_got, b"shared");
+
+        // Closing child's received fds reaps the memfd completely (zero leaks).
+        assert_eq!(child.call(nums.close, [child_rw, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(child.call(nums.close, [child_ro, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(backing.active_memfds(), 0);
+
+        // Cycle teardown through syscalls: send a new memfd + s1 into s1's own receive queue
+        // via s0, then close s0, memfd, and s1 -> cycle GC breaks the cycle and reaps memfd!
+        let mfd2 = parent.call(nums.memfd_create, [name_ptr, 0, 0, 0, 0, 0]);
+        assert!(mfd2 >= 0);
+        assert_eq!(backing.active_memfds(), 1);
+        let cyc_ctl = encode_rights(&[s0 as i32, mfd2 as i32]);
+        parent.memory.write(ctl_ptr, &cyc_ctl).unwrap();
+        setup_msghdr(
+            &mut parent,
+            msg_ptr,
+            iov_ptr,
+            pay_ptr,
+            2,
+            ctl_ptr,
+            cyc_ctl.len() as u64,
+        );
+        assert_eq!(parent.call(nums.sendmsg, [s0, msg_ptr, 0, 0, 0, 0]), 2);
+        // Send s1 back into s0's queue too to form a mutual cycle.
+        let cyc_ctl2 = encode_rights(&[s1 as i32]);
+        child.memory.write(c_ctl, &cyc_ctl2).unwrap();
+        child.memory.write(c_pay, b"go").unwrap();
+        setup_msghdr(
+            &mut child,
+            c_msg,
+            c_iov,
+            c_pay,
+            2,
+            c_ctl,
+            cyc_ctl2.len() as u64,
+        );
+        assert_eq!(child.call(nums.sendmsg, [s1, c_msg, 0, 0, 0, 0]), 2);
+
+        assert_eq!(parent.call(nums.close, [mfd2 as u64, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(parent.call(nums.close, [s0, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(backing.active_memfds(), 1);
+        assert_eq!(child.call(nums.close, [s1, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(
+            backing.active_memfds(),
+            0,
+            "closing mutual AF_UNIX cycle must reap in-flight memfd"
+        );
+        child.exit(0);
     }
 }

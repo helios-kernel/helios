@@ -13,9 +13,9 @@ use core::future::Future;
 use helios_hal::fs::WritePosition;
 use helios_unix::{
     OwnedIcmpSocket, OwnedPacketSocket, OwnedTcpListener, OwnedTcpStream, OwnedUdpSocket,
-    OwnedVsockStream, PairRecvError, PairSendError, Socket, SocketFamily, SocketFlag, SocketKind,
-    SocketNetwork, SocketOptionError, SocketSize, SocketTime, TcpSocket, TransportProtocol,
-    UdpSocket, VsockSocket,
+    OwnedVsockStream, PairRecvError, PairSendError, SCM_MAX_FD, Socket, SocketFamily, SocketFlag,
+    SocketKind, SocketNetwork, SocketOptionError, SocketSize, SocketTime, TcpSocket,
+    TransportProtocol, UdpSocket, UnixAncillary, UnixCredentials, VsockSocket,
 };
 
 use super::icmp::{self, IPPROTO_ICMP, IPPROTO_ICMPV6, IcmpDatagram};
@@ -38,6 +38,7 @@ pub const AF_VSOCK: u16 = 40;
 const SOCK_STREAM: u32 = 1;
 const SOCK_DGRAM: u32 = 2;
 const SOCK_RAW: u32 = 3;
+const SOCK_SEQPACKET: u32 = 5;
 const SOCK_TYPE_MASK: u32 = 0x0f;
 pub(crate) const SOCK_NONBLOCK: u32 = 0x0800;
 const SOCK_CLOEXEC: u32 = 0x80000;
@@ -77,6 +78,8 @@ const SO_KEEPALIVE: i32 = 9;
 const SO_OOBINLINE: i32 = 10;
 const SO_LINGER: i32 = 13;
 const SO_REUSEPORT: i32 = 15;
+const SO_PASSCRED: i32 = 16;
+const SO_PEERCRED: i32 = 17;
 const SO_RCVLOWAT: i32 = 18;
 const SO_SNDLOWAT: i32 = 19;
 const SO_RCVTIMEO: i32 = 20;
@@ -86,6 +89,21 @@ const SO_TIMESTAMP: i32 = 29;
 const SO_ACCEPTCONN: i32 = 30;
 const SO_PROTOCOL: i32 = 38;
 const SO_DOMAIN: i32 = 39;
+
+// Linux UAPI `SOL_SOCKET` ancillary message types (`include/linux/socket.h`).
+const SCM_RIGHTS: i32 = 1;
+const SCM_CREDENTIALS: i32 = 2;
+
+/// Size of `struct cmsghdr` on 64-bit Linux (16 bytes).
+const CMSG_HDR_LEN: usize = 16;
+/// Size of `struct ucred` on Linux (`pid_t + uid_t + gid_t` = 12 bytes).
+const UCRED_LEN: usize = 12;
+/// `DEFAULT_OVERFLOWUID` / `DEFAULT_OVERFLOWGID` (`include/linux/highuid.h`),
+/// reported when `SO_PASSCRED` receives a message sent without attached creds.
+const OVERFLOW_UID: u32 = 65_534;
+const OVERFLOW_GID: u32 = 65_534;
+/// Upper bound on a `sendmsg` control buffer (`msg_controllen`).
+const MAX_CONTROL_LEN: usize = 65_536;
 
 const SOL_PACKET: i32 = 263;
 const PACKET_AUXDATA: i32 = 8;
@@ -122,6 +140,7 @@ pub const EMSGSIZE: u64 = 90;
 pub const EPROTOTYPE: u64 = 91;
 pub const ENOPROTOOPT: u64 = 92;
 pub const EPROTONOSUPPORT: u64 = 93;
+pub const ESOCKTNOSUPPORT: u64 = 94;
 pub const EOPNOTSUPP: u64 = 95;
 pub const EAFNOSUPPORT: u64 = 97;
 pub const EADDRINUSE: u64 = 98;
@@ -130,6 +149,7 @@ pub const ENETDOWN: u64 = 100;
 pub const ENETUNREACH: u64 = 101;
 pub const ECONNABORTED: u64 = 103;
 pub const ECONNRESET: u64 = 104;
+pub const ENOBUFS: u64 = 105;
 pub const EISCONN: u64 = 106;
 pub const ENOTCONN: u64 = 107;
 pub const ETIMEDOUT: u64 = 110;
@@ -210,8 +230,59 @@ pub struct SocketReady {
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct SocketContext {
     pub pid: u32,
+    pub ruid: u32,
+    pub euid: u32,
+    pub suid: u32,
+    pub rgid: u32,
+    pub egid: u32,
+    pub sgid: u32,
     pub cap_net_admin: bool,
     pub cap_net_raw: bool,
+    pub cap_sys_admin: bool,
+    pub cap_setuid: bool,
+    pub cap_setgid: bool,
+}
+
+impl SocketContext {
+    const fn effective_ucred(self) -> UnixCredentials {
+        UnixCredentials {
+            pid: self.pid,
+            uid: self.euid,
+            gid: self.egid,
+        }
+    }
+
+    /// Validates explicit `SCM_CREDENTIALS` against caller credentials and
+    /// capabilities, matching Linux v6.12 `net/core/scm.c:scm_check_creds`.
+    fn validate_scm_credentials(
+        self,
+        pid: i32,
+        uid: u32,
+        gid: u32,
+    ) -> Result<UnixCredentials, u64> {
+        if pid < 0 || uid == u32::MAX || gid == u32::MAX {
+            return Err(EPERM);
+        }
+        let pid_ok = (pid as u32) == self.pid || self.cap_sys_admin;
+        let uid_ok = uid == self.ruid || uid == self.euid || uid == self.suid || self.cap_setuid;
+        let gid_ok = gid == self.rgid || gid == self.egid || gid == self.sgid || self.cap_setgid;
+        if pid_ok && uid_ok && gid_ok {
+            Ok(UnixCredentials {
+                pid: pid as u32,
+                uid,
+                gid,
+            })
+        } else {
+            Err(EPERM)
+        }
+    }
+}
+
+const fn cmsg_align(len: usize) -> Option<usize> {
+    match len.checked_add(7) {
+        Some(sum) => Some(sum & !7),
+        None => None,
+    }
 }
 
 /// One IPv4 address + prefix length configured on the primary interface (`eth0`).
@@ -673,10 +744,15 @@ pub trait Network<N: SocketNetwork> {
     }
 }
 
+type ResourceSocket<R> =
+    Socket<<R as Resources>::Network, <R as Resources>::File, <R as Resources>::Data>;
+type ResourceAncillary<R> =
+    UnixAncillary<<R as Resources>::File, <R as Resources>::Network, <R as Resources>::Data>;
+
 fn get_socket<R: Resources>(
     descriptors: &spin::Mutex<Descriptors<R>>,
     fd: i32,
-) -> Result<Socket<R::Network>, u64> {
+) -> Result<ResourceSocket<R>, u64> {
     match descriptors.lock().get_entry(fd) {
         Some(entry) => match &entry.descriptor {
             Descriptor::<R>::Socket(socket) => Ok(socket.clone()),
@@ -835,8 +911,8 @@ fn effective_timeout_bounded(
 
 /// Polls an in-flight non-blocking TCP connection, transitioning the socket to
 /// `Connected` on success or `Unconnected` (with `SO_ERROR` latched) on error.
-pub(crate) async fn poll_connecting<N: SocketNetwork, Net: Network<N>>(
-    socket: &Socket<N>,
+pub(crate) async fn poll_connecting<N: SocketNetwork, F: Clone, D: Clone, Net: Network<N>>(
+    socket: &Socket<N, F, D>,
     net: &Net,
 ) -> Option<Result<ConnectProgress, u64>> {
     let Some(TcpSocket::Connecting { stream, .. }) = socket.tcp_state() else {
@@ -917,7 +993,7 @@ pub(crate) fn socket<R: Resources, Net: Network<R::Network>>(
                     if let Err(err) = net.check_tcp_open() {
                         return errno(err);
                     }
-                    Socket::<R::Network>::tcp(family)
+                    ResourceSocket::<R>::tcp(family)
                 }
                 SOCK_DGRAM => {
                     let is_icmp = (family == SocketFamily::Ipv4 && protocol == IPPROTO_ICMP)
@@ -930,7 +1006,7 @@ pub(crate) fn socket<R: Resources, Net: Network<R::Network>>(
                             Ok(opened) => opened,
                             Err(err) => return errno(err),
                         };
-                        Socket::<R::Network>::icmp(family, false, protocol, handle, local_id)
+                        ResourceSocket::<R>::icmp(family, false, protocol, handle, local_id)
                     } else {
                         if protocol != 0 && protocol != IPPROTO_UDP {
                             return errno(EPROTONOSUPPORT);
@@ -938,7 +1014,7 @@ pub(crate) fn socket<R: Resources, Net: Network<R::Network>>(
                         if let Err(err) = net.check_udp_open() {
                             return errno(err);
                         }
-                        Socket::<R::Network>::udp(family)
+                        ResourceSocket::<R>::udp(family)
                     }
                 }
                 SOCK_RAW => {
@@ -955,14 +1031,15 @@ pub(crate) fn socket<R: Resources, Net: Network<R::Network>>(
                             Ok(opened) => opened,
                             Err(err) => return errno(err),
                         };
-                        Socket::<R::Network>::icmp(family, true, protocol, handle, local_id)
+                        ResourceSocket::<R>::icmp(family, true, protocol, handle, local_id)
                     } else {
                         if !(0..=255).contains(&protocol) {
                             return errno(EPROTONOSUPPORT);
                         }
-                        Socket::<R::Network>::raw_ip(family, protocol)
+                        ResourceSocket::<R>::raw_ip(family, protocol)
                     }
                 }
+                SOCK_SEQPACKET => return errno(ESOCKTNOSUPPORT),
                 _ => return errno(EINVAL),
             }
         }
@@ -973,9 +1050,10 @@ pub(crate) fn socket<R: Resources, Net: Network<R::Network>>(
             let kind = match sock_type {
                 SOCK_STREAM => SocketKind::Stream,
                 SOCK_DGRAM => SocketKind::Datagram,
+                SOCK_SEQPACKET => SocketKind::SeqPacket,
                 _ => return errno(EPROTOTYPE),
             };
-            Socket::<R::Network>::unix_unbound(kind)
+            ResourceSocket::<R>::unix_unbound(kind)
         }
         AF_NETLINK => {
             if sock_type != SOCK_RAW && sock_type != SOCK_DGRAM {
@@ -989,7 +1067,7 @@ pub(crate) fn socket<R: Resources, Net: Network<R::Network>>(
             } else {
                 SocketKind::Datagram
             };
-            Socket::<R::Network>::netlink(kind, NETLINK_ROUTE)
+            ResourceSocket::<R>::netlink(kind, NETLINK_ROUTE)
         }
         AF_PACKET => {
             let kind = match sock_type {
@@ -1005,7 +1083,7 @@ pub(crate) fn socket<R: Resources, Net: Network<R::Network>>(
                 Ok(handle) => handle,
                 Err(err) => return errno(err),
             };
-            Socket::<R::Network>::packet(kind, handle, host_protocol)
+            ResourceSocket::<R>::packet(kind, handle, host_protocol)
         }
         _ => return errno(EAFNOSUPPORT),
     };
@@ -1025,6 +1103,7 @@ pub(crate) fn socket<R: Resources, Net: Network<R::Network>>(
 pub(crate) async fn socketpair<R: Resources, M: UserMemory>(
     descriptors: &spin::Mutex<Descriptors<R>>,
     args: [u64; 6],
+    ctx: SocketContext,
     memory: &mut M,
 ) -> u64 {
     let domain = args[0] as u32;
@@ -1044,6 +1123,7 @@ pub(crate) async fn socketpair<R: Resources, M: UserMemory>(
     let kind = match raw_type & SOCK_TYPE_MASK {
         SOCK_STREAM => SocketKind::Stream,
         SOCK_DGRAM => SocketKind::Datagram,
+        SOCK_SEQPACKET => SocketKind::SeqPacket,
         _ => return errno(EINVAL),
     };
     if protocol != 0 {
@@ -1054,7 +1134,7 @@ pub(crate) async fn socketpair<R: Resources, M: UserMemory>(
     }
     let nonblocking = flags & SOCK_NONBLOCK != 0;
     let cloexec = flags & SOCK_CLOEXEC != 0;
-    let (first, second) = Socket::<R::Network>::pair(kind);
+    let (first, second) = ResourceSocket::<R>::pair_with_credentials(kind, ctx.effective_ucred());
     if nonblocking {
         first.set_nonblocking(true);
         second.set_nonblocking(true);
@@ -1308,7 +1388,7 @@ pub(crate) async fn accept<R: Resources, M: UserMemory, Net: Network<R::Network>
         {
             return errno(err);
         }
-        let accepted = Socket::<R::Network>::from_vsock(VsockSocket::Connected {
+        let accepted = ResourceSocket::<R>::from_vsock(VsockSocket::Connected {
             stream: accepted.stream,
             local_cid: accepted.local_cid,
             local_port: accepted.local_port,
@@ -1352,7 +1432,7 @@ pub(crate) async fn accept<R: Resources, M: UserMemory, Net: Network<R::Network>
         return errno(err);
     }
     let peer_address = net.encode_ip(peer.ip);
-    let accepted = Socket::<R::Network>::from_tcp(TcpSocket::Connected {
+    let accepted = ResourceSocket::<R>::from_tcp(TcpSocket::Connected {
         family,
         stream,
         peer_address,
@@ -1373,8 +1453,8 @@ pub(crate) async fn accept<R: Resources, M: UserMemory, Net: Network<R::Network>
     }
 }
 
-fn install_udp_lazy_bind<N: SocketNetwork>(
-    sock: &Socket<N>,
+fn install_udp_lazy_bind<N: SocketNetwork, F: Clone, D: Clone>(
+    sock: &Socket<N, F, D>,
     owned: Arc<OwnedUdpSocket<N>>,
     local_address: N::Address,
     local_port: u16,
@@ -1791,9 +1871,21 @@ pub(crate) enum SendDest {
     Packet(SockaddrLl),
 }
 
-pub(crate) async fn socket_send<N: SocketNetwork, Net: Network<N>>(
-    sock: &Socket<N>,
+pub(crate) async fn socket_send<N: SocketNetwork, F: Clone, D: Clone, Net: Network<N>>(
+    sock: &Socket<N, F, D>,
     data: Vec<u8>,
+    flags: u32,
+    dest: Option<SendDest>,
+    ctx: SocketContext,
+    net: &Net,
+) -> Result<usize, u64> {
+    socket_send_with_ancillary(sock, data, UnixAncillary::new(), flags, dest, ctx, net).await
+}
+
+async fn socket_send_with_ancillary<N: SocketNetwork, F: Clone, D: Clone, Net: Network<N>>(
+    sock: &Socket<N, F, D>,
+    data: Vec<u8>,
+    mut ancillary: UnixAncillary<F, N, D>,
     flags: u32,
     dest: Option<SendDest>,
     ctx: SocketContext,
@@ -1834,11 +1926,21 @@ pub(crate) async fn socket_send<N: SocketNetwork, Net: Network<N>>(
         if dest.is_some() {
             return Err(EISCONN);
         }
-        return match sock.send_pair(data, nonblocking).await {
+        // Linux `net/unix/af_unix.c:maybe_add_creds`: attach implicit sender
+        // credentials whenever either end has `SO_PASSCRED` enabled and no
+        // explicit `SCM_CREDENTIALS` was supplied.
+        if ancillary.creds.is_none() && sock.pair_should_attach_creds() {
+            ancillary.creds = Some(ctx.effective_ucred());
+        }
+        return match sock
+            .send_pair_with_ancillary(data, ancillary, nonblocking)
+            .await
+        {
             Ok(sent) => Ok(sent),
             Err(PairSendError::WouldBlock) => Err(EAGAIN),
             Err(PairSendError::Closed) => Err(EPIPE),
             Err(PairSendError::MessageTooLarge) => Err(EMSGSIZE),
+            Err(PairSendError::TooManyRights) => Err(EINVAL),
             Err(PairSendError::NotPair) => Err(ENOTSOCK),
         };
     }
@@ -1939,11 +2041,13 @@ pub(crate) async fn socket_send<N: SocketNetwork, Net: Network<N>>(
     }
 
     if sock.is_unix_unbound() {
-        return Err(if sock.kind() == SocketKind::Stream {
-            ENOTCONN
-        } else {
-            EOPNOTSUPP
-        });
+        return Err(
+            if matches!(sock.kind(), SocketKind::Stream | SocketKind::SeqPacket) {
+                ENOTCONN
+            } else {
+                EOPNOTSUPP
+            },
+        );
     }
     if sock.raw_ip_protocol().is_some() {
         return Err(EOPNOTSUPP);
@@ -1960,32 +2064,34 @@ pub(crate) enum RecvPeer {
     Packet(SockaddrLl),
 }
 
-pub(crate) struct RecvResult {
+pub(crate) struct RecvResult<F: Clone, N: SocketNetwork, D: Clone> {
     pub data: Bytes,
     pub peer: Option<RecvPeer>,
     pub full_len: usize,
     pub truncated: bool,
+    pub eof: bool,
     pub icmp_ttl: Option<u8>,
+    pub ancillary: UnixAncillary<F, N, D>,
 }
 
 /// Core receive routine shared by `read`, `recvfrom`, `recvmsg`, `recvmmsg`
 /// and `sendfile`.
-pub(crate) async fn socket_recv<N: SocketNetwork, Net: Network<N>>(
-    sock: &Socket<N>,
+pub(crate) async fn socket_recv<N: SocketNetwork, F: Clone, D: Clone, Net: Network<N>>(
+    sock: &Socket<N, F, D>,
     max_len: usize,
     flags: u32,
     net: &Net,
-) -> Result<RecvResult, u64> {
+) -> Result<RecvResult<F, N, D>, u64> {
     socket_recv_bounded(sock, max_len, flags, None, net).await
 }
 
-async fn socket_recv_bounded<N: SocketNetwork, Net: Network<N>>(
-    sock: &Socket<N>,
+async fn socket_recv_bounded<N: SocketNetwork, F: Clone, D: Clone, Net: Network<N>>(
+    sock: &Socket<N, F, D>,
     max_len: usize,
     flags: u32,
     timeout_bound: Option<u64>,
     net: &Net,
-) -> Result<RecvResult, u64> {
+) -> Result<RecvResult<F, N, D>, u64> {
     if flags & MSG_OOB != 0 {
         return Err(EOPNOTSUPP);
     }
@@ -1995,7 +2101,9 @@ async fn socket_recv_bounded<N: SocketNetwork, Net: Network<N>>(
             peer: None,
             full_len: 0,
             truncated: false,
+            eof: true,
             icmp_ttl: None,
+            ancillary: UnixAncillary::new(),
         });
     }
     let nonblocking = sock.is_nonblocking() || (flags & MSG_DONTWAIT != 0);
@@ -2010,7 +2118,9 @@ async fn socket_recv_bounded<N: SocketNetwork, Net: Network<N>>(
             peer: Some(RecvPeer::Netlink { pid: 0, groups: 0 }),
             full_len: orig_len,
             truncated,
+            eof: false,
             icmp_ttl: None,
+            ancillary: UnixAncillary::new(),
         });
     }
 
@@ -2028,7 +2138,9 @@ async fn socket_recv_bounded<N: SocketNetwork, Net: Network<N>>(
             peer: Some(RecvPeer::Packet(sll)),
             full_len: orig_len,
             truncated,
+            eof: false,
             icmp_ttl: None,
+            ancillary: UnixAncillary::new(),
         });
     }
 
@@ -2046,42 +2158,76 @@ async fn socket_recv_bounded<N: SocketNetwork, Net: Network<N>>(
             peer: Some(RecvPeer::Inet(peer)),
             full_len,
             truncated,
+            eof: false,
             icmp_ttl: Some(ttl),
+            ancillary: UnixAncillary::new(),
         });
     }
 
     if sock.is_pair() {
+        if sock.kind().is_packet_oriented() {
+            let received = match sock
+                .recv_pair_with_ancillary(max_len, nonblocking, peek)
+                .await
+            {
+                Ok(received) => received,
+                Err(PairRecvError::WouldBlock) => return Err(EAGAIN),
+                Err(PairRecvError::NotPair) => return Err(ENOTSOCK),
+            };
+            return Ok(RecvResult {
+                data: received.data,
+                peer: None,
+                full_len: received.full_len,
+                truncated: received.truncated,
+                eof: received.eof,
+                icmp_ttl: None,
+                ancillary: received.ancillary,
+            });
+        }
         if max_len == 0 {
             return Ok(RecvResult {
                 data: Bytes::new(),
                 peer: None,
                 full_len: 0,
                 truncated: false,
+                eof: false,
                 icmp_ttl: None,
+                ancillary: UnixAncillary::new(),
             });
         }
-        let mut received = Vec::new();
-        loop {
-            let need = max_len.saturating_sub(received.len());
-            if need == 0 {
-                break;
-            }
-            let chunk = match sock.recv_pair(need, nonblocking, peek).await {
-                Ok(chunk) => chunk,
-                Err(PairRecvError::WouldBlock) => {
-                    if received.is_empty() {
-                        return Err(EAGAIN);
-                    }
-                    break;
-                }
+        let first = match sock
+            .recv_pair_with_ancillary(max_len, nonblocking, peek)
+            .await
+        {
+            Ok(first) => first,
+            Err(PairRecvError::WouldBlock) => return Err(EAGAIN),
+            Err(PairRecvError::NotPair) => return Err(ENOTSOCK),
+        };
+        if !waitall
+            || first.eof
+            || first.data.is_empty()
+            || !first.ancillary.is_empty()
+            || first.data.len() >= max_len
+        {
+            let len = first.data.len();
+            return Ok(RecvResult {
+                data: first.data,
+                peer: None,
+                full_len: len,
+                truncated: false,
+                eof: first.eof,
+                icmp_ttl: None,
+                ancillary: first.ancillary,
+            });
+        }
+        let mut received = first.data.to_vec();
+        while received.len() < max_len && !sock.pair_next_has_ancillary() {
+            let need = max_len - received.len();
+            match sock.recv_pair_with_ancillary(need, nonblocking, peek).await {
+                Ok(chunk) if chunk.eof || chunk.data.is_empty() => break,
+                Ok(chunk) => received.extend_from_slice(&chunk.data),
+                Err(PairRecvError::WouldBlock) => break,
                 Err(PairRecvError::NotPair) => return Err(ENOTSOCK),
-            };
-            if chunk.is_empty() {
-                break;
-            }
-            received.extend_from_slice(&chunk);
-            if !waitall {
-                break;
             }
         }
         let len = received.len();
@@ -2090,7 +2236,9 @@ async fn socket_recv_bounded<N: SocketNetwork, Net: Network<N>>(
             peer: None,
             full_len: len,
             truncated: false,
+            eof: false,
             icmp_ttl: None,
+            ancillary: UnixAncillary::new(),
         });
     }
 
@@ -2117,7 +2265,9 @@ async fn socket_recv_bounded<N: SocketNetwork, Net: Network<N>>(
                 peer: None,
                 full_len: 0,
                 truncated: false,
+                eof: false,
                 icmp_ttl: None,
+                ancillary: UnixAncillary::new(),
             });
         }
         let timeout = effective_timeout_bounded(
@@ -2161,7 +2311,9 @@ async fn socket_recv_bounded<N: SocketNetwork, Net: Network<N>>(
             peer: None,
             full_len: len,
             truncated: false,
+            eof: len == 0,
             icmp_ttl: None,
+            ancillary: UnixAncillary::new(),
         });
     }
 
@@ -2181,7 +2333,9 @@ async fn socket_recv_bounded<N: SocketNetwork, Net: Network<N>>(
                 peer: None,
                 full_len: 0,
                 truncated: false,
+                eof: false,
                 icmp_ttl: None,
+                ancillary: UnixAncillary::new(),
             });
         }
         let timeout = effective_timeout_bounded(
@@ -2224,7 +2378,9 @@ async fn socket_recv_bounded<N: SocketNetwork, Net: Network<N>>(
             peer: None,
             full_len: len,
             truncated: false,
+            eof: len == 0,
             icmp_ttl: None,
+            ancillary: UnixAncillary::new(),
         });
     }
 
@@ -2254,7 +2410,9 @@ async fn socket_recv_bounded<N: SocketNetwork, Net: Network<N>>(
                     peer: Some(RecvPeer::Inet(peer)),
                     full_len: original_len,
                     truncated,
+                    eof: false,
                     icmp_ttl: None,
+                    ancillary: UnixAncillary::new(),
                 });
             }
             Ok(None) => return Err(EAGAIN),
@@ -2264,11 +2422,13 @@ async fn socket_recv_bounded<N: SocketNetwork, Net: Network<N>>(
     }
 
     if sock.is_unix_unbound() {
-        return Err(if sock.kind() == SocketKind::Stream {
-            ENOTCONN
-        } else {
-            EOPNOTSUPP
-        });
+        return Err(
+            if matches!(sock.kind(), SocketKind::Stream | SocketKind::SeqPacket) {
+                ENOTCONN
+            } else {
+                EOPNOTSUPP
+            },
+        );
     }
     if sock.raw_ip_protocol().is_some() {
         return Err(EOPNOTSUPP);
@@ -2277,8 +2437,8 @@ async fn socket_recv_bounded<N: SocketNetwork, Net: Network<N>>(
     Err(ENOTSOCK)
 }
 
-async fn parse_send_dest<N: SocketNetwork, M: UserMemory>(
-    sock: &Socket<N>,
+async fn parse_send_dest<N: SocketNetwork, F: Clone, D: Clone, M: UserMemory>(
+    sock: &Socket<N, F, D>,
     memory: &M,
     addr: u64,
     addrlen: u32,
@@ -2447,8 +2607,71 @@ async fn read_iovecs<M: UserMemory>(
     Ok(iovecs)
 }
 
-async fn sendmsg_one<N: SocketNetwork, M: UserMemory, Net: Network<N>>(
-    sock: &Socket<N>,
+/// Parses `SOL_SOCKET` ancillary messages (`SCM_RIGHTS`, `SCM_CREDENTIALS`)
+/// from a `sendmsg` control buffer, following Linux v6.12
+/// `net/core/scm.c:__scm_send` and `include/linux/socket.h:CMSG_OK`.
+fn parse_send_cmsgs<R: Resources>(
+    descriptors: &spin::Mutex<Descriptors<R>>,
+    control: &[u8],
+    ctx: SocketContext,
+) -> Result<ResourceAncillary<R>, u64> {
+    let mut ancillary = UnixAncillary::new();
+    let mut pos = 0usize;
+    while control.len().saturating_sub(pos) >= CMSG_HDR_LEN {
+        let remaining = control.len() - pos;
+        let raw_len = u64::from_le_bytes(control[pos..pos + 8].try_into().unwrap());
+        let level = i32::from_le_bytes(control[pos + 8..pos + 12].try_into().unwrap());
+        let ty = i32::from_le_bytes(control[pos + 12..pos + 16].try_into().unwrap());
+        let cmsg_len = usize::try_from(raw_len).map_err(|_| EINVAL)?;
+        if cmsg_len < CMSG_HDR_LEN || cmsg_len > remaining {
+            return Err(EINVAL);
+        }
+        let data = &control[pos + CMSG_HDR_LEN..pos + cmsg_len];
+        if level == SOL_SOCKET {
+            match ty {
+                SCM_RIGHTS => {
+                    let count = data.len() / 4;
+                    if ancillary
+                        .rights
+                        .len()
+                        .checked_add(count)
+                        .is_none_or(|total| total > SCM_MAX_FD)
+                    {
+                        return Err(EINVAL);
+                    }
+                    if count > 0 {
+                        let table = descriptors.lock();
+                        for &chunk in data.as_chunks::<4>().0 {
+                            let fd = i32::from_le_bytes(chunk);
+                            let entry = table.get_entry(fd).ok_or(EBADF)?;
+                            ancillary.rights.push(entry.to_passed());
+                        }
+                    }
+                }
+                SCM_CREDENTIALS => {
+                    if data.len() != UCRED_LEN {
+                        return Err(EINVAL);
+                    }
+                    let pid = i32::from_le_bytes(data[0..4].try_into().unwrap());
+                    let uid = u32::from_le_bytes(data[4..8].try_into().unwrap());
+                    let gid = u32::from_le_bytes(data[8..12].try_into().unwrap());
+                    ancillary.creds = Some(ctx.validate_scm_credentials(pid, uid, gid)?);
+                }
+                _ => return Err(EINVAL),
+            }
+        }
+        let step = cmsg_align(cmsg_len).ok_or(EINVAL)?;
+        if step >= remaining {
+            break;
+        }
+        pos += step;
+    }
+    Ok(ancillary)
+}
+
+async fn sendmsg_one<R: Resources, M: UserMemory, Net: Network<R::Network>>(
+    descriptors: &spin::Mutex<Descriptors<R>>,
+    sock: &ResourceSocket<R>,
     msg_ptr: u64,
     flags: u32,
     ctx: SocketContext,
@@ -2458,6 +2681,27 @@ async fn sendmsg_one<N: SocketNetwork, M: UserMemory, Net: Network<N>>(
     let hdr = read_msghdr(memory, msg_ptr).await?;
     let dest = parse_send_dest(sock, memory, hdr.msg_name, hdr.msg_namelen).await?;
     let iovecs = read_iovecs(memory, hdr.msg_iov, hdr.msg_iovlen).await?;
+    let ancillary = if hdr.msg_controllen > 0 {
+        let ctl_len = usize::try_from(hdr.msg_controllen).map_err(|_| ENOBUFS)?;
+        if ctl_len > MAX_CONTROL_LEN {
+            return Err(ENOBUFS);
+        }
+        if hdr.msg_control == 0 {
+            return Err(EFAULT);
+        }
+        let mut control = vec![0u8; ctl_len];
+        memory
+            .read(hdr.msg_control, &mut control)
+            .await
+            .map_err(|_| EFAULT)?;
+        if sock.is_pair() || sock.is_unix_unbound() {
+            parse_send_cmsgs::<R>(descriptors, &control, ctx)?
+        } else {
+            UnixAncillary::new()
+        }
+    } else {
+        UnixAncillary::new()
+    };
     let total: usize = iovecs.iter().map(|(_, len)| *len).sum();
     let mut data = Vec::with_capacity(total);
     for (base, len) in iovecs {
@@ -2471,17 +2715,18 @@ async fn sendmsg_one<N: SocketNetwork, M: UserMemory, Net: Network<N>>(
             .await
             .map_err(|_| EFAULT)?;
     }
-    socket_send(sock, data, flags, dest, ctx, net).await
+    socket_send_with_ancillary(sock, data, ancillary, flags, dest, ctx, net).await
 }
 
-async fn recvmsg_one<N: SocketNetwork, M: UserMemory, Net: Network<N>>(
-    sock: &Socket<N>,
+async fn recvmsg_one<R: Resources, M: UserMemory, Net: Network<R::Network>>(
+    descriptors: &spin::Mutex<Descriptors<R>>,
+    sock: &ResourceSocket<R>,
     msg_ptr: u64,
     flags: u32,
     timeout_bound: Option<u64>,
     memory: &mut M,
     net: &Net,
-) -> Result<usize, u64> {
+) -> Result<(usize, bool), u64> {
     let hdr = read_msghdr(memory, msg_ptr).await?;
     let iovecs = read_iovecs(memory, hdr.msg_iov, hdr.msg_iovlen).await?;
     let total: usize = iovecs.iter().map(|(_, len)| *len).sum();
@@ -2490,7 +2735,8 @@ async fn recvmsg_one<N: SocketNetwork, M: UserMemory, Net: Network<N>>(
             return Err(EFAULT);
         }
     }
-    let result =
+    let cmsg_cloexec = flags & MSG_CMSG_CLOEXEC != 0;
+    let mut result =
         socket_recv_bounded(sock, total, flags & !MSG_CMSG_CLOEXEC, timeout_bound, net).await?;
     let mut offset = 0usize;
     for (base, len) in iovecs {
@@ -2542,8 +2788,11 @@ async fn recvmsg_one<N: SocketNetwork, M: UserMemory, Net: Network<N>>(
     } else {
         0
     };
-    let mut out_flags = if result.truncated { MSG_TRUNC } else { 0 };
+    // Linux `net/socket.c:___sys_recvmsg`: preserve `MSG_CMSG_CLOEXEC` in
+    // output `msg_flags`.
+    let mut out_flags = (flags & MSG_CMSG_CLOEXEC) | if result.truncated { MSG_TRUNC } else { 0 };
     let mut out_controllen = 0u64;
+    let mut fds_touched = !result.ancillary.rights.is_empty();
     if let (Some(ttl), Some(icmp_state)) = (result.icmp_ttl, sock.icmp_state())
         && icmp_state.recv_ttl
         && hdr.msg_control != 0
@@ -2568,6 +2817,126 @@ async fn recvmsg_one<N: SocketNetwork, M: UserMemory, Net: Network<N>>(
         } else {
             out_flags |= MSG_CTRUNC;
         }
+    } else if sock.is_pair() {
+        // Linux `include/net/scm.h:scm_recv_unix`: emit `SCM_CREDENTIALS`
+        // first (when `SO_PASSCRED` is set on the receiving socket), then
+        // `SCM_RIGHTS`.
+        let avail = usize::try_from(hdr.msg_controllen).unwrap_or(usize::MAX);
+        let mut ctl_off = 0usize;
+        let mut ctl_faulted = false;
+
+        if !result.eof && sock.options().flag(SocketFlag::PassCred) {
+            const CMSG_LEN_UCRED: usize = CMSG_HDR_LEN + UCRED_LEN; // 28
+            const CMSG_SPACE_UCRED: usize = 32;
+            let rem = avail.saturating_sub(ctl_off);
+            if hdr.msg_control == 0 || rem < CMSG_LEN_UCRED {
+                out_flags |= MSG_CTRUNC;
+            } else {
+                let creds = result.ancillary.creds.unwrap_or(UnixCredentials {
+                    pid: 0,
+                    uid: OVERFLOW_UID,
+                    gid: OVERFLOW_GID,
+                });
+                let write_len = rem.min(CMSG_SPACE_UCRED);
+                let mut cmsg = [0u8; CMSG_SPACE_UCRED];
+                cmsg[0..8].copy_from_slice(&(CMSG_LEN_UCRED as u64).to_le_bytes());
+                cmsg[8..12].copy_from_slice(&SOL_SOCKET.to_le_bytes());
+                cmsg[12..16].copy_from_slice(&SCM_CREDENTIALS.to_le_bytes());
+                cmsg[16..20].copy_from_slice(&(creds.pid as i32).to_le_bytes());
+                cmsg[20..24].copy_from_slice(&creds.uid.to_le_bytes());
+                cmsg[24..28].copy_from_slice(&creds.gid.to_le_bytes());
+                match hdr.msg_control.checked_add(ctl_off as u64).ok_or(()) {
+                    Ok(dst) if memory.write(dst, &cmsg[..write_len]).await.is_ok() => {
+                        ctl_off += write_len;
+                    }
+                    _ => {
+                        out_flags |= MSG_CTRUNC;
+                        ctl_faulted = true;
+                    }
+                }
+            }
+        }
+
+        if !result.ancillary.rights.is_empty() {
+            let total_rights = result.ancillary.rights.len();
+            let rem = avail.saturating_sub(ctl_off);
+            if ctl_faulted || hdr.msg_control == 0 || rem < CMSG_HDR_LEN + 4 {
+                out_flags |= MSG_CTRUNC;
+                result.ancillary.rights.clear();
+            } else {
+                let max_fds = (rem - CMSG_HDR_LEN) / 4;
+                let want = total_rights.min(max_fds);
+                if want < total_rights {
+                    out_flags |= MSG_CTRUNC;
+                }
+                let cmsg_len = CMSG_HDR_LEN + want * 4;
+                let write_len = cmsg_align(cmsg_len).unwrap_or(cmsg_len).min(rem);
+                let dst = hdr.msg_control.checked_add(ctl_off as u64);
+                let writable = match dst {
+                    Some(addr) => memory.check_writable(addr, write_len).await.is_ok(),
+                    None => false,
+                };
+                if !writable {
+                    out_flags |= MSG_CTRUNC;
+                    result.ancillary.rights.clear();
+                } else {
+                    let dst = dst.expect("checked Some above");
+                    // Install all `want` descriptors atomically under the
+                    // descriptor table lock; on `RLIMIT_NOFILE` overflow
+                    // partway through, roll back every fd installed in this
+                    // batch without leaking descriptors or open-file refs.
+                    let installed: Result<Vec<i32>, ()> = {
+                        let mut table = descriptors.lock();
+                        let mut fds = Vec::with_capacity(want);
+                        let mut ok = true;
+                        for passed in result.ancillary.rights.drain(..want) {
+                            let entry = Entry::<R>::from_passed(passed, cmsg_cloexec);
+                            match table.insert_entry(entry) {
+                                Ok(fd) => fds.push(fd as i32),
+                                Err(_) => {
+                                    for prev in fds.drain(..) {
+                                        let _ = table.close(prev);
+                                    }
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if ok { Ok(fds) } else { Err(()) }
+                    };
+                    result.ancillary.rights.clear();
+                    match installed {
+                        Ok(fds) => {
+                            let mut cmsg = vec![0u8; write_len];
+                            cmsg[0..8].copy_from_slice(&(cmsg_len as u64).to_le_bytes());
+                            cmsg[8..12].copy_from_slice(&SOL_SOCKET.to_le_bytes());
+                            cmsg[12..16].copy_from_slice(&SCM_RIGHTS.to_le_bytes());
+                            for (i, &fd) in fds.iter().enumerate() {
+                                let base = CMSG_HDR_LEN + i * 4;
+                                cmsg[base..base + 4].copy_from_slice(&fd.to_le_bytes());
+                            }
+                            if memory.write(dst, &cmsg).await.is_err() {
+                                // Atomic rollback if user memory faulted after
+                                // installation (e.g. concurrent munmap).
+                                let mut table = descriptors.lock();
+                                for fd in fds {
+                                    let _ = table.close(fd);
+                                }
+                                out_flags |= MSG_CTRUNC;
+                            } else {
+                                ctl_off += write_len;
+                                fds_touched = true;
+                            }
+                        }
+                        Err(()) => {
+                            out_flags |= MSG_CTRUNC;
+                        }
+                    }
+                }
+            }
+        }
+
+        out_controllen = ctl_off as u64;
     }
     // Write back `msg_namelen`, `msg_controllen`, and `msg_flags`.
     memory
@@ -2583,11 +2952,12 @@ async fn recvmsg_one<N: SocketNetwork, M: UserMemory, Net: Network<N>>(
         .await
         .map_err(|_| EFAULT)?;
     let _ = hdr.msg_flags;
-    Ok(if flags & MSG_TRUNC != 0 {
+    let reported = if flags & MSG_TRUNC != 0 {
         result.full_len
     } else {
         result.data.len()
-    })
+    };
+    Ok((reported, fds_touched))
 }
 
 pub(crate) async fn sendmsg<R: Resources, M: UserMemory, Net: Network<R::Network>>(
@@ -2604,7 +2974,7 @@ pub(crate) async fn sendmsg<R: Resources, M: UserMemory, Net: Network<R::Network
         Ok(sock) => sock,
         Err(err) => return errno(err),
     };
-    match sendmsg_one(&sock, msg_ptr, flags, ctx, memory, net).await {
+    match sendmsg_one::<R, _, _>(descriptors, &sock, msg_ptr, flags, ctx, memory, net).await {
         Ok(sent) => sent as u64,
         Err(err) => errno(err),
     }
@@ -2615,17 +2985,17 @@ pub(crate) async fn recvmsg<R: Resources, M: UserMemory, Net: Network<R::Network
     args: [u64; 6],
     memory: &mut M,
     net: &Net,
-) -> u64 {
+) -> (u64, bool) {
     let fd = args[0] as u32 as i32;
     let msg_ptr = args[1];
     let flags = args[2] as u32;
     let sock = match get_socket::<R>(descriptors, fd) {
         Ok(sock) => sock,
-        Err(err) => return errno(err),
+        Err(err) => return (errno(err), false),
     };
-    match recvmsg_one(&sock, msg_ptr, flags, None, memory, net).await {
-        Ok(read) => read as u64,
-        Err(err) => errno(err),
+    match recvmsg_one::<R, _, _>(descriptors, &sock, msg_ptr, flags, None, memory, net).await {
+        Ok((read, fds_touched)) => (read as u64, fds_touched),
+        Err(err) => (errno(err), false),
     }
 }
 
@@ -2656,7 +3026,7 @@ pub(crate) async fn sendmmsg<R: Resources, M: UserMemory, Net: Network<R::Networ
                 errno(EFAULT)
             };
         };
-        match sendmsg_one(&sock, entry_ptr, flags, ctx, memory, net).await {
+        match sendmsg_one::<R, _, _>(descriptors, &sock, entry_ptr, flags, ctx, memory, net).await {
             Ok(bytes) => {
                 if memory
                     .write(entry_ptr + 56, &(bytes as u32).to_le_bytes())
@@ -2692,7 +3062,7 @@ pub(crate) async fn recvmmsg<
     args: [u64; 6],
     memory: &mut M,
     net: &Net,
-) -> u64 {
+) -> (u64, bool) {
     let fd = args[0] as u32 as i32;
     let vec_ptr = args[1];
     let vlen = (args[2] as u32 as usize).min(MAX_MMSG);
@@ -2701,12 +3071,12 @@ pub(crate) async fn recvmmsg<
     let deadline = if timeout_ptr != 0 {
         let mut raw = [0u8; 16];
         if memory.read(timeout_ptr, &mut raw).await.is_err() {
-            return errno(EFAULT);
+            return (errno(EFAULT), false);
         }
         let sec = i64::from_le_bytes(raw[0..8].try_into().unwrap());
         let nsec = i64::from_le_bytes(raw[8..16].try_into().unwrap());
         if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
-            return errno(EINVAL);
+            return (errno(EINVAL), false);
         }
         let timeout_nanos = (sec as u64)
             .saturating_mul(1_000_000_000)
@@ -2717,11 +3087,12 @@ pub(crate) async fn recvmmsg<
     };
     let sock = match get_socket::<R>(descriptors, fd) {
         Ok(sock) => sock,
-        Err(err) => return errno(err),
+        Err(err) => return (errno(err), false),
     };
     let wait_for_one = flags & MSG_WAITFORONE != 0;
     flags &= !MSG_WAITFORONE;
     let mut recv_count = 0usize;
+    let mut any_fds_touched = false;
     for index in 0..vlen {
         let timeout_bound = if let Some(end) = deadline {
             let rem = end.saturating_sub(net.now_nanos());
@@ -2736,42 +3107,62 @@ pub(crate) async fn recvmmsg<
             .checked_mul(MMSGHDR_LEN as u64)
             .and_then(|o| vec_ptr.checked_add(o))
         else {
-            return if recv_count > 0 {
-                recv_count as u64
-            } else {
-                errno(EFAULT)
-            };
+            return (
+                if recv_count > 0 {
+                    recv_count as u64
+                } else {
+                    errno(EFAULT)
+                },
+                any_fds_touched,
+            );
         };
         let iter_flags = if (wait_for_one && recv_count > 0) || timeout_bound == Some(0) {
             flags | MSG_DONTWAIT
         } else {
             flags
         };
-        match recvmsg_one(&sock, entry_ptr, iter_flags, timeout_bound, memory, net).await {
-            Ok(bytes) => {
+        match recvmsg_one::<R, _, _>(
+            descriptors,
+            &sock,
+            entry_ptr,
+            iter_flags,
+            timeout_bound,
+            memory,
+            net,
+        )
+        .await
+        {
+            Ok((bytes, fds_touched)) => {
+                any_fds_touched |= fds_touched;
                 if memory
                     .write(entry_ptr + 56, &(bytes as u32).to_le_bytes())
                     .await
                     .is_err()
                 {
-                    return if recv_count > 0 {
-                        recv_count as u64
-                    } else {
-                        errno(EFAULT)
-                    };
+                    return (
+                        if recv_count > 0 {
+                            recv_count as u64
+                        } else {
+                            errno(EFAULT)
+                        },
+                        any_fds_touched,
+                    );
                 }
                 recv_count += 1;
             }
             Err(err) => {
-                return if recv_count > 0 {
-                    recv_count as u64
-                } else {
-                    errno(err)
-                };
+                return (
+                    if recv_count > 0 {
+                        recv_count as u64
+                    } else {
+                        errno(err)
+                    },
+                    any_fds_touched,
+                );
             }
         }
     }
-    recv_count as u64
+    (recv_count as u64, any_fds_touched)
 }
 
 pub(crate) async fn shutdown<R: Resources, Net: Network<R::Network>>(
@@ -3182,8 +3573,8 @@ fn option_error_errno(err: SocketOptionError) -> u64 {
     }
 }
 
-fn apply_hop_limit<N: SocketNetwork, Net: Network<N>>(
-    sock: &Socket<N>,
+fn apply_hop_limit<N: SocketNetwork, F: Clone, D: Clone, Net: Network<N>>(
+    sock: &Socket<N, F, D>,
     hop_limit: u8,
     net: &Net,
 ) -> Result<(), u64> {
@@ -3227,6 +3618,7 @@ pub(crate) async fn setsockopt<R: Resources, M: UserMemory, Net: Network<R::Netw
         | (SOL_SOCKET, SO_BROADCAST)
         | (SOL_SOCKET, SO_DONTROUTE)
         | (SOL_SOCKET, SO_OOBINLINE)
+        | (SOL_SOCKET, SO_PASSCRED)
         | (IPPROTO_TCP, TCP_NODELAY)
         | (IPPROTO_IP, IP_MULTICAST_LOOP)
         | (IPPROTO_IPV6, IPV6_V6ONLY)
@@ -3250,6 +3642,7 @@ pub(crate) async fn setsockopt<R: Resources, M: UserMemory, Net: Network<R::Netw
                 (SOL_SOCKET, SO_BROADCAST) => SocketFlag::Broadcast,
                 (SOL_SOCKET, SO_DONTROUTE) => SocketFlag::DontRoute,
                 (SOL_SOCKET, SO_OOBINLINE) => SocketFlag::OobInline,
+                (SOL_SOCKET, SO_PASSCRED) => SocketFlag::PassCred,
                 (IPPROTO_TCP, TCP_NODELAY) => SocketFlag::NoDelay,
                 (IPPROTO_IP, IP_MULTICAST_LOOP) => SocketFlag::MulticastLoopV4,
                 (IPPROTO_IPV6, IPV6_V6ONLY) => SocketFlag::OnlyV6,
@@ -3551,8 +3944,26 @@ pub(crate) async fn getsockopt<R: Resources, M: UserMemory, Net: Network<R::Netw
                 SocketKind::Stream => SOCK_STREAM as i32,
                 SocketKind::Datagram => SOCK_DGRAM as i32,
                 SocketKind::Raw => SOCK_RAW as i32,
+                SocketKind::SeqPacket => SOCK_SEQPACKET as i32,
             };
             match write_opt_bytes(memory, optval, optlen_ptr, &ty.to_le_bytes()).await {
+                Ok(()) => 0,
+                Err(e) => errno(e),
+            }
+        }
+        (SOL_SOCKET, SO_PEERCRED) => {
+            // Linux `net/core/sock.c:cred_to_ucred`: connected `AF_UNIX`
+            // sockets report peer `(pid, euid, egid)`; unconnected/non-unix
+            // sockets report `{ pid: 0, uid: -1, gid: -1 }`.
+            let (pid, uid, gid) = match sock.pair_peer_credentials() {
+                Some(creds) => (creds.pid as i32, creds.uid, creds.gid),
+                None => (0i32, u32::MAX, u32::MAX),
+            };
+            let mut raw = [0u8; UCRED_LEN];
+            raw[0..4].copy_from_slice(&pid.to_le_bytes());
+            raw[4..8].copy_from_slice(&uid.to_le_bytes());
+            raw[8..12].copy_from_slice(&gid.to_le_bytes());
+            match write_opt_bytes(memory, optval, optlen_ptr, &raw).await {
                 Ok(()) => 0,
                 Err(e) => errno(e),
             }
@@ -3613,6 +4024,7 @@ pub(crate) async fn getsockopt<R: Resources, M: UserMemory, Net: Network<R::Netw
         | (SOL_SOCKET, SO_BROADCAST)
         | (SOL_SOCKET, SO_DONTROUTE)
         | (SOL_SOCKET, SO_OOBINLINE)
+        | (SOL_SOCKET, SO_PASSCRED)
         | (IPPROTO_TCP, TCP_NODELAY)
         | (IPPROTO_IP, IP_MULTICAST_LOOP)
         | (IPPROTO_IPV6, IPV6_V6ONLY)
@@ -3627,6 +4039,7 @@ pub(crate) async fn getsockopt<R: Resources, M: UserMemory, Net: Network<R::Netw
                 (SOL_SOCKET, SO_BROADCAST) => SocketFlag::Broadcast,
                 (SOL_SOCKET, SO_DONTROUTE) => SocketFlag::DontRoute,
                 (SOL_SOCKET, SO_OOBINLINE) => SocketFlag::OobInline,
+                (SOL_SOCKET, SO_PASSCRED) => SocketFlag::PassCred,
                 (IPPROTO_TCP, TCP_NODELAY) => SocketFlag::NoDelay,
                 (IPPROTO_IP, IP_MULTICAST_LOOP) => SocketFlag::MulticastLoopV4,
                 (IPPROTO_IPV6, IPV6_V6ONLY) => SocketFlag::OnlyV6,
@@ -3708,8 +4121,8 @@ pub(crate) async fn getsockopt<R: Resources, M: UserMemory, Net: Network<R::Netw
 }
 
 /// Computes the Linux `epoll` readiness bitmask for a socket descriptor.
-pub(crate) async fn socket_epoll_ready<N: SocketNetwork, Net: Network<N>>(
-    sock: &Socket<N>,
+pub(crate) async fn socket_epoll_ready<N: SocketNetwork, F: Clone, D: Clone, Net: Network<N>>(
+    sock: &Socket<N, F, D>,
     interest: u32,
     net: &Net,
 ) -> u32 {
@@ -3730,7 +4143,7 @@ pub(crate) async fn socket_epoll_ready<N: SocketNetwork, Net: Network<N>>(
         if let Some(writer) = sock.pair_writer() {
             if writer.is_reader_closed() {
                 ready |= EPOLLHUP;
-            } else if writer.is_writable() {
+            } else if sock.pair_is_writable() {
                 ready |= EPOLLOUT;
             }
         }

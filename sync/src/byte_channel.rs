@@ -216,6 +216,10 @@ struct ByteRing {
     head: usize,
     /// Unread byte count (`0 <= len <= BYTE_CHANNEL_CAPACITY_BYTES`).
     len: usize,
+    /// Monotonic count of all bytes ever written into this ring.
+    total_written: u64,
+    /// Monotonic count of all bytes ever popped or discarded from this ring.
+    total_read: u64,
 }
 
 /// Outcome of an all-or-nothing `Bytes` push against the bounded ring.
@@ -257,25 +261,36 @@ impl ByteQueue {
         Ok(QueuePush::Pushed)
     }
 
+    fn push_slice_if_open_with_offset(
+        &self,
+        src: &[u8],
+        reader_closed: &AtomicBool,
+        writer_closed: &AtomicBool,
+    ) -> (TryWriteSlice, u64) {
+        let mut ring = self.ring.lock();
+        let start_offset = ring.total_written;
+        if reader_closed.load(Ordering::Acquire) || writer_closed.load(Ordering::Acquire) {
+            return (TryWriteSlice::Closed, start_offset);
+        }
+        if src.is_empty() {
+            return (TryWriteSlice::Written(0), start_offset);
+        }
+        if ring.is_full() {
+            return (TryWriteSlice::Full, start_offset);
+        }
+        let written = ring.write_slice(src);
+        self.buffered.store(ring.len, Ordering::Release);
+        (TryWriteSlice::Written(written), start_offset)
+    }
+
     fn push_slice_if_open(
         &self,
         src: &[u8],
         reader_closed: &AtomicBool,
         writer_closed: &AtomicBool,
     ) -> TryWriteSlice {
-        let mut ring = self.ring.lock();
-        if reader_closed.load(Ordering::Acquire) || writer_closed.load(Ordering::Acquire) {
-            return TryWriteSlice::Closed;
-        }
-        if src.is_empty() {
-            return TryWriteSlice::Written(0);
-        }
-        if ring.is_full() {
-            return TryWriteSlice::Full;
-        }
-        let written = ring.write_slice(src);
-        self.buffered.store(ring.len, Ordering::Release);
-        TryWriteSlice::Written(written)
+        self.push_slice_if_open_with_offset(src, reader_closed, writer_closed)
+            .0
     }
 
     fn push_with_if_open(
@@ -311,16 +326,21 @@ impl ByteQueue {
         read
     }
 
-    fn pop_limit(&self, limit: usize) -> Option<Bytes> {
+    fn pop_limit_with_offset(&self, limit: usize) -> Option<(Bytes, u64)> {
         if self.buffered.load(Ordering::Acquire) == 0 || limit == 0 {
             return None;
         }
         let mut ring = self.ring.lock();
+        let start_offset = ring.total_read;
         let bytes = ring.pop_bytes(limit);
         if bytes.is_some() {
             self.buffered.store(ring.len, Ordering::Release);
         }
-        bytes
+        bytes.map(|b| (b, start_offset))
+    }
+
+    fn pop_limit(&self, limit: usize) -> Option<Bytes> {
+        self.pop_limit_with_offset(limit).map(|(b, _)| b)
     }
 
     /// Copies up to `limit` buffered bytes without consuming them (for `tee(2)`).
@@ -364,6 +384,8 @@ impl ByteRing {
             heap: None,
             head: 0,
             len: 0,
+            total_written: 0,
+            total_read: 0,
         }
     }
 
@@ -442,6 +464,7 @@ impl ByteRing {
             buf[..second].copy_from_slice(&src[first..take]);
         }
         self.len += take;
+        self.total_written = self.total_written.wrapping_add(take as u64);
         debug_assert!(self.len <= BYTE_CHANNEL_CAPACITY_BYTES);
         take
     }
@@ -467,6 +490,7 @@ impl ByteRing {
             fill(&mut buf[..second]);
         }
         self.len += take;
+        self.total_written = self.total_written.wrapping_add(take as u64);
         debug_assert!(self.len <= BYTE_CHANNEL_CAPACITY_BYTES);
         take
     }
@@ -485,6 +509,7 @@ impl ByteRing {
             dst[first..take].copy_from_slice(&buf[..second]);
         }
         self.len -= take;
+        self.total_read = self.total_read.wrapping_add(take as u64);
         if self.len == 0 {
             self.head = 0;
         } else {
@@ -508,6 +533,7 @@ impl ByteRing {
             out.extend_from_slice(&buf[..second]);
         }
         self.len -= take;
+        self.total_read = self.total_read.wrapping_add(take as u64);
         if self.len == 0 {
             self.head = 0;
         } else {
@@ -534,6 +560,7 @@ impl ByteRing {
     }
 
     fn clear(&mut self) {
+        self.total_read = self.total_read.wrapping_add(self.len as u64);
         self.head = 0;
         self.len = 0;
         self.heap = None;
@@ -1006,6 +1033,28 @@ impl ByteWriter {
         .await
     }
 
+    /// Non-blocking direct slice write that also returns the monotonic stream
+    /// offset of the first byte written (captured atomically under the ring
+    /// lock so out-of-band ancillary records align with the exact byte stream).
+    pub fn try_write_slice_with_offset(&self, src: &[u8]) -> (TryWriteSlice, u64) {
+        let (result, offset) = self.channel.queue.push_slice_if_open_with_offset(
+            src,
+            &self.channel.reader_closed,
+            &self.channel.writer_closed,
+        );
+        if matches!(result, TryWriteSlice::Written(n) if n > 0) {
+            self.channel.readable.notify_all();
+        }
+        (result, offset)
+    }
+
+    /// Wakes every parked reader and advances the readable generation without
+    /// pushing payload bytes (used for zero-length record messages or ancillary
+    /// arrivals paired with this channel).
+    pub fn notify_readable(&self) {
+        self.channel.readable.notify_all();
+    }
+
     /// Non-blocking direct slice write. Copies as many bytes from `src` as fit
     /// in the ring buffer right now without allocating.
     pub fn try_write_slice(&self, src: &[u8]) -> TryWriteSlice {
@@ -1353,6 +1402,36 @@ impl ByteReader {
                 }
             }
         }
+    }
+
+    /// Wakes every parked writer and advances the writable generation (used
+    /// when a bounded sidecar queue paired with this channel frees capacity).
+    pub fn notify_writable(&self) {
+        self.channel.writable.notify_all();
+    }
+
+    /// Reads up to `limit` bytes while also returning the monotonic stream
+    /// offset of the first byte returned.
+    pub fn try_read_limit_with_offset(&self, limit: usize) -> (TryRead, u64) {
+        if limit == 0 {
+            return (TryRead::Ready(Bytes::new()), 0);
+        }
+        let closed = self.channel.is_closed();
+        let popped = self.channel.queue.pop_limit_with_offset(limit);
+        if popped.is_some() {
+            self.channel.writable.notify_all();
+        }
+        match popped {
+            Some((bytes, offset)) => (TryRead::Ready(bytes), offset),
+            None if closed => (TryRead::Eof, 0),
+            None => (TryRead::Pending, 0),
+        }
+    }
+
+    /// Reads up to one default read chunk (`BYTE_CHANNEL_READ_CHUNK_BYTES`)
+    /// while also returning the monotonic stream offset of the first byte.
+    pub fn try_read_with_offset(&self) -> (TryRead, u64) {
+        self.try_read_limit_with_offset(BYTE_CHANNEL_READ_CHUNK_BYTES)
     }
 
     /// Reads at most `limit` bytes while keeping the unconsumed tail in the

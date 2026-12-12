@@ -105,8 +105,8 @@ pub(crate) async fn write_sockaddr_ll<M: UserMemory>(
 }
 
 /// Handles `bind()` on an `AF_PACKET` socket.
-pub(crate) async fn bind<N: SocketNetwork, M: UserMemory, Net: Network<N>>(
-    sock: &Socket<N>,
+pub(crate) async fn bind<N: SocketNetwork, F: Clone, D: Clone, M: UserMemory, Net: Network<N>>(
+    sock: &Socket<N, F, D>,
     addr: u64,
     addrlen: u32,
     memory: &M,
@@ -133,8 +133,14 @@ pub(crate) async fn bind<N: SocketNetwork, M: UserMemory, Net: Network<N>>(
 }
 
 /// Handles `getsockname()` on an `AF_PACKET` socket.
-pub(crate) async fn getsockname<N: SocketNetwork, M: UserMemory, Net: Network<N>>(
-    sock: &Socket<N>,
+pub(crate) async fn getsockname<
+    N: SocketNetwork,
+    F: Clone,
+    D: Clone,
+    M: UserMemory,
+    Net: Network<N>,
+>(
+    sock: &Socket<N, F, D>,
     addr: u64,
     addrlen_ptr: u64,
     memory: &mut M,
@@ -173,8 +179,8 @@ pub(crate) async fn getsockname<N: SocketNetwork, M: UserMemory, Net: Network<N>
 
 /// Sends a raw Ethernet frame (`SOCK_RAW`) or L3 packet (`SOCK_DGRAM`, synthesizing
 /// the Ethernet header from `dest` and the interface MAC).
-pub(crate) async fn send<N: SocketNetwork, Net: Network<N>>(
-    sock: &Socket<N>,
+pub(crate) async fn send<N: SocketNetwork, F: Clone, D: Clone, Net: Network<N>>(
+    sock: &Socket<N, F, D>,
     data: &[u8],
     dest: Option<SockaddrLl>,
     net: &Net,
@@ -226,15 +232,15 @@ pub(crate) async fn send<N: SocketNetwork, Net: Network<N>>(
             let _ = net.packet_send(handle, resolved_ifindex, &frame).await?;
             Ok(data.len())
         }
-        SocketKind::Stream => Err(EINVAL),
+        SocketKind::Stream | SocketKind::SeqPacket => Err(EINVAL),
     }
 }
 
 /// Receives one frame on an `AF_PACKET` socket.
 ///
 /// Returns `(payload_bytes, reported_len, sender_sockaddr_ll)`.
-pub(crate) async fn recv<N: SocketNetwork, Net: Network<N>>(
-    sock: &Socket<N>,
+pub(crate) async fn recv<N: SocketNetwork, F: Clone, D: Clone, Net: Network<N>>(
+    sock: &Socket<N, F, D>,
     max_len: usize,
     flags: u32,
     timeout_nanos: u64,
@@ -307,8 +313,8 @@ pub(crate) async fn recv<N: SocketNetwork, Net: Network<N>>(
 }
 
 /// Non-destructive readiness of an `AF_PACKET` socket.
-pub(crate) async fn readiness<N: SocketNetwork, Net: Network<N>>(
-    sock: &Socket<N>,
+pub(crate) async fn readiness<N: SocketNetwork, F: Clone, D: Clone, Net: Network<N>>(
+    sock: &Socket<N, F, D>,
     net: &Net,
 ) -> Result<SocketReady, u64> {
     let handle = sock.packet_state().ok_or(EINVAL)?.handle.id();
