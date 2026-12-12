@@ -14,6 +14,16 @@ pub(crate) use loom::sync::atomic::{
 #[cfg(not(loom))]
 pub(crate) use spin::Mutex as SpinMutex;
 
+// `triomphe::Arc::drop_inner` synchronizes via `atomic::fence(Acquire)`, which
+// LLVM ThreadSanitizer does not model (`rust-lang/rust#39608`), producing a
+// false-positive race on final deallocation. Under `--cfg tsan` use
+// `alloc::sync::Arc` (whose `Drop` uses a TSan-aware `Acquire` load) so TSan
+// verifies `ByteChannel` without suppressions.
+#[cfg(tsan)]
+pub(crate) use alloc::sync::Arc as ChannelArc;
+#[cfg(not(tsan))]
+pub(crate) use triomphe::Arc as ChannelArc;
+
 #[cfg(loom)]
 pub(crate) struct SpinMutex<T> {
     inner: loom::sync::Mutex<T>,
