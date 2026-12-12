@@ -8,6 +8,7 @@ publish = false
 arrayvec = { version = "0.7.9", default-features = false }
 bytes = { version = "1.12.2", default-features = false }
 fearless_simd = { version = "1.3.0", default-features = false, features = ["libm"] }
+helios-chunked-slab.workspace = true
 helios-hal.workspace = true
 heapless = { version = "0.9.4", default-features = false }
 num-integer = { version = "0.1.47", default-features = false }
