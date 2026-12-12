@@ -27,6 +27,8 @@
 //!   [`ContainerFilesystem`]'s mount vector without holding any lock across
 //!   async VFS I/O.
 
+#![cfg_attr(not(test), forbid(unsafe_code))]
+
 extern crate alloc;
 
 use alloc::borrow::ToOwned;
