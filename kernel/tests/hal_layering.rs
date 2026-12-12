@@ -134,6 +134,7 @@ const PACKAGE_LAYERS: &[(&str, Layer)] = &[
     ("helios-surface-test", Layer::UserSpace),
     ("helios-sysctl", Layer::UserSpace),
     ("helios-vmm-program", Layer::UserSpace),
+    ("helios-wayland-bridge", Layer::UserSpace),
     ("helios-webgpu-provider", Layer::UserSpace),
     // Host tools
     ("helios-inspector", Layer::HostTools),
