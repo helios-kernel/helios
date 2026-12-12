@@ -1,0 +1,149 @@
+name: chromium-smoke
+
+# Opt-in end-to-end headless Chromium smoke check on Helios x86-64 KVM.
+# Dispatched manually (`workflow_dispatch`) so normal PR CI stays within its
+# 15-minute review budget.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or SHA to test (empty = the dispatching ref)
+        type: string
+        default: ""
+      format:
+        description: Rootfs image format (erofs or btrfs)
+        type: choice
+        default: erofs
+        options:
+          - erofs
+          - btrfs
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  chromium-smoke-x86-64:
+    name: chromium-smoke (x86-64 kvm ${{ inputs.format }})
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+    env:
+      HELIOS_PREBUILT_WASM: ${{ github.workspace }}/helios/target/wasm-programs
+      HELIOS_LIMINE_SHARE: ${{ github.workspace }}/limine
+      HELIOS_LIMINE_BIN: ${{ github.workspace }}/limine/limine
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: helios
+          ref: ${{ inputs.ref || github.ref }}
+      - uses: ./helios/.github/actions/ci-root-key
+        with:
+          key: ${{ secrets.HELIOS_CI_ROOT_KEY }}
+      - name: Install host dependencies
+        uses: ./helios/.github/actions/install-apt-packages
+        with:
+          packages: >-
+            libudev-dev just cmake ninja-build erofs-utils btrfs-progs
+            qemu-system-x86 ovmf fontconfig libnss3 libnspr4 ca-certificates
+      - name: Enable KVM device access
+        run: |
+          qemu-system-x86_64 --version
+          sudo chmod 666 /dev/kvm
+          ls -la /dev/kvm
+      - name: Ensure headless Chrome/Chromium binary is available
+        id: chrome
+        shell: bash
+        run: |
+          set -euo pipefail
+          for cand in /opt/google/chrome/chrome /usr/bin/google-chrome /usr/bin/chromium /usr/bin/chromium-browser; do
+            if [[ -x "$cand" ]]; then
+              echo "chrome_bin=$cand" >> "$GITHUB_OUTPUT"
+              echo "Found preinstalled browser: $cand"
+              exit 0
+            fi
+          done
+          # Fall back to downloading Google Chrome for Testing if no system browser is installed.
+          cft_dir="$RUNNER_TEMP/chrome-for-testing"
+          mkdir -p "$cft_dir"
+          cft_url="$(python3 - <<'PY'
+          import json, urllib.request
+          data = json.load(urllib.request.urlopen(
+              "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json",
+              timeout=30,
+          ))
+          for entry in data["channels"]["Stable"]["downloads"]["chrome"]:
+              if entry["platform"] == "linux64":
+                  print(entry["url"])
+                  break
+          PY
+          )"
+          curl --fail --silent --show-error --location --output "$cft_dir/chrome.zip" "$cft_url"
+          unzip -q "$cft_dir/chrome.zip" -d "$cft_dir"
+          echo "chrome_bin=$cft_dir/chrome-linux64/chrome" >> "$GITHUB_OUTPUT"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-tools
+      - name: Stage Limine bootloader share
+        run: |
+          curl --fail --silent --show-error --location \
+            --output "$RUNNER_TEMP/limine-binary.tar.gz" \
+            https://github.com/limine-bootloader/limine/releases/download/v12.9.6/limine-binary.tar.gz
+          echo "b38aabb042b0c0f9f562b7741be3c1204838d7bbacfa78bb411c674bd5b984ee  $RUNNER_TEMP/limine-binary.tar.gz" \
+            | sha256sum --check -
+          mkdir -p "$GITHUB_WORKSPACE/limine"
+          tar -xzf "$RUNNER_TEMP/limine-binary.tar.gz" --strip-components=1 \
+            -C "$GITHUB_WORKSPACE/limine"
+          make -C "$GITHUB_WORKSPACE/limine"
+      - name: Build helios-cli and helios-inspector
+        working-directory: helios
+        run: |
+          cargo build --locked -p helios-cli
+          cargo build --locked --release -p helios-inspector
+          echo "HELIOS_CLI_BIN=$PWD/target/debug/helios-cli" >> "$GITHUB_ENV"
+      - name: Fetch kernel PGO profile
+        working-directory: helios
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: '"$HELIOS_CLI_BIN" profile-fetch'
+      - name: Build release guest wasm components
+        working-directory: helios
+        run: |
+          "$HELIOS_CLI_BIN" wasm-build \
+            --out-dir "$GITHUB_WORKSPACE/helios/target/wasm-programs" \
+            --profile release \
+            --cargo cargo \
+            --program init \
+            --program inspector-host \
+            --program inspector-tls \
+            --program inspector-worker
+      - name: Run headless Chromium smoke under Helios x86-64 KVM
+        working-directory: helios
+        run: |
+          set -euo pipefail
+          runtime="$GITHUB_WORKSPACE/chromium-runtime"
+          bash linux/tests/check-chromium-headless.sh \
+            --chrome "${{ steps.chrome.outputs.chrome_bin }}" \
+            --format "${{ inputs.format }}" \
+            --inspector ./target/release/helios \
+            --runtime-dir "$runtime" \
+            --keep-runtime-dir
+      - name: Upload Chromium smoke runtime logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: chromium-smoke-runtime-${{ inputs.format }}
+          path: |
+            chromium-runtime/*.log
+            chromium-runtime/dom.html
+          if-no-files-found: warn
+          retention-days: 7
