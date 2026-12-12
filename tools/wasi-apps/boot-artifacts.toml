@@ -217,7 +217,7 @@ source_url = "tools/wasi-apps/wasix-tests"
 # Wasm SIMD lowers to SSE4.1+ on x86-64, which the kernel's native
 # feature probe verifies at runtime; riscv64gc stays excluded until the
 # target provides the vector extension.
-targets = ["aarch64-unknown-none", "x86_64-unknown-none"]
+targets = ["aarch64-unknown-none", "x86_64-helios-none"]
 bootfs_path = "bin/simd-lanes"
 source = "artifacts/wasix/simd-lanes/simd-lanes.wasm"
 

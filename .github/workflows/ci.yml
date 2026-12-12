@@ -2645,7 +2645,7 @@ jobs:
             grep -Fqx ok "$runtime/shell.out"
           }
           boot retention-1 --boot-program dash --boot-program inspector-host --boot-program inspector-tls --boot-program inspector-worker --no-compiler-plugin
-          cp target/kernel-prebuild/x86_64-unknown-none/profile-use/helios-bootfs \
+          cp target/kernel-prebuild/x86_64-helios-none/profile-use/helios-bootfs \
             "$GITHUB_WORKSPACE/smoke-runtime-measured/helios-bootfs.retained"
           first="$("$check" settled "$GITHUB_WORKSPACE/smoke-runtime-measured/retention-1/debug-serial.log" provisioned-and-sealed empty)"
           boot retention-2 --bootfs "$GITHUB_WORKSPACE/smoke-runtime-measured/helios-bootfs.retained" \
@@ -2736,7 +2736,7 @@ jobs:
           test -n "$e1"
 
           bootfs_saved="$hib_dir/helios-bootfs.saved"
-          cp target/kernel-prebuild/x86_64-unknown-none/profile-use/helios-bootfs "$bootfs_saved"
+          cp target/kernel-prebuild/x86_64-helios-none/profile-use/helios-bootfs "$bootfs_saved"
 
           # Clone hibernate disk + TPM state BEFORE resuming (resuming invalidates the header).
           cp "$hib_dir/hibernate.img" "$tampered_dir/hibernate.img"
@@ -3872,16 +3872,16 @@ jobs:
           "$HELIOS_CLI_BIN" artifact-stage \
             --kind kernel --arch x86-64 --profile release \
             --out-dir "$RUNNER_TEMP/stage-kernel-x86-64" \
-            --kernel target/x86_64-unknown-none/profile-use/helios-kernel \
-            --root-public-key target/kernel-prebuild/x86_64-unknown-none/profile-use/helios-root-public.key
+            --kernel target/x86_64-helios-none/profile-use/helios-kernel \
+            --root-public-key target/kernel-prebuild/x86_64-helios-none/profile-use/helios-root-public.key
           "$HELIOS_CLI_BIN" artifact-stage \
             --kind image --arch x86-64 --profile release \
             --out-dir "$RUNNER_TEMP/stage-image-x86-64" \
-            --kernel target/x86_64-unknown-none/profile-use/helios-kernel \
-            --root-public-key target/kernel-prebuild/x86_64-unknown-none/profile-use/helios-root-public.key \
-            --bootfs target/kernel-prebuild/x86_64-unknown-none/profile-use/helios-bootfs \
-            --compiler-plugin target/kernel-prebuild/x86_64-unknown-none/profile-use/compiler_plugin.wasm \
-            --inspector-client-key target/kernel-prebuild/x86_64-unknown-none/profile-use/helios-inspector-client-secret.key \
+            --kernel target/x86_64-helios-none/profile-use/helios-kernel \
+            --root-public-key target/kernel-prebuild/x86_64-helios-none/profile-use/helios-root-public.key \
+            --bootfs target/kernel-prebuild/x86_64-helios-none/profile-use/helios-bootfs \
+            --compiler-plugin target/kernel-prebuild/x86_64-helios-none/profile-use/compiler_plugin.wasm \
+            --inspector-client-key target/kernel-prebuild/x86_64-helios-none/profile-use/helios-inspector-client-secret.key \
             --build-uefi-image
       - name: Upload the prebuilt kernel
         if: always() && steps.stage-prebuilt.outcome == 'success'
@@ -4091,24 +4091,24 @@ jobs:
         if: >-
           always() && !cancelled() &&
           !contains(fromJSON(needs.changes.outputs.lanes), 'smoke-x86-64') &&
-          hashFiles('helios/target/x86_64-unknown-none/profile-use/helios-kernel') != '' &&
-          hashFiles('helios/target/kernel-prebuild/x86_64-unknown-none/profile-use/helios-bootfs') != ''
+          hashFiles('helios/target/x86_64-helios-none/profile-use/helios-kernel') != '' &&
+          hashFiles('helios/target/kernel-prebuild/x86_64-helios-none/profile-use/helios-bootfs') != ''
         working-directory: helios
         run: |
           set -euo pipefail
           "$HELIOS_CLI_BIN" artifact-stage \
             --kind kernel --arch x86-64 --profile release \
             --out-dir "$RUNNER_TEMP/stage-kernel-x86-64-cpu" \
-            --kernel target/x86_64-unknown-none/profile-use/helios-kernel \
-            --root-public-key target/kernel-prebuild/x86_64-unknown-none/profile-use/helios-root-public.key
+            --kernel target/x86_64-helios-none/profile-use/helios-kernel \
+            --root-public-key target/kernel-prebuild/x86_64-helios-none/profile-use/helios-root-public.key
           "$HELIOS_CLI_BIN" artifact-stage \
             --kind image --arch x86-64 --profile release \
             --program cpu --program inspector-host --program inspector-tls --program inspector-worker --program init --program nu \
             --out-dir "$RUNNER_TEMP/stage-image-x86-64-cpu" \
-            --kernel target/x86_64-unknown-none/profile-use/helios-kernel \
-            --root-public-key target/kernel-prebuild/x86_64-unknown-none/profile-use/helios-root-public.key \
-            --bootfs target/kernel-prebuild/x86_64-unknown-none/profile-use/helios-bootfs \
-            --inspector-client-key target/kernel-prebuild/x86_64-unknown-none/profile-use/helios-inspector-client-secret.key \
+            --kernel target/x86_64-helios-none/profile-use/helios-kernel \
+            --root-public-key target/kernel-prebuild/x86_64-helios-none/profile-use/helios-root-public.key \
+            --bootfs target/kernel-prebuild/x86_64-helios-none/profile-use/helios-bootfs \
+            --inspector-client-key target/kernel-prebuild/x86_64-helios-none/profile-use/helios-inspector-client-secret.key \
             --build-uefi-image
       - name: Upload the prebuilt kernel
         if: always() && steps.stage-prebuilt.outcome == 'success'
@@ -4385,24 +4385,24 @@ jobs:
         id: stage-prebuilt
         if: >-
           always() && !cancelled() &&
-          hashFiles('helios/target/x86_64-unknown-none/debug/helios-kernel') != '' &&
-          hashFiles('helios/target/kernel-prebuild/x86_64-unknown-none/debug/helios-bootfs') != ''
+          hashFiles('helios/target/x86_64-helios-none/debug/helios-kernel') != '' &&
+          hashFiles('helios/target/kernel-prebuild/x86_64-helios-none/debug/helios-bootfs') != ''
         working-directory: helios
         run: |
           set -euo pipefail
           "$HELIOS_CLI_BIN" artifact-stage \
             --kind kernel --arch x86-64 --profile debug \
             --out-dir "$RUNNER_TEMP/stage-kernel-x86-64-debug" \
-            --kernel target/x86_64-unknown-none/debug/helios-kernel \
-            --root-public-key target/kernel-prebuild/x86_64-unknown-none/debug/helios-root-public.key
+            --kernel target/x86_64-helios-none/debug/helios-kernel \
+            --root-public-key target/kernel-prebuild/x86_64-helios-none/debug/helios-root-public.key
           "$HELIOS_CLI_BIN" artifact-stage \
             --kind image --arch x86-64 --profile debug \
             --program compositor --program inspector-host --program inspector-tls --program inspector-worker --program init --program nu --program pride-flag \
             --out-dir "$RUNNER_TEMP/stage-image-x86-64-debug" \
-            --kernel target/x86_64-unknown-none/debug/helios-kernel \
-            --root-public-key target/kernel-prebuild/x86_64-unknown-none/debug/helios-root-public.key \
-            --bootfs target/kernel-prebuild/x86_64-unknown-none/debug/helios-bootfs \
-            --inspector-client-key target/kernel-prebuild/x86_64-unknown-none/debug/helios-inspector-client-secret.key \
+            --kernel target/x86_64-helios-none/debug/helios-kernel \
+            --root-public-key target/kernel-prebuild/x86_64-helios-none/debug/helios-root-public.key \
+            --bootfs target/kernel-prebuild/x86_64-helios-none/debug/helios-bootfs \
+            --inspector-client-key target/kernel-prebuild/x86_64-helios-none/debug/helios-inspector-client-secret.key \
             --build-uefi-image
       - name: Upload the prebuilt debug kernel
         if: always() && steps.stage-prebuilt.outcome == 'success'
@@ -4891,7 +4891,7 @@ jobs:
         include:
           - arch: x86_64
             vm_arch: x86-64
-            target: x86_64-unknown-none
+            target: x86_64-helios-none
             profile_dir: profile-use
             cli_job: helios-cli (debug X64)
     steps: &linux-syscalls-image-steps
@@ -5022,8 +5022,12 @@ jobs:
           just kernel-keys "${out_dir}"
           pub_key="${out_dir}/helios-root-public.key"
           cargo_args=(build --profile "${PROFILE_DIR}")
+          target_arg="${TARGET}"
           if [[ "${ARCH}" == "aarch64" ]]; then
             cargo_args+=(-Zbuild-std=core,alloc)
+          elif [[ "${ARCH}" == "x86_64" ]]; then
+            cargo_args+=(-Zbuild-std=core,alloc -Zjson-target-spec)
+            target_arg="x86/x86_64-helios-none.json"
           fi
           cargo_args+=(
             --features linux
@@ -5036,7 +5040,7 @@ jobs:
               --config "target.\"${TARGET}\".rustflags=[\"-C\", \"profile-use=${profile_path}\", \"-C\", \"llvm-args=-pgo-warn-missing-function\", \"-C\", \"llvm-args=-disable-vp=true\"]"
             )
           fi
-          cargo_args+=(--target "${TARGET}" --bin helios-kernel)
+          cargo_args+=(--target "${target_arg}" --bin helios-kernel)
           HELIOS_KERNEL_ROOT_PUBLIC_KEY="${pub_key}" cargo "${cargo_args[@]}"
       - name: Wait for helios-cli
         uses: ./helios/.github/actions/wait-run-artifact

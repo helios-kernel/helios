@@ -24,17 +24,6 @@ pub fn build_target_engine_config(target: &str) -> Config {
     // All compilation happens inside the compiler-plugin user-mode
     // program, which owns its own Wasmtime instance and pins
     // `OptLevel::Speed` there.
-    #[cfg(all(
-        target_arch = "x86_64",
-        target_os = "none",
-        not(target_feature = "soft-float")
-    ))]
-    // SAFETY: Helios' custom x86 bare-metal target uses the hardware floating-point
-    // ABI, so Wasmtime's x86_64-unknown-none soft-float guard does not
-    // apply to this kernel build.
-    unsafe {
-        config.x86_float_abi_ok(true);
-    }
     // The engine has no compiler, so it cannot compare an artifact's signing
     // flags against its own. It requires the protection the target's
     // Cranelift producers emit through the artifact's version string instead,

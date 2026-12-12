@@ -10,7 +10,7 @@ use helios_artifact::IsaLevelError;
 use helios_compiler_abi::{CompileHint, CompilerStatus, OutputKind};
 use helios_compiler_host::{Compiled, CompilerHost, CompilerHostError, on_wasm_thread};
 
-const TARGET: &str = "x86_64-unknown-none";
+const TARGET: &str = "x86_64-helios-none";
 /// A level `TARGET` defines whose name carries `+` extras, which the request
 /// must carry whole.
 const ISA_LEVEL: &str = "x86-64-v4+vbmi+bitalg";

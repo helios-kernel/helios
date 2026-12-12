@@ -4660,7 +4660,7 @@ mod tests {
         artifact.requires_wasm_simd = true;
 
         assert!(artifact.supports_target("aarch64-unknown-none"));
-        assert!(artifact.supports_target("x86_64-unknown-none"));
+        assert!(artifact.supports_target("x86_64-helios-none"));
         assert!(artifact.supports_target("aarch64-apple-darwin"));
         assert!(!artifact.supports_target("riscv64gc-unknown-none-elf"));
 
@@ -4829,7 +4829,7 @@ mod tests {
                 "--out-dir",
                 "/tmp/out",
                 "--target",
-                "x86_64-unknown-none",
+                "x86_64-helios-none",
                 "--profile",
                 raw,
                 "--cargo",
@@ -4849,7 +4849,7 @@ mod tests {
                 "--out-dir",
                 "/tmp/out",
                 "--target",
-                "x86_64-unknown-none",
+                "x86_64-helios-none",
                 "--profile",
                 invalid,
                 "--cargo",

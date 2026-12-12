@@ -32,7 +32,7 @@ Evidence on this toolchain:
 
 - `lib/rustlib/aarch64-apple-darwin/lib/` ships
   `libprofiler_builtins-*.rlib`; `lib/rustlib/aarch64-unknown-none/lib/`
-  ships none, and the same holds for `x86_64-unknown-none` and
+  ships none, and the same holds for `x86_64-helios-none` and
   `riscv64gc-unknown-none-elf`. `-C profile-generate` on the kernel target
   therefore fails at link time for the missing runtime unless the crate is
   built with `-Zbuild-std`, and `build.rs` then needs a C toolchain that
@@ -97,7 +97,7 @@ debugger and collecting straight away:
 | Target | Instrumented functions | Counters | Raw profile |
 | --- | --- | --- | --- |
 | `aarch64-unknown-none` | 49,874 | 267,889 | 6,147,776 B |
-| `x86_64-unknown-none` | 43,065 | 246,687 | 5,580,768 B |
+| `x86_64-helios-none` | 43,065 | 246,687 | 5,580,768 B |
 | `riscv64gc-unknown-none-elf` | 41,675 | 246,376 | 5,403,776 B |
 
 The counters are a fixed cost on every instrumented boot — a little over
@@ -132,7 +132,7 @@ loader zero-fills. The fragments are added with an extra `-T` by the
 instrumented build alone, so a plain image is byte-for-byte what the base
 script produces.
 
-`x86_64-unknown-none` has no fragment and needs none: it links with
+`x86_64-helios-none` has no fragment and needs none: it links with
 LLD's own layout, which places the sections as ordinary orphans, keeps
 them under `--gc-sections` because their `__start_`/`__stop_` symbols are
 referenced (LLD's default `-z nostart-stop-gc`), and synthesises those
@@ -247,7 +247,7 @@ job's step log truncated itself and hid everything after the builds
 inheriting it: the `no profile data available for function` lines are
 counted per crate and written, verbatim, to
 `<kernel>.pgo-uncovered.txt` beside the image the build produced (so
-`target/x86_64-unknown-none/profile-use/helios-kernel.pgo-uncovered.txt` for
+`target/x86_64-helios-none/profile-use/helios-kernel.pgo-uncovered.txt` for
 the fetched-profile build, and the same name in the keyed directory of
 a named one, per the table below). Everything else — `Compiling`,
 `Finished`, other warnings, errors — reaches the log unchanged, and the
@@ -282,9 +282,9 @@ goes:
 
 | Build | Directory | Image |
 | --- | --- | --- |
-| `--release` on x86-64, reading the fetched profile | `target/x86_64-unknown-none/profile-use/` | `helios` |
-| `--release --without-kernel-profile`, the plain control | `target/x86_64-unknown-none/kernel-release/` | `helios` |
-| `--profile-use <file>` | `target/pgo-kernels/<digest of the profile>/x86_64-unknown-none/profile-use/` | `helios` |
+| `--release` on x86-64, reading the fetched profile | `target/x86_64-helios-none/profile-use/` | `helios` |
+| `--release --without-kernel-profile`, the plain control | `target/x86_64-helios-none/kernel-release/` | `helios` |
+| `--profile-use <file>` | `target/pgo-kernels/<digest of the profile>/x86_64-helios-none/profile-use/` | `helios` |
 
 The named build gets a `--target-dir` of its own, keyed by the SHA-256 of
 the profile it reads, because it is the same cargo profile as the release
@@ -397,8 +397,8 @@ That pairing is what "refresh at release time" has to be measured
 against. Both columns are `profile-use` builds of one commit and what
 varies between them is the profile: the release's counts against the
 counts this run collected. The candidate boots
-`target/pgo-kernels/<digest>/x86_64-unknown-none/profile-use/helios-kernel` and
-the baseline `target/x86_64-unknown-none/profile-use/helios-kernel`, per the
+`target/pgo-kernels/<digest>/x86_64-helios-none/profile-use/helios-kernel` and
+the baseline `target/x86_64-helios-none/profile-use/helios-kernel`, per the
 table above; before they had two directories the job built both into the
 second one and the identical-images guard refused the run (#327). A
 candidate that does not beat the baseline says the release's profile

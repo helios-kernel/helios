@@ -154,7 +154,7 @@ can be adopted.
 
 ## Per-target memory profile
 
-Every backend (`x86_64-unknown-none`, `aarch64-unknown-none`,
+Every backend (`x86_64-helios-none`, `aarch64-unknown-none`,
 `riscv64gc-unknown-none-elf`, and `hosted/`) uses one lazy-commit memory
 profile asserted at engine construction (`Cpu::has_lazy_commit_virtual_memory`):
 

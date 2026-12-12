@@ -453,7 +453,7 @@ mod tests {
 
     use super::*;
 
-    const X86: &str = "x86_64-unknown-none";
+    const X86: &str = "x86_64-helios-none";
     const AARCH64: &str = "aarch64-unknown-none";
     const RISCV: &str = "riscv64gc-unknown-none-elf";
 

@@ -192,7 +192,7 @@ mod tests {
             Report::NotEnabledRuntimeCodeSigned
         );
         assert_eq!(
-            ReturnAddressCoverage::of(&cpu, "x86_64-unknown-none").report(),
+            ReturnAddressCoverage::of(&cpu, "x86_64-helios-none").report(),
             Report::NotEnabled
         );
     }

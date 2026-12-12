@@ -16,7 +16,7 @@ use cranelift_codegen::settings::Configurable;
 use cranelift_codegen::{Context, isa, settings};
 use helios_artifact::cwasm_target_isa_levels;
 
-const X86_TARGET: &str = "x86_64-unknown-none";
+const X86_TARGET: &str = "x86_64-helios-none";
 const LOWERINGS: &str = include_str!("data/avx512-lowerings.clif");
 
 /// Compiles every function of `avx512-lowerings.clif` with every flag of the

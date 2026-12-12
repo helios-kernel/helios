@@ -565,7 +565,7 @@ mod tests {
 
     /// One target of each architecture Helios defines levels for.
     const TARGETS: [&str; 3] = [
-        "x86_64-unknown-none",
+        "x86_64-helios-none",
         "aarch64-unknown-none",
         "riscv64gc-unknown-none-elf",
     ];
@@ -606,7 +606,7 @@ mod tests {
 
     #[test]
     fn targets_without_signing_record_no_protection() {
-        for triple in ["x86_64-unknown-none", "riscv64gc-unknown-none-elf"] {
+        for triple in ["x86_64-helios-none", "riscv64gc-unknown-none-elf"] {
             for target in every_level(triple) {
                 let artifact =
                     precompile_artifact(MINIMAL_MODULE, &target, AotCompileHint::Performance)

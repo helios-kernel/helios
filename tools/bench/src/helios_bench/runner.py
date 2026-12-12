@@ -74,7 +74,7 @@ from helios_bench.workloads import load_workloads, select_workloads
 GAP_BENCH = WASI_APPS_ROOT / "linux-gap-bench.py"
 NATIVE_ARTIFACTS = REPO_ROOT / "artifacts" / "bench-native"
 BOOT_ARTIFACTS = WASI_APPS_ROOT / "boot-artifacts.toml"
-CARGO_TARGETS = {"aarch64": "aarch64-unknown-none", "x86-64": "x86_64-unknown-none"}
+CARGO_TARGETS = {"aarch64": "aarch64-unknown-none", "x86-64": "x86_64-helios-none"}
 # What `helios-cli kernel-prebuild` names the compiler plugin's core module
 # beside the `compiler_plugin.cwasm` it precompiles from it.
 COMPILER_PLUGIN_WASM = "compiler_plugin.wasm"

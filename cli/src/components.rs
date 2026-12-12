@@ -862,7 +862,7 @@ nonexistent_flag = 42
 
         let manifest = ThreePartImageManifest {
             schema_version: THREE_PART_MANIFEST_SCHEMA_VERSION,
-            target: "x86_64-unknown-none".to_owned(),
+            target: "x86_64-helios-none".to_owned(),
             profile: "release".to_owned(),
             dynamic_components: false,
             root_public_key: "helios-root-public.key".to_owned(),

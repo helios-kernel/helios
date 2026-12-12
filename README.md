@@ -44,7 +44,7 @@ backend crates.
   network interfaces, and inspector sessions; derived handles can only narrow
   rights, never widen them.
 - **Four backends.**
-  - `helios-x86` — x86-64 (`x86_64-unknown-none`), Limine UEFI boot, x2APIC +
+  - `helios-x86` — x86-64 (`x86_64-helios-none`), Limine UEFI boot, x2APIC +
     TSC timers, ACPI, TPM 2.0, `virtio-pci` (net, blk, rng, 9p, balloon, gpu,
     input, snd, vsock, console, iommu), PCI device grants, VT-x (`x86-vmm`).
   - `helios-aarch64` — ARM64 (`aarch64-unknown-none`), Limine UEFI boot, GIC,
@@ -122,7 +122,7 @@ Helios uses Rust edition 2024 and the nightly toolchain pinned in
 just check-host
 
 # Bare-metal kernel backends
-just check-target x86_64-unknown-none helios-x86
+just check-target x86_64-helios-none helios-x86
 just check-target aarch64-unknown-none helios-aarch64
 just check-target riscv64gc-unknown-none-elf helios-riscv
 

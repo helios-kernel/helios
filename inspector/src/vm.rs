@@ -1080,21 +1080,22 @@ impl VmArch {
         }
     }
 
-    /// The cargo arguments that rebuild the standard crates this
-    /// architecture's kernel is compiled against, or none when the
-    /// precompiled ones are used.
+    /// The cargo arguments that rebuild the standard crates (and enable a
+    /// custom target spec) this architecture's kernel is compiled against, or
+    /// none when the precompiled ones are used.
     ///
     /// The aarch64 kernel is compiled with `-Zbranch-protection=pac-ret`
     /// (`.cargo/config.toml`), which rustc treats as a target modifier: it
     /// refuses to link a crate built with the flag against a `core`,
     /// `alloc` or `compiler_builtins` built without it, and the sysroot
-    /// ships only the latter. Every kernel build for the architecture
-    /// passes these, so the Justfile's `build_std_flag` is the same
-    /// argument.
+    /// ships only the latter. The x86-64 kernel uses the custom hard-float
+    /// legacy-SSE2 target spec `x86/x86_64-helios-none.json`, which likewise
+    /// has no precompiled sysroot and requires `-Zjson-target-spec`.
     fn build_std_arguments(self) -> &'static [&'static str] {
         match self {
             Self::Aarch64 => &["-Zbuild-std=core,alloc"],
-            Self::Riscv64 | Self::X86_64 => &[],
+            Self::X86_64 => &["-Zbuild-std=core,alloc", "-Zjson-target-spec"],
+            Self::Riscv64 => &[],
         }
     }
 }
@@ -1449,6 +1450,9 @@ struct VmProfile {
     arch: VmArch,
     qemu_bin: &'static str,
     cargo_target: &'static str,
+    /// Path (relative to the workspace root) to a custom target spec JSON
+    /// passed to `cargo --target`, or `None` for a built-in target triple.
+    target_spec: Option<&'static str>,
     machine: &'static str,
     kernel_artifact_name: &'static str,
     default_smp: u16,
@@ -1492,7 +1496,7 @@ struct VmProfile {
     /// Linker script fragment that places this target's LLVM
     /// instrumentation sections, for `--profile-generate` builds.
     ///
-    /// `x86_64-unknown-none` has none: it links with LLD's own layout,
+    /// `x86_64-helios-none` has none: it links with LLD's own layout,
     /// which places the `__llvm_prf_*` sections as ordinary orphans, keeps
     /// them under `--gc-sections` because their `__start_`/`__stop_`
     /// symbols are referenced, and synthesises those symbols itself. The
@@ -1512,6 +1516,15 @@ struct VmProfile {
 }
 
 impl VmProfile {
+    /// The `--target` argument passed to `cargo`: the custom target spec JSON
+    /// path when this profile defines one, otherwise the built-in triple.
+    const fn cargo_target_argument(&self) -> &'static str {
+        match self.target_spec {
+            Some(spec) => spec,
+            None => self.cargo_target,
+        }
+    }
+
     /// Promotes every memory-mapped virtio device in this profile onto the
     /// PCI bus when `--iommu` is enabled.
     ///
@@ -1587,6 +1600,7 @@ const AARCH64_VIRT_HVF_PROFILE: VmProfile = VmProfile {
     arch: VmArch::Aarch64,
     qemu_bin: DEFAULT_AARCH64_QEMU_BIN,
     cargo_target: "aarch64-unknown-none",
+    target_spec: None,
     machine: AARCH64_VIRT_MACHINE,
     kernel_artifact_name: "helios-kernel",
     default_smp: DEFAULT_AARCH64_SMP,
@@ -1621,6 +1635,7 @@ const AARCH64_VIRT_TCG_PROFILE: VmProfile = VmProfile {
     arch: VmArch::Aarch64,
     qemu_bin: DEFAULT_AARCH64_QEMU_BIN,
     cargo_target: "aarch64-unknown-none",
+    target_spec: None,
     machine: AARCH64_VIRT_MACHINE,
     kernel_artifact_name: "helios-kernel",
     default_smp: DEFAULT_AARCH64_SMP,
@@ -1654,6 +1669,7 @@ const RISCV64_VM_PROFILE: VmProfile = VmProfile {
     arch: VmArch::Riscv64,
     qemu_bin: DEFAULT_RISCV_QEMU_BIN,
     cargo_target: "riscv64gc-unknown-none-elf",
+    target_spec: None,
     machine: "virt,acpi=off",
     kernel_artifact_name: "helios-kernel",
     default_smp: DEFAULT_RISCV_SMP,
@@ -1686,7 +1702,8 @@ const RISCV64_VM_PROFILE: VmProfile = VmProfile {
 const X86_64_VM_PROFILE: VmProfile = VmProfile {
     arch: VmArch::X86_64,
     qemu_bin: DEFAULT_X86_QEMU_BIN,
-    cargo_target: "x86_64-unknown-none",
+    cargo_target: "x86_64-helios-none",
+    target_spec: Some("x86/x86_64-helios-none.json"),
     machine: "q35",
     kernel_artifact_name: "helios-kernel",
     default_smp: DEFAULT_X86_SMP,
@@ -4817,7 +4834,7 @@ fn build_vm(command: &KernelBuildSpec) -> Result<(), VmBuildError> {
     let mut kernel_build = kernel_build_command(&repo_root, command);
     export_trusted_root_public_key(&mut kernel_build, command)?
         .arg("--target")
-        .arg(command.profile.cargo_target)
+        .arg(command.profile.cargo_target_argument())
         .arg("--bin")
         .arg(command.profile.kernel_artifact_name);
     let kernel = command.kernel_path()?;
@@ -4830,7 +4847,7 @@ fn build_vm(command: &KernelBuildSpec) -> Result<(), VmBuildError> {
         profile: command.profile_use.as_ref().map(KernelProfileUse::path),
         public_key: kernel_prebuild_dir(command)?.join(ROOT_PUBLIC_FILE),
         image: kernel.clone(),
-        target: command.profile.cargo_target,
+        target: command.profile.cargo_target_argument(),
         target_dir: command.target_dir(&repo_root).path().to_path_buf(),
     })?;
     let restored = match &cache {
@@ -11210,7 +11227,7 @@ mod tests {
         let flags = kernel_debuginfo_rustflags(&X86_64_VM_PROFILE);
         assert_eq!(
             flags,
-            "target.\"x86_64-unknown-none\".rustflags=\
+            "target.\"x86_64-helios-none\".rustflags=\
              [\"-C\", \"debuginfo=limited\", \"-C\", \"strip=none\"]"
         );
         let build = |kind| KernelBuildSpec {
@@ -11251,17 +11268,21 @@ mod tests {
         }
     }
 
-    /// The aarch64 kernel's `-Zbranch-protection` forbids the precompiled
-    /// `core`, `alloc` and `compiler_builtins`, so every aarch64 kernel
-    /// build rebuilds them and no other architecture's does.
+    /// The aarch64 kernel's `-Zbranch-protection` and the x86-64 kernel's
+    /// custom target spec both forbid the precompiled `core`, `alloc` and
+    /// `compiler_builtins`, so those builds rebuild them while riscv64 uses
+    /// the sysroot.
     #[test]
-    fn only_the_aarch64_kernel_rebuilds_the_standard_crates() {
+    fn only_aarch64_and_x86_64_kernels_rebuild_the_standard_crates() {
         assert_eq!(
             VmArch::Aarch64.build_std_arguments(),
             ["-Zbuild-std=core,alloc"]
         );
         assert!(VmArch::Riscv64.build_std_arguments().is_empty());
-        assert!(VmArch::X86_64.build_std_arguments().is_empty());
+        assert_eq!(
+            VmArch::X86_64.build_std_arguments(),
+            ["-Zbuild-std=core,alloc", "-Zjson-target-spec"]
+        );
 
         let root = Path::new("/checkout");
         for arch in [VmArch::Aarch64, VmArch::Riscv64, VmArch::X86_64] {
@@ -11291,7 +11312,12 @@ mod tests {
                 let arguments = cargo_arguments(&kernel_build_command(root, &build));
                 assert_eq!(
                     arguments.contains(&"-Zbuild-std=core,alloc".to_owned()),
-                    arch == VmArch::Aarch64,
+                    matches!(arch, VmArch::Aarch64 | VmArch::X86_64),
+                    "{arch:?} {kind:?}: {arguments:?}"
+                );
+                assert_eq!(
+                    arguments.contains(&"-Zjson-target-spec".to_owned()),
+                    arch == VmArch::X86_64,
                     "{arch:?} {kind:?}: {arguments:?}"
                 );
             }
@@ -11480,7 +11506,7 @@ mod tests {
         let profile = pinned_profile(directory.path());
         let flags = profile_use_rustflags(&X86_64_VM_PROFILE, &profile);
         assert!(
-            flags.starts_with("target.\"x86_64-unknown-none\".rustflags="),
+            flags.starts_with("target.\"x86_64-helios-none\".rustflags="),
             "{flags}"
         );
         assert!(
@@ -13334,7 +13360,7 @@ mod tests {
         let status = cargo
             .current_dir(repo_root()?)
             .arg("--target")
-            .arg(profile.cargo_target)
+            .arg(profile.cargo_target_argument())
             .arg("--bin")
             .arg(profile.kernel_artifact_name)
             .envs(envs.iter().copied())
