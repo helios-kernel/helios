@@ -394,8 +394,15 @@ impl UserMemoryPool {
     /// block's contents are unspecified: memory the pool showed to a
     /// free-page consumer may have been discarded, and a lender zeroes
     /// what it hands on.
+    #[cfg(test)]
     pub(crate) fn lend_chunk(&self, bytes: usize) -> Option<(usize, usize)> {
         self.lend_chunk_in(bytes, bytes)
+    }
+
+    /// Lends one power-of-two buddy block of `bytes`, preserving the backing
+    /// allocation's pointer provenance for [`UserPoolChunks`].
+    pub(crate) fn lend_chunk_ptr(&self, bytes: usize) -> Option<(NonNull<u8>, usize)> {
+        self.lend_chunk_ptr_in(bytes, bytes)
     }
 
     /// Lends one power-of-two buddy block of at least `min_bytes` and at
@@ -412,6 +419,16 @@ impl UserMemoryPool {
         min_bytes: usize,
         preferred_bytes: usize,
     ) -> Option<(usize, usize)> {
+        let (ptr, size) = self.lend_chunk_ptr_in(min_bytes, preferred_bytes)?;
+        let start = ptr.addr().get();
+        Some((start, start + size))
+    }
+
+    fn lend_chunk_ptr_in(
+        &self,
+        min_bytes: usize,
+        preferred_bytes: usize,
+    ) -> Option<(NonNull<u8>, usize)> {
         debug_assert!(
             min_bytes.is_power_of_two(),
             "minimum lend must be a power of two"
@@ -477,15 +494,15 @@ impl UserMemoryPool {
         None
     }
 
-    fn finish_lend(pool: &NodePool, ptr: NonNull<u8>, size: usize) -> (usize, usize) {
+    fn finish_lend(pool: &NodePool, ptr: NonNull<u8>, size: usize) -> (NonNull<u8>, usize) {
         // While lent, the memory must stop counting towards the
         // frame-slab capacity the node sizes from its own total.
         pool.total_bytes.fetch_sub(size, Ordering::Release);
-        let start = ptr.as_ptr() as usize;
+        let start = ptr.addr().get();
         // Lent memory leaves the pool; clear any reported marks without
         // zeroing so `reported_frames` counts only frames the pool owns.
         let _ = pool.reported.take_bytes(start, size);
-        (start, start + size)
+        (ptr, size)
     }
 
     /// Takes back a block [`Self::lend_chunk`] lent, as the pool's free
@@ -1199,10 +1216,14 @@ impl UserPoolChunks {
     }
 }
 
-impl ChunkSource for UserPoolChunks {
+// SAFETY: `UserMemoryPool::lend_chunk_ptr` hands out disjoint, power-of-two
+// aligned, initialized buddy blocks inside `self.0.span()` with full backing
+// provenance, never re-lending a block until `take_back` returns it to the
+// buddy pool.
+unsafe impl ChunkSource for UserPoolChunks {
     fn lend(&self, bytes: usize) -> Option<LentChunk> {
-        let (start, end) = self.0.lend_chunk(bytes)?;
-        Some(LentChunk::new(start, end - start))
+        let (ptr, size) = self.0.lend_chunk_ptr(bytes)?;
+        Some(LentChunk::new(ptr, size))
     }
 
     fn take_back(&self, chunk: LentChunk) {

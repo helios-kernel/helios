@@ -70,6 +70,7 @@ const PACKAGE_LAYERS: &[(&str, Layer)] = &[
     ("helios-firmware", Layer::DeviceAndProtocolLibraries),
     ("helios-btrfs", Layer::DeviceAndProtocolLibraries),
     ("helios-sync", Layer::DeviceAndProtocolLibraries),
+    ("helios-dma", Layer::DeviceAndProtocolLibraries),
     // Compatibility layers
     ("helios-unix", Layer::CompatibilityLayers),
     ("helios-linux", Layer::CompatibilityLayers),
@@ -310,10 +311,11 @@ fn workspace_dependencies_respect_layering() {
                 Layer::DeviceAndProtocolLibraries => {
                     let allowed = dep_layer == Layer::HardwareContracts
                         || (package.name == "helios-virtio"
-                            && dependency.name == "helios-netstack");
+                            && dependency.name == "helios-netstack")
+                        || (package.name == "helios-dma" && dependency.name == "helios-sync");
                     if !allowed {
                         violations.push(format!(
-                            "device/protocol library may depend only on hal/ (and virtio/ on netstack/): {} -> {} ({})",
+                            "device/protocol library may depend only on hal/ (plus virtio/ on netstack/ and dma/ on sync/): {} -> {} ({})",
                             package.name,
                             dependency.name,
                             dep_layer.label()

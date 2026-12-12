@@ -145,7 +145,7 @@
   "test-libraries": {
     "command": "just test-libraries-core && just test-btrfs-mkfs",
     "rust-cache": true,
-    "surfaces": ["x86", "unix", "btrfs_src", "venus", "host_tools", "programs"]
+    "surfaces": ["x86", "unix", "dma", "btrfs_src", "venus", "host_tools", "programs"]
   },
   "miri-sync": {
     "command": "just miri-sync",
@@ -161,6 +161,16 @@
     "command": "just tsan-sync",
     "rust-cache": true,
     "surfaces": ["sync"]
+  },
+  "miri-dma": {
+    "command": "just miri-dma",
+    "rust-cache": true,
+    "surfaces": ["dma"]
+  },
+  "loom-dma": {
+    "command": "just loom-dma",
+    "rust-cache": true,
+    "surfaces": ["dma"]
   },
   "test-libraries-user": {
     "command": "just test-libraries-user",

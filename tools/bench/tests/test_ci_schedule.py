@@ -342,6 +342,23 @@ def test_sync_surface_selects_miri_sync_without_triggering_on_unrelated_crates(c
     assert "tsan-sync" not in kernel_lanes
 
 
+def test_dma_surface_selects_miri_and_loom_dma_without_triggering_on_unrelated_crates(ci_jobs, tmp_path):
+    dma_changed = changed_surfaces(ci_jobs, ["dma/src/lib.rs"])
+    assert "dma" in dma_changed
+    assert "kernel" in dma_changed
+    dma_lanes = json.loads(select_lanes(ci_jobs, tmp_path, dma_changed)["lanes"])
+    assert "miri-dma" in dma_lanes
+    assert "loom-dma" in dma_lanes
+    assert "test-libraries" in dma_lanes
+    assert "test-kernel" in dma_lanes
+
+    kernel_changed = changed_surfaces(ci_jobs, ["kernel/src/lib.rs"])
+    assert "dma" not in kernel_changed
+    kernel_lanes = json.loads(select_lanes(ci_jobs, tmp_path, kernel_changed)["lanes"])
+    assert "miri-dma" not in kernel_lanes
+    assert "loom-dma" not in kernel_lanes
+
+
 def test_helios_cli_producer_covers_every_selected_consumer_and_consumers_only_download(ci_jobs, tmp_path):
     assert ci_jobs["build-helios-cli-x64"]["runs-on"] == "ubuntu-24.04"
     assert ci_jobs["build-helios-cli-arm64"]["runs-on"] == "ubuntu-24.04-arm"

@@ -3329,6 +3329,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "helios-dma"
+version = "0.1.0"
+dependencies = [
+ "crossbeam-utils",
+ "futures-lite",
+ "helios-hal",
+ "helios-sync",
+ "loom",
+ "spin",
+ "tracing",
+]
+
+[[package]]
 name = "helios-firmware"
 version = "0.1.0"
 dependencies = [
@@ -3615,6 +3628,7 @@ dependencies = [
  "helios-artifact",
  "helios-btrfs",
  "helios-compiler-abi",
+ "helios-dma",
  "helios-hal",
  "helios-linux",
  "helios-netstack",

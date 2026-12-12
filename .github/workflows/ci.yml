@@ -102,6 +102,7 @@ jobs:
               - '!riscv/**'
               - '!x86/**'
               - '!kernel/**'
+              - '!dma/**'
               - '!virtio/**'
               - '!netstack/**'
               - '!linux/**'
@@ -143,6 +144,7 @@ jobs:
             kernel:
               - '!**/*.md'
               - 'kernel/**'
+              - 'dma/**'
               - 'virtio/**'
               - 'netstack/**'
             # The Linux process host and the libraries beneath it.
@@ -156,6 +158,11 @@ jobs:
               - '!**/*.md'
               - 'sync/**'
               - 'hal/src/critical_section.rs'
+            # `helios-dma` and the DMA HAL contract it implements.
+            dma:
+              - '!**/*.md'
+              - 'dma/**'
+              - 'hal/src/dma.rs'
             # The Btrfs library the kernel mounts; `btrfs` below is the
             # surface of its own test lanes.
             btrfs_src:

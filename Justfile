@@ -234,7 +234,7 @@ test-libraries-core:
     # library runs QEMU's own CPU hotplug AML from pinned tables.
     just venus-protocol-fetch
     just acpi-tables-fetch
-    cargo nextest run -p helios-sync -p helios-unix -p helios-linux \
+    cargo nextest run -p helios-sync -p helios-dma -p helios-unix -p helios-linux \
         --features helios-sync/runtime,helios-unix/runtime,helios-linux/runtime
     cargo nextest run -p helios-workspace-root
     # Batch the non-guest-world host library crates into one cargo invocation so
@@ -281,6 +281,29 @@ loom-sync:
     set -euo pipefail
     RUSTFLAGS="--cfg loom" cargo nextest run -p helios-sync --features runtime --test loom
 
+# Run `helios-dma` tests under Miri with both Stacked Borrows and Tree Borrows,
+# strict pointer provenance, and aggressive thread preemption.
+miri-dma:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if ! rustup component list --installed | grep -q '^miri'; then
+        rustup component add miri
+    fi
+    host_triple="$(rustc -vV | sed -n 's/^host: //p')"
+    runner_env="CARGO_TARGET_$(tr '[:lower:]-' '[:upper:]_' <<< "${host_triple}")_RUNNER"
+    cargo_miri="$(rustup which cargo-miri)"
+    export "${runner_env}=${cargo_miri} runner"
+    MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-preemption-rate=0.1" \
+        cargo miri test -p helios-dma
+    MIRIFLAGS="-Zmiri-tree-borrows -Zmiri-strict-provenance -Zmiri-preemption-rate=0.1" \
+        cargo miri test -p helios-dma
+
+# Run `helios-dma` weak-memory-order model checks under Loom.
+loom-dma:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    RUSTFLAGS="--cfg loom" cargo nextest run -p helios-dma --test loom
+
 # Run `helios-sync` unit, state-machine, and multi-thread stress tests under
 # ThreadSanitizer with an instrumented `std`.
 tsan-sync:
@@ -319,7 +342,7 @@ test-libraries-user:
         helios-ops helios-inspector-shell helios-inspector helios-nu \
         helios-profdata helios-cli helios-compiler-support helios-compiler-host \
         helios-compiler-plugin helios-branch-hints \
-        helios-sync helios-unix helios-linux helios-workspace-root \
+        helios-sync helios-dma helios-unix helios-linux helios-workspace-root \
         helios-firmware helios-tpm helios-inspector-protocol helios-wit-rpc \
         helios-wit-rpc-macro helios-btrfs helios-component-manager \
         helios-venus helios-venus-gen helios-oci helios-acpi \
