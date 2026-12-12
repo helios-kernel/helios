@@ -3162,6 +3162,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "helios-chunked-slab"
+version = "0.1.0"
+
+[[package]]
 name = "helios-cli"
 version = "0.1.0"
 dependencies = [
@@ -3632,6 +3636,7 @@ dependencies = [
  "helios-hal",
  "helios-linux",
  "helios-netstack",
+ "helios-paged-bytes",
  "helios-sync",
  "helios-unix",
  "helios-virtio",
@@ -3692,6 +3697,7 @@ dependencies = [
  "divan",
  "fearless_simd",
  "heapless",
+ "helios-chunked-slab",
  "helios-hal",
  "num-integer",
  "siphasher",
@@ -3816,6 +3822,15 @@ dependencies = [
  "zenwave",
  "zeroize",
  "zstd 0.14.5",
+]
+
+[[package]]
+name = "helios-paged-bytes"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "helios-hal",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

@@ -5,12 +5,12 @@ use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::fmt;
 use core::hash::Hasher;
-use core::mem::MaybeUninit;
 
 use arrayvec::ArrayVec;
 use bytes::{Bytes, BytesMut};
 use heapless::Deque;
 use heapless::binary_heap::{BinaryHeap, Min};
+use helios_chunked_slab::ChunkedSlab;
 use siphasher::sip::SipHasher24;
 
 use crate::address::lifetime_deadline;
@@ -1689,17 +1689,12 @@ pub enum OutboundBatchStatus {
     },
 }
 
-/// One heap-allocated chunk of TCP socket slots. Slots stay
-/// uninitialised until the slab hands one out.
-type TcpSocketSlabChunk<C> = Box<[MaybeUninit<TcpSocket<C>>]>;
-
+#[derive(Clone)]
 struct TcpSocketSlab<C>
 where
     C: CongestionControl,
 {
-    inline_slots: [MaybeUninit<TcpSocket<C>>; TCP_SOCKET_SLAB_CHUNK_SLOTS],
-    heap_slots: [Option<TcpSocketSlabChunk<C>>; TCP_SOCKET_HEAP_SLAB_CHUNKS],
-    occupied: [bool; MAX_TCP_SOCKET_INDICES],
+    slots: ChunkedSlab<TcpSocket<C>, TCP_SOCKET_SLAB_CHUNK_SLOTS, TCP_SOCKET_HEAP_SLAB_CHUNKS>,
     /// Free indices of the slab partition, `0..MAX_TCP_SOCKETS`.
     free: [usize; MAX_TCP_SOCKETS],
     free_len: usize,
@@ -2365,9 +2360,7 @@ where
 {
     fn new(index_key: SipKey) -> Self {
         Self {
-            inline_slots: [const { MaybeUninit::uninit() }; TCP_SOCKET_SLAB_CHUNK_SLOTS],
-            heap_slots: core::array::from_fn(|_| None),
-            occupied: [false; MAX_TCP_SOCKET_INDICES],
+            slots: ChunkedSlab::new(),
             free: core::array::from_fn(|index| MAX_TCP_SOCKETS - 1 - index),
             free_len: MAX_TCP_SOCKETS,
             half_open_free: core::array::from_fn(|index| MAX_TCP_SOCKET_INDICES - 1 - index),
@@ -2406,19 +2399,11 @@ where
     }
 
     fn get(&self, index: usize) -> Option<&TcpSocket<C>> {
-        if self.occupied.get(index).copied().unwrap_or(false) {
-            Some(self.slot_ref(index))
-        } else {
-            None
-        }
+        self.slots.get(index)
     }
 
     fn get_mut(&mut self, index: usize) -> Option<&mut TcpSocket<C>> {
-        if self.occupied.get(index).copied().unwrap_or(false) {
-            Some(self.slot_mut(index))
-        } else {
-            None
-        }
+        self.slots.get_mut(index)
     }
 
     fn insert(&mut self, socket: TcpSocket<C>) -> SocketId {
@@ -2445,28 +2430,25 @@ where
     }
 
     fn place(&mut self, index: usize, socket: TcpSocket<C>) {
-        self.materialize_slot_chunk(index);
         assert!(
-            !self.occupied[index],
+            !self.slots.contains(index),
             "TCP socket slab free list is corrupt"
         );
-        self.slot_storage_mut(index).write(socket);
-        self.occupied[index] = true;
+        self.slots.insert_at(index, socket);
         self.terminal_errors[index] = None;
         self.insert_indices(index);
         self.insert_active(index);
     }
 
     fn remove(&mut self, index: usize) -> Option<TcpSocket<C>> {
-        if !self.occupied.get(index).copied().unwrap_or(false) {
+        if !self.slots.contains(index) {
             return None;
         }
         self.remove_indices(index);
-        // SAFETY: `self.occupied[index]` was checked above; it is set to `true` only
-        // after `place` initializes the slot and cleared immediately below so the
-        // moved-out `TcpSocket` cannot be read or dropped again.
-        let socket = unsafe { self.slot_storage_mut(index).assume_init_read() };
-        self.occupied[index] = false;
+        let socket = self
+            .slots
+            .remove(index)
+            .expect("occupied TCP socket slot must hold a socket");
         self.terminal_errors[index] = None;
         self.remove_active(index);
         if is_tcp_half_open_index(index) {
@@ -2558,93 +2540,6 @@ where
             self.listener_index.remove_if_eq(key, index);
         }
     }
-
-    fn slot_ref(&self, index: usize) -> &TcpSocket<C> {
-        let (chunk, slot) = socket_slot_chunk(index);
-        // SAFETY: all callers (`get` and `Clone` over `active[..active_len]`) only
-        // pass `index` when `self.occupied[index]` is `true`, so the slot is initialized.
-        unsafe { self.chunk_ref(chunk)[slot].assume_init_ref() }
-    }
-
-    fn slot_mut(&mut self, index: usize) -> &mut TcpSocket<C> {
-        let (chunk, slot) = socket_slot_chunk(index);
-        // SAFETY: the sole caller (`get_mut`) checks `self.occupied[index]` is `true`,
-        // so the slot holds an initialized `TcpSocket`.
-        unsafe { self.chunk_mut(chunk)[slot].assume_init_mut() }
-    }
-
-    fn slot_storage_mut(&mut self, index: usize) -> &mut MaybeUninit<TcpSocket<C>> {
-        let (chunk, slot) = socket_slot_chunk(index);
-        &mut self.chunk_mut(chunk)[slot]
-    }
-
-    fn materialize_slot_chunk(&mut self, index: usize) {
-        let (chunk, _) = socket_slot_chunk(index);
-        if chunk == 0 {
-            return;
-        }
-        let heap_chunk = chunk - 1;
-        if self.heap_slots[heap_chunk].is_none() {
-            self.heap_slots[heap_chunk] = Some(Box::<[TcpSocket<C>]>::new_uninit_slice(
-                TCP_SOCKET_SLAB_CHUNK_SLOTS,
-            ));
-        }
-    }
-
-    fn chunk_ref(&self, chunk: usize) -> &[MaybeUninit<TcpSocket<C>>] {
-        if chunk == 0 {
-            return &self.inline_slots;
-        }
-        self.heap_slots
-            .get(chunk - 1)
-            .and_then(Option::as_deref)
-            .expect("TCP socket chunk is not materialized")
-    }
-
-    fn chunk_mut(&mut self, chunk: usize) -> &mut [MaybeUninit<TcpSocket<C>>] {
-        if chunk == 0 {
-            return &mut self.inline_slots;
-        }
-        self.heap_slots
-            .get_mut(chunk - 1)
-            .and_then(Option::as_deref_mut)
-            .expect("TCP socket chunk is not materialized")
-    }
-}
-
-impl<C> Clone for TcpSocketSlab<C>
-where
-    C: CongestionControl,
-{
-    fn clone(&self) -> Self {
-        let mut cloned = Self {
-            inline_slots: [const { MaybeUninit::uninit() }; TCP_SOCKET_SLAB_CHUNK_SLOTS],
-            heap_slots: core::array::from_fn(|chunk| {
-                self.heap_slots[chunk]
-                    .as_ref()
-                    .map(|_| Box::<[TcpSocket<C>]>::new_uninit_slice(TCP_SOCKET_SLAB_CHUNK_SLOTS))
-            }),
-            occupied: core::array::from_fn(|_| false),
-            free: self.free,
-            free_len: self.free_len,
-            half_open_free: self.half_open_free,
-            half_open_free_len: self.half_open_free_len,
-            active: self.active,
-            active_positions: self.active_positions,
-            active_len: self.active_len,
-            endpoint_index: self.endpoint_index.clone(),
-            listener_index: self.listener_index.clone(),
-            terminal_errors: self.terminal_errors,
-        };
-        for active_slot in 0..self.active_len {
-            let index = self.active[active_slot];
-            cloned
-                .slot_storage_mut(index)
-                .write(self.slot_ref(index).clone());
-            cloned.occupied[index] = true;
-        }
-        cloned
-    }
 }
 
 impl<C> fmt::Debug for TcpSocketSlab<C>
@@ -2657,26 +2552,6 @@ where
             .field("free_len", &self.free_len)
             .field("active_len", &self.active_len)
             .finish_non_exhaustive()
-    }
-}
-
-impl<C> Drop for TcpSocketSlab<C>
-where
-    C: CongestionControl,
-{
-    fn drop(&mut self) {
-        for active_slot in 0..self.active_len {
-            let index = self.active[active_slot];
-            if self.occupied[index] {
-                // SAFETY: `self.occupied[index]` is `true` only while the slot holds an
-                // initialized `TcpSocket`, and clearing it immediately below ensures it is
-                // dropped at most once.
-                unsafe {
-                    self.slot_storage_mut(index).assume_init_drop();
-                }
-                self.occupied[index] = false;
-            }
-        }
     }
 }
 
@@ -9369,13 +9244,6 @@ fn socket_index(socket: SocketId) -> usize {
 fn udp_socket_index(socket: UdpSocketId) -> usize {
     usize::try_from(socket.raw() - 1)
         .unwrap_or_else(|_| panic!("UDP socket id does not fit into usize"))
-}
-
-const fn socket_slot_chunk(index: usize) -> (usize, usize) {
-    (
-        index / TCP_SOCKET_SLAB_CHUNK_SLOTS,
-        index % TCP_SOCKET_SLAB_CHUNK_SLOTS,
-    )
 }
 
 fn wildcard_endpoint(endpoint: TcpEndpoint) -> TcpEndpoint {

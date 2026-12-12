@@ -67,6 +67,7 @@ helios-artifact.workspace = true
 helios-compiler-abi.workspace = true
 helios-hal.workspace = true
 helios-netstack.workspace = true
+helios-paged-bytes.workspace = true
 helios-virtio.workspace = true
 thiserror = { version = "2.0.21", default-features = false }
 triomphe = { version = "0.1.17", default-features = false, features = ["unsize"] }

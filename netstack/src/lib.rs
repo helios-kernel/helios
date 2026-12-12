@@ -1,4 +1,5 @@
 #![no_std]
+#![forbid(unsafe_code)]
 #![feature(portable_simd)]
 
 extern crate alloc;

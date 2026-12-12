@@ -767,8 +767,7 @@ fn capture_slice(
         })?;
     let mut done = 0;
     data.write(0, len, &mut frames, |run| {
-        // Every byte of the run, because a whole page arrives from the
-        // pool uninitialised: the runs are consecutive and sum to `len`.
+        // The runs are consecutive, page-bounded, and sum to `len`.
         run.copy_from_slice(&source[done..done + run.len()]);
         done += run.len();
     });
