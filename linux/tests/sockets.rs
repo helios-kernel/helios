@@ -4882,3 +4882,605 @@ fn udp_quic_sockopts_pktinfo_and_msg_errqueue_round_trip_on_both_abis() {
         assert_eq!(u32::from_le_bytes(rflags) & MSG_CTRUNC, MSG_CTRUNC);
     }
 }
+
+#[test]
+fn half_closed_unix_socketpair_poll_matches_linux_unix_poll() {
+    const AF_UNIX: u64 = 1;
+    const SOCK_STREAM: u64 = 1;
+    const SOCK_SEQPACKET: u64 = 5;
+    const SHUT_RD: u64 = 0;
+    const SHUT_WR: u64 = 1;
+    const POLLIN: u16 = 0x0001;
+    const POLLOUT: u16 = 0x0004;
+    const POLLHUP: u16 = 0x0010;
+    const POLLRDNORM: u16 = 0x0040;
+    const POLLRDHUP: u16 = 0x2000;
+
+    for abi in [Abi::X86_64, Abi::Aarch64] {
+        let mut proc = new_process(abi);
+        let mut mem = Memory::new(4096);
+        let mut plat = Platform {
+            net: MockNet::default(),
+            now: 0,
+        };
+
+        // 1. Chromium SandboxHostLinux::Init() pattern on SOCK_SEQPACKET:
+        //    shutdown(child, SHUT_RD) + shutdown(browser, SHUT_WR).
+        //    browser's read side is still open, so poll(browser, POLLIN) MUST NOT
+        //    report POLLHUP until child closes its write end.
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Socketpair,
+                [AF_UNIX, SOCK_SEQPACKET, 0, 64, 0, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            0
+        );
+        let mut sv = [0u8; 8];
+        mem.read(64, &mut sv).unwrap();
+        let child = i32::from_le_bytes(sv[0..4].try_into().unwrap());
+        let browser = i32::from_le_bytes(sv[4..8].try_into().unwrap());
+
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Shutdown,
+                [child as u64, SHUT_RD, 0, 0, 0, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            0
+        );
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Shutdown,
+                [browser as u64, SHUT_WR, 0, 0, 0, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            0
+        );
+
+        // No message queued -> poll/ppoll for POLLIN (or POLLIN | POLLRDHUP) times out cleanly with 0.
+        assert_eq!(
+            poll_socket_events(
+                &mut proc,
+                abi,
+                abi == Abi::X86_64,
+                browser,
+                POLLIN,
+                &mut mem,
+                &mut plat,
+            ),
+            (0, 0)
+        );
+        assert_eq!(
+            poll_socket_events(
+                &mut proc,
+                abi,
+                false,
+                browser,
+                POLLIN | POLLRDNORM | POLLRDHUP,
+                &mut mem,
+                &mut plat,
+            ),
+            (0, 0)
+        );
+        // POLLOUT still reports writable on SEND_SHUTDOWN (matching Linux unix_poll).
+        assert_eq!(
+            poll_socket_events(&mut proc, abi, false, browser, POLLOUT, &mut mem, &mut plat,),
+            (1, POLLOUT)
+        );
+
+        // Child sends a message -> browser sees POLLIN without POLLHUP.
+        mem.write(512, b"ping").unwrap();
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Sendto,
+                [child as u64, 512, 4, 0, 0, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            4
+        );
+        assert_eq!(
+            poll_socket_events(
+                &mut proc,
+                abi,
+                abi == Abi::X86_64,
+                browser,
+                POLLIN,
+                &mut mem,
+                &mut plat,
+            ),
+            (1, POLLIN)
+        );
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Recvfrom,
+                [browser as u64, 600, 16, 0, 0, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            4
+        );
+        let mut buf = [0u8; 4];
+        mem.read(600, &mut buf).unwrap();
+        assert_eq!(&buf, b"ping");
+        assert_eq!(
+            poll_socket_events(&mut proc, abi, false, browser, POLLIN, &mut mem, &mut plat,),
+            (0, 0)
+        );
+
+        // Once child closes its fd, both halves on browser are closed -> POLLHUP is raised.
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Close,
+                [child as u64, 0, 0, 0, 0, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            0
+        );
+        assert_eq!(
+            poll_socket_events(
+                &mut proc,
+                abi,
+                false,
+                browser,
+                POLLIN | POLLRDHUP,
+                &mut mem,
+                &mut plat,
+            ),
+            (1, POLLIN | POLLHUP | POLLRDHUP)
+        );
+        assert_eq!(
+            poll_socket_events(&mut proc, abi, false, browser, 0, &mut mem, &mut plat),
+            (1, POLLHUP)
+        );
+
+        // 2. Half-close SOCK_STREAM pair: shutdown(a, SHUT_WR) -> b sees POLLIN | POLLRDHUP
+        //    WITHOUT POLLHUP; then shutdown(b, SHUT_WR) raises POLLHUP.
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Socketpair,
+                [AF_UNIX, SOCK_STREAM, 0, 64, 0, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            0
+        );
+        mem.read(64, &mut sv).unwrap();
+        let a = i32::from_le_bytes(sv[0..4].try_into().unwrap());
+        let b = i32::from_le_bytes(sv[4..8].try_into().unwrap());
+
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Shutdown,
+                [a as u64, SHUT_WR, 0, 0, 0, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            0
+        );
+        assert_eq!(
+            poll_socket_events(
+                &mut proc,
+                abi,
+                false,
+                b,
+                POLLIN | POLLRDHUP,
+                &mut mem,
+                &mut plat,
+            ),
+            (1, POLLIN | POLLRDHUP)
+        );
+        assert_eq!(
+            poll_socket_events(&mut proc, abi, false, b, POLLIN, &mut mem, &mut plat),
+            (1, POLLIN)
+        );
+
+        // Local shutdown(b, SHUT_WR) closes the remaining direction -> POLLHUP.
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Shutdown,
+                [b as u64, SHUT_WR, 0, 0, 0, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            0
+        );
+        assert_eq!(
+            poll_socket_events(
+                &mut proc,
+                abi,
+                false,
+                b,
+                POLLIN | POLLRDHUP,
+                &mut mem,
+                &mut plat,
+            ),
+            (1, POLLIN | POLLHUP | POLLRDHUP)
+        );
+
+        // 3. Half-close SOCK_STREAM followed by close(a) -> POLLHUP.
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Socketpair,
+                [AF_UNIX, SOCK_STREAM, 0, 64, 0, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            0
+        );
+        mem.read(64, &mut sv).unwrap();
+        let a2 = i32::from_le_bytes(sv[0..4].try_into().unwrap());
+        let b2 = i32::from_le_bytes(sv[4..8].try_into().unwrap());
+
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Shutdown,
+                [a2 as u64, SHUT_WR, 0, 0, 0, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            0
+        );
+        assert_eq!(
+            poll_socket_events(
+                &mut proc,
+                abi,
+                false,
+                b2,
+                POLLIN | POLLRDHUP,
+                &mut mem,
+                &mut plat,
+            ),
+            (1, POLLIN | POLLRDHUP)
+        );
+        assert_eq!(
+            call_op(
+                &mut proc,
+                abi,
+                Operation::Close,
+                [a2 as u64, 0, 0, 0, 0, 0],
+                &mut mem,
+                &mut plat,
+            ),
+            0
+        );
+        assert_eq!(
+            poll_socket_events(
+                &mut proc,
+                abi,
+                false,
+                b2,
+                POLLIN | POLLRDHUP,
+                &mut mem,
+                &mut plat,
+            ),
+            (1, POLLIN | POLLHUP | POLLRDHUP)
+        );
+    }
+}
+
+#[test]
+fn zero_byte_seqpacket_and_dgram_wake_poll_and_epoll_prequeued_and_concurrent() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::Wake;
+
+    const AF_UNIX: u64 = 1;
+    const SOCK_DGRAM: u64 = 2;
+    const SOCK_SEQPACKET: u64 = 5;
+    const SOCK_NONBLOCK: u64 = 0x0800;
+    const EPOLL_CTL_ADD: u64 = 1;
+    const EPOLLIN: u32 = 0x0001;
+    const POLLIN: u16 = 0x0001;
+
+    struct Wakes(AtomicUsize);
+    impl Wake for Wakes {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct CaptureThread(Option<Process<MockResources>>);
+    impl Thread<MockResources> for CaptureThread {
+        fn thread_pointer(&self) -> u64 {
+            0
+        }
+        fn set_thread_pointer(&mut self, _: u64) -> Result<(), Denied> {
+            Ok(())
+        }
+        fn stack_pointer(&self) -> u64 {
+            0
+        }
+        fn spawn_thread(
+            &mut self,
+            child: Process<MockResources>,
+            _: SpawnedThread,
+        ) -> Result<(), SpawnError> {
+            self.0 = Some(child);
+            Ok(())
+        }
+    }
+
+    fn spawn_sibling(
+        proc: &mut Process<MockResources>,
+        abi: Abi,
+        mem: &mut Memory,
+        plat: &mut Platform,
+    ) -> Process<MockResources> {
+        const CLONE_THREAD_FLAGS: u64 =
+            0x0001_0000 | 0x0000_0100 | 0x0000_0200 | 0x0000_0400 | 0x0000_0800;
+        let call = Call {
+            number: syscall_num(abi, Operation::Clone),
+            arguments: [CLONE_THREAD_FLAGS, 0x2000, 0, 0, 0, 0],
+        };
+        let mut capture = CaptureThread(None);
+        match drive(dispatch(proc, call, mem, &mut capture, plat)) {
+            ControlFlow::Continue(helios_linux::syscall::SyscallOutcome::Return(tid)) => {
+                assert!(tid > 0 && tid < (1u64 << 32), "clone failed: {tid:#x}");
+            }
+            other => panic!("unexpected clone outcome: {other:?}"),
+        }
+        capture.0.expect("clone must hand back sibling thread")
+    }
+
+    for abi in [Abi::X86_64, Abi::Aarch64] {
+        let ep_event_size = if abi == Abi::X86_64 { 12usize } else { 16usize };
+        let ep_data_offset = if abi == Abi::X86_64 { 4usize } else { 8usize };
+
+        for sock_type in [SOCK_SEQPACKET, SOCK_DGRAM] {
+            let mut proc = new_process(abi);
+            let mut mem = Memory::new(4096);
+            let mut plat = Platform {
+                net: MockNet::default(),
+                now: 0,
+            };
+
+            assert_eq!(
+                call_op(
+                    &mut proc,
+                    abi,
+                    Operation::Socketpair,
+                    [AF_UNIX, sock_type | SOCK_NONBLOCK, 0, 64, 0, 0],
+                    &mut mem,
+                    &mut plat,
+                ),
+                0
+            );
+            let mut sv = [0u8; 8];
+            mem.read(64, &mut sv).unwrap();
+            let sender = i32::from_le_bytes(sv[0..4].try_into().unwrap());
+            let receiver = i32::from_le_bytes(sv[4..8].try_into().unwrap());
+
+            let ep = call_op(
+                &mut proc,
+                abi,
+                Operation::EpollCreate1,
+                [0; 6],
+                &mut mem,
+                &mut plat,
+            );
+            let mut ev = [0u8; 16];
+            ev[0..4].copy_from_slice(&EPOLLIN.to_le_bytes());
+            ev[ep_data_offset..ep_data_offset + 8].copy_from_slice(&0x55u64.to_le_bytes());
+            mem.write(128, &ev[..ep_event_size]).unwrap();
+            assert_eq!(
+                call_op(
+                    &mut proc,
+                    abi,
+                    Operation::EpollCtl,
+                    [ep, EPOLL_CTL_ADD, receiver as u64, 128, 0, 0],
+                    &mut mem,
+                    &mut plat,
+                ),
+                0
+            );
+
+            // 1. Pre-queued zero-byte packet is immediately visible to poll and epoll_wait.
+            assert_eq!(
+                call_op(
+                    &mut proc,
+                    abi,
+                    Operation::Sendto,
+                    [sender as u64, 512, 0, 0, 0, 0],
+                    &mut mem,
+                    &mut plat,
+                ),
+                0
+            );
+            assert_eq!(
+                poll_socket_events(
+                    &mut proc,
+                    abi,
+                    abi == Abi::X86_64,
+                    receiver,
+                    POLLIN,
+                    &mut mem,
+                    &mut plat,
+                ),
+                (1, POLLIN)
+            );
+            assert_eq!(
+                call_op(
+                    &mut proc,
+                    abi,
+                    Operation::EpollPwait,
+                    [ep, 320, 4, 0, 0, 8],
+                    &mut mem,
+                    &mut plat,
+                ),
+                1
+            );
+            let mut out_ev = [0u8; 16];
+            mem.read(320, &mut out_ev[..ep_event_size]).unwrap();
+            assert_eq!(
+                u32::from_le_bytes(out_ev[0..4].try_into().unwrap()),
+                EPOLLIN
+            );
+            // Consume the zero-byte packet, then verify nonblocking recv returns EAGAIN.
+            assert_eq!(
+                call_op(
+                    &mut proc,
+                    abi,
+                    Operation::Recvfrom,
+                    [receiver as u64, 600, 16, 0, 0, 0],
+                    &mut mem,
+                    &mut plat,
+                ),
+                0
+            );
+            assert_eq!(
+                call_op(
+                    &mut proc,
+                    abi,
+                    Operation::Recvfrom,
+                    [receiver as u64, 600, 16, 0, 0, 0],
+                    &mut mem,
+                    &mut plat,
+                ),
+                (-(EAGAIN as i64)) as u64
+            );
+
+            // 2. Concurrent zero-byte packet wakes a parked ppoll(POLLIN).
+            let mut writer_proc = spawn_sibling(&mut proc, abi, &mut mem, &mut plat);
+            let mut writer_mem = Memory::new(4096);
+            let mut writer_plat = Platform {
+                net: MockNet::default(),
+                now: 0,
+            };
+
+            let mut pollfd = [0u8; 8];
+            pollfd[0..4].copy_from_slice(&receiver.to_le_bytes());
+            pollfd[4..6].copy_from_slice(&POLLIN.to_le_bytes());
+            mem.write(256, &pollfd).unwrap();
+
+            {
+                let wakes = Arc::new(Wakes(AtomicUsize::new(0)));
+                let waker = Waker::from(Arc::clone(&wakes));
+                let mut cx = Context::from_waker(&waker);
+                let mut no_thread = NoThread;
+                let mut poll_fut = core::pin::pin!(dispatch(
+                    &mut proc,
+                    Call {
+                        number: syscall_num(abi, Operation::Ppoll),
+                        arguments: [256, 1, 0, 0, 8, 0],
+                    },
+                    &mut mem,
+                    &mut no_thread,
+                    &mut plat,
+                ));
+                assert!(matches!(poll_fut.as_mut().poll(&mut cx), Poll::Pending));
+
+                assert_eq!(
+                    call_op(
+                        &mut writer_proc,
+                        abi,
+                        Operation::Sendto,
+                        [sender as u64, 512, 0, 0, 0, 0],
+                        &mut writer_mem,
+                        &mut writer_plat,
+                    ),
+                    0
+                );
+                assert!(
+                    wakes.0.load(Ordering::SeqCst) >= 1,
+                    "zero-byte send must wake parked ppoll"
+                );
+                match poll_fut.as_mut().poll(&mut cx) {
+                    Poll::Ready(ControlFlow::Continue(
+                        helios_linux::syscall::SyscallOutcome::Return(n),
+                    )) => assert_eq!(n, 1),
+                    other => {
+                        panic!("expected parked ppoll to wake with 1 ready fd, got {other:?}")
+                    }
+                }
+            }
+            mem.read(256, &mut pollfd).unwrap();
+            assert_eq!(u16::from_le_bytes(pollfd[6..8].try_into().unwrap()), POLLIN);
+            assert_eq!(
+                call_op(
+                    &mut proc,
+                    abi,
+                    Operation::Recvfrom,
+                    [receiver as u64, 600, 16, 0, 0, 0],
+                    &mut mem,
+                    &mut plat,
+                ),
+                0
+            );
+
+            // 3. Concurrent zero-byte packet wakes a parked level-triggered epoll_pwait.
+            {
+                let wakes = Arc::new(Wakes(AtomicUsize::new(0)));
+                let waker = Waker::from(Arc::clone(&wakes));
+                let mut cx = Context::from_waker(&waker);
+                let mut no_thread = NoThread;
+                let mut ep_fut = core::pin::pin!(dispatch(
+                    &mut proc,
+                    Call {
+                        number: syscall_num(abi, Operation::EpollPwait),
+                        arguments: [ep, 320, 4, (-1i32) as u32 as u64, 0, 8],
+                    },
+                    &mut mem,
+                    &mut no_thread,
+                    &mut plat,
+                ));
+                assert!(matches!(ep_fut.as_mut().poll(&mut cx), Poll::Pending));
+
+                assert_eq!(
+                    call_op(
+                        &mut writer_proc,
+                        abi,
+                        Operation::Sendto,
+                        [sender as u64, 512, 0, 0, 0, 0],
+                        &mut writer_mem,
+                        &mut writer_plat,
+                    ),
+                    0
+                );
+                assert!(
+                    wakes.0.load(Ordering::SeqCst) >= 1,
+                    "zero-byte send must wake parked epoll_pwait"
+                );
+                match ep_fut.as_mut().poll(&mut cx) {
+                    Poll::Ready(ControlFlow::Continue(
+                        helios_linux::syscall::SyscallOutcome::Return(n),
+                    )) => assert_eq!(n, 1),
+                    other => {
+                        panic!("expected parked epoll_pwait to wake with 1 ready fd, got {other:?}")
+                    }
+                }
+            }
+            mem.read(320, &mut out_ev[..ep_event_size]).unwrap();
+            assert_eq!(
+                u32::from_le_bytes(out_ev[0..4].try_into().unwrap()),
+                EPOLLIN
+            );
+        }
+    }
+}
