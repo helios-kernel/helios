@@ -266,6 +266,10 @@ impl SignalSource {
     pub fn fail(&self) {
         self.raw.fail();
     }
+
+    pub fn into_raw(self) -> host_sync::SignalSource {
+        self.raw
+    }
 }
 
 impl Timeline {
@@ -278,6 +282,10 @@ impl Timeline {
             timeline: self,
             value,
         }
+    }
+
+    pub fn into_raw(self) -> host_sync::Timeline {
+        self.raw
     }
 }
 

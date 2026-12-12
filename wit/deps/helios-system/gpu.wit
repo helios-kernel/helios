@@ -38,7 +38,7 @@ package helios:system@0.1.0;
 /// finished the work.
 interface gpu {
   use memory.{span};
-  use sync.{signal-point};
+  use sync.{signal-point, timeline};
 
   /// How the display engine reads the bytes of one pixel.
   ///
@@ -68,6 +68,21 @@ interface gpu {
   /// Retains the blob independently of the originating GPU session.
   resource image;
   describe-image: func(image: borrow<image>) -> image-layout;
+
+  /// Presentation-only reference to a GPU blob's storage (for example an
+  /// exported Linux `dma-buf`), retaining the backing blob until this handle
+  /// and every `image` minted from it are dropped. Grants neither command
+  /// submission nor CPU mapping authority.
+  resource image-buffer {
+    /// Total byte size of the backing GPU blob.
+    %size: func() -> u64;
+    /// Validate a linear image layout and mint an immutable `image` capability
+    /// for `surface.image-surface.present` or display scanout.
+    image: func(layout: image-layout) -> result<image, error>;
+    /// Implicit completion timeline for the most recent rendering work
+    /// targeting this buffer (value 1 means ready).
+    ready: func() -> timeline;
+  }
 
   /// Signals advance only when this fence retires successfully.
   record completion {
@@ -270,6 +285,10 @@ interface gpu {
   resource blob {
     /// Validate a linear image and retain its storage for presentation.
     image: func(layout: image-layout) -> result<image, error>;
+
+    /// Export a presentation-only `image-buffer` retaining this blob's storage
+    /// independently of the originating GPU session.
+    export-buffer: func() -> result<image-buffer, error>;
 
     /// The virtio resource id the device knows this blob by: what a
     /// renderer's own protocol names it with, a Venus

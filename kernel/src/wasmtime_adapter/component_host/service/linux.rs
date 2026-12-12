@@ -4675,6 +4675,25 @@ where
     }
 }
 
+fn materialize_exported_fence<CpuImpl: Cpu + Clone>(
+    exported: crate::drm::ExportedFence,
+    spawner: &crate::InstanceSpawner<CpuImpl>,
+) -> Result<crate::SharedTimeline, DrmError> {
+    match exported {
+        crate::drm::ExportedFence::Direct(timeline) => Ok(timeline),
+        crate::drm::ExportedFence::Bridge {
+            timeline,
+            source,
+            points,
+        } => {
+            spawner
+                .try_spawn_detached(crate::drm::bridge_fence_points(points, source))
+                .map_err(|_| DrmError::OutOfMemory)?;
+            Ok(timeline)
+        }
+    }
+}
+
 fn drm_fs_descriptor(path: &str, drm: crate::drm::DrmFd, flags: FsDescriptorFlags) -> FsDescriptor {
     FsDescriptor {
         path: String::from(path),
@@ -5043,7 +5062,15 @@ where
             .as_ref()
             .ok_or(DrmError::NotTty)?
             .as_render_node()?;
-        node.syncobj_transfer(src_handle, dst_handle, src_point, dst_point, flags)
+        if let Some((dst, point, fence)) =
+            node.syncobj_transfer(src_handle, dst_handle, src_point, dst_point, flags)?
+        {
+            self.shared
+                .spawner
+                .try_spawn_detached(crate::drm::forward_fence_to_syncobj(dst, point, fence))
+                .map_err(|_| DrmError::OutOfMemory)?;
+        }
+        Ok(())
     }
 
     async fn drm_syncobj_timeline_wait(
@@ -5128,6 +5155,23 @@ where
             crate::drm::DrmFd::SyncFile(sync_file),
             FsDescriptorFlags::READ,
         ))
+    }
+
+    fn dmabuf_import_sync_file(
+        &self,
+        file: &FsDescriptor,
+        _flags: u32,
+        sync_file: &FsDescriptor,
+    ) -> Result<(), DrmError> {
+        let dmabuf = file.drm.as_ref().ok_or(DrmError::NotTty)?.as_dmabuf()?;
+        let sync_file = sync_file
+            .drm
+            .as_ref()
+            .ok_or(DrmError::Invalid)?
+            .as_sync_file()?;
+        let exported = dmabuf.import_sync_file(sync_file);
+        let _ = materialize_exported_fence(exported, &self.shared.spawner)?;
+        Ok(())
     }
 
     fn sync_file_info(&self, file: &FsDescriptor) -> Result<DrmSyncFileInfo, DrmError> {
@@ -5441,6 +5485,7 @@ fn linux_errno_from_udp_error(error: crate::UdpError) -> u64 {
         | crate::NetworkErrorDetail::UdpMulticastInterfaceUnavailable => {
             return syscall::EADDRNOTAVAIL;
         }
+        crate::NetworkErrorDetail::UdpInterfaceUnavailable => return syscall::ENODEV,
         crate::NetworkErrorDetail::UdpPortInUse => return syscall::EADDRINUSE,
         crate::NetworkErrorDetail::UdpDatagramTooLarge => return syscall::EMSGSIZE,
         crate::NetworkErrorDetail::UdpRemotePortUnreachable => return syscall::ECONNREFUSED,
@@ -5917,6 +5962,54 @@ where
             .map_err(linux_errno_from_udp_error)
     }
 
+    fn udp_set_recverr(
+        &self,
+        socket: Net::UdpSocket,
+        ipv6: bool,
+        enabled: bool,
+    ) -> Result<(), u64> {
+        let service = self
+            .shared
+            .runtime_state
+            .network_service()
+            .ok_or(syscall::ENETDOWN)?;
+        service
+            .udp_set_recverr(socket, ipv6, enabled)
+            .map_err(linux_errno_from_udp_error)
+    }
+
+    fn udp_set_pmtu_discover(
+        &self,
+        socket: Net::UdpSocket,
+        mode: helios_unix::PmtuDiscoverMode,
+    ) -> Result<(), u64> {
+        let service = self
+            .shared
+            .runtime_state
+            .network_service()
+            .ok_or(syscall::ENETDOWN)?;
+        let mapped = match mode {
+            helios_unix::PmtuDiscoverMode::Dont => helios_netstack::PmtuDiscover::Dont,
+            helios_unix::PmtuDiscoverMode::Want => helios_netstack::PmtuDiscover::Want,
+            helios_unix::PmtuDiscoverMode::Do => helios_netstack::PmtuDiscover::Do,
+            helios_unix::PmtuDiscoverMode::Probe => helios_netstack::PmtuDiscover::Probe,
+            helios_unix::PmtuDiscoverMode::Interface => helios_netstack::PmtuDiscover::Interface,
+            helios_unix::PmtuDiscoverMode::Omit => helios_netstack::PmtuDiscover::Omit,
+        };
+        service
+            .udp_set_pmtu_discover(socket, mapped)
+            .map_err(linux_errno_from_udp_error)
+    }
+
+    fn udp_mtu(&self, socket: Net::UdpSocket) -> Result<Option<u32>, u64> {
+        let service = self
+            .shared
+            .runtime_state
+            .network_service()
+            .ok_or(syscall::ENETDOWN)?;
+        service.udp_mtu(socket).map_err(linux_errno_from_udp_error)
+    }
+
     async fn udp_send<'a>(
         &'a self,
         socket: Net::UdpSocket,
@@ -5946,6 +6039,35 @@ where
         Ok(sent as usize)
     }
 
+    async fn udp_send_with_info<'a>(
+        &'a self,
+        socket: Net::UdpSocket,
+        remote: syscall::SocketAddr,
+        info: syscall::UdpSendInfo,
+        bytes: &'a [u8],
+        timeout_nanos: u64,
+    ) -> Result<usize, u64> {
+        self.check_udp_open()?;
+        let service = self
+            .shared
+            .runtime_state
+            .network_service()
+            .ok_or(syscall::ENETDOWN)?;
+        let sent = service
+            .udp_send_address_from(
+                socket,
+                info.source.map(linux_to_network_ip),
+                info.ifindex,
+                linux_to_network_ip(remote.ip),
+                remote.port,
+                bytes,
+                timeout_nanos,
+            )
+            .await
+            .map_err(linux_errno_from_udp_error)?;
+        Ok(sent as usize)
+    }
+
     async fn udp_receive(
         &self,
         socket: Net::UdpSocket,
@@ -5953,6 +6075,18 @@ where
         timeout_nanos: u64,
         peek: bool,
     ) -> Result<Option<(Bytes, syscall::SocketAddr, usize)>, u64> {
+        self.udp_receive_with_pktinfo(socket, max_bytes, timeout_nanos, peek)
+            .await
+            .map(|opt| opt.map(|p| (p.data, p.peer, p.original_len)))
+    }
+
+    async fn udp_receive_with_pktinfo(
+        &self,
+        socket: Net::UdpSocket,
+        max_bytes: u32,
+        timeout_nanos: u64,
+        peek: bool,
+    ) -> Result<Option<syscall::UdpRecvPacket>, u64> {
         self.check_udp_open()?;
         let service = self
             .shared
@@ -5970,15 +6104,72 @@ where
                 .await
                 .map_err(linux_errno_from_udp_error)?
         };
-        Ok(datagram.map(|d| {
-            (
-                d.bytes,
-                syscall::SocketAddr {
-                    ip: network_to_linux_ip(d.address),
-                    port: d.port,
+        Ok(datagram.map(|d| syscall::UdpRecvPacket {
+            data: d.bytes,
+            peer: syscall::SocketAddr {
+                ip: network_to_linux_ip(d.address),
+                port: d.port,
+            },
+            original_len: d.original_len,
+            pktinfo: Some(syscall::UdpPktInfo {
+                destination: network_to_linux_ip(d.destination),
+                local_address: network_to_linux_ip(d.local_address),
+                ifindex: d.ifindex,
+            }),
+        }))
+    }
+
+    async fn udp_recv_errqueue(
+        &self,
+        socket: Net::UdpSocket,
+        max_bytes: u32,
+        peek: bool,
+    ) -> Result<Option<syscall::UdpRecvError>, u64> {
+        self.check_udp_open()?;
+        let service = self
+            .shared
+            .runtime_state
+            .network_service()
+            .ok_or(syscall::ENETDOWN)?;
+        let entry = service
+            .udp_take_extended_error(socket, max_bytes, peek)
+            .await
+            .map_err(linux_errno_from_udp_error)?;
+        Ok(entry.map(|e| {
+            const EACCES: u32 = 13;
+            let errno = match e.kind {
+                helios_netstack::UdpExtendedErrorKind::NetworkUnreachable => {
+                    syscall::ENETUNREACH as u32
+                }
+                helios_netstack::UdpExtendedErrorKind::HostUnreachable => {
+                    syscall::EHOSTUNREACH as u32
+                }
+                helios_netstack::UdpExtendedErrorKind::ProtocolUnreachable => {
+                    syscall::ENOPROTOOPT as u32
+                }
+                helios_netstack::UdpExtendedErrorKind::PortUnreachable => {
+                    syscall::ECONNREFUSED as u32
+                }
+                helios_netstack::UdpExtendedErrorKind::CommunicationProhibited => EACCES,
+                helios_netstack::UdpExtendedErrorKind::MessageTooBig => syscall::EMSGSIZE as u32,
+                helios_netstack::UdpExtendedErrorKind::TimeExceeded => syscall::EHOSTUNREACH as u32,
+            };
+            syscall::UdpRecvError {
+                errno,
+                origin: e.origin as u8,
+                icmp_type: e.icmp_type,
+                icmp_code: e.icmp_code,
+                info: e.info,
+                data: 0,
+                offender: network_to_linux_ip(e.offender),
+                offender_ifindex: e.offender_ifindex,
+                peer: syscall::SocketAddr {
+                    ip: network_to_linux_ip(e.original_destination),
+                    port: e.original_destination_port,
                 },
-                d.original_len,
-            )
+                payload: e.payload,
+                original_len: e.original_len,
+            }
         }))
     }
 
@@ -6664,6 +6855,35 @@ where
                 return Err(syscall::EOPNOTSUPP);
             };
             let desc = open.node();
+            if let Some(drm) = desc.drm.as_ref() {
+                match drm {
+                    crate::drm::DrmFd::DmaBuf(dmabuf) => {
+                        let buffer = dmabuf.export_gpu_buffer().map_err(|_| syscall::EINVAL)?;
+                        attachments.push(crate::IpcAttachment::GpuBuffer(buffer));
+                    }
+                    crate::drm::DrmFd::SyncFile(sync_file) => {
+                        const ENOMEM: u64 = 12;
+                        let timeline = materialize_exported_fence(
+                            sync_file.prepare_export_timeline(),
+                            &self.shared.spawner,
+                        )
+                        .map_err(|_| ENOMEM)?;
+                        attachments.push(crate::IpcAttachment::Timeline(timeline));
+                    }
+                    crate::drm::DrmFd::SyncObj(syncobj) => {
+                        attachments.push(crate::IpcAttachment::SignalSource(
+                            syncobj.timeline_source(),
+                        ));
+                    }
+                    // Raw DRM render-node fds never cross the bridge: receiving
+                    // presentation buffers or fences must never grant GPU
+                    // context creation or command submission authority.
+                    crate::drm::DrmFd::RenderNode(_) => {
+                        return Err(syscall::EOPNOTSUPP);
+                    }
+                }
+                continue;
+            }
             let Some(id) = desc.identity else {
                 return Err(syscall::EOPNOTSUPP);
             };
@@ -6730,24 +6950,69 @@ where
         let memfds = self.shared.container.memfds();
         let mut passed_rights = Vec::with_capacity(message.attachments.len());
         for attachment in message.attachments {
-            let crate::IpcAttachment::SharedBuffer(buffer) = attachment;
-            let (id, path, handle, flags) =
-                memfds.import_shared_buffer(&buffer, "ipc-shared-buffer", &import_creds, now);
-            let fs_desc = FsDescriptor {
-                path,
-                kind: ComponentFsNodeKind::File,
-                flags,
-                identity: Some(id),
-                mount: None,
-                open: None,
-                drm: crate::vfs::DrmAttachment::NONE,
-                close_watch: None,
-            };
-            let open = helios_unix::OpenFile::with_memfd_hold(fs_desc, handle.acquire_hold());
-            passed_rights.push(helios_unix::PassedDescriptor {
-                descriptor: helios_unix::FileDescriptor::File(open),
-                description: helios_unix::OpenDescription::new(),
-            });
+            match attachment {
+                crate::IpcAttachment::SharedBuffer(buffer) => {
+                    let (id, path, handle, flags) = memfds.import_shared_buffer(
+                        &buffer,
+                        "ipc-shared-buffer",
+                        &import_creds,
+                        now,
+                    );
+                    let fs_desc = FsDescriptor {
+                        path,
+                        kind: ComponentFsNodeKind::File,
+                        flags,
+                        identity: Some(id),
+                        mount: None,
+                        open: None,
+                        drm: crate::vfs::DrmAttachment::NONE,
+                        close_watch: None,
+                    };
+                    let open =
+                        helios_unix::OpenFile::with_memfd_hold(fs_desc, handle.acquire_hold());
+                    passed_rights.push(helios_unix::PassedDescriptor {
+                        descriptor: helios_unix::FileDescriptor::File(open),
+                        description: helios_unix::OpenDescription::new(),
+                    });
+                }
+                crate::IpcAttachment::Timeline(timeline) => {
+                    let sync_file =
+                        crate::drm::DrmSyncFile::from_timeline("helios_fence", timeline);
+                    let fs_desc = drm_fs_descriptor(
+                        "anon_inode:sync_file",
+                        crate::drm::DrmFd::SyncFile(sync_file),
+                        FsDescriptorFlags::READ,
+                    );
+                    passed_rights.push(helios_unix::PassedDescriptor {
+                        descriptor: helios_unix::FileDescriptor::File(helios_unix::OpenFile::new(
+                            fs_desc,
+                        )),
+                        description: helios_unix::OpenDescription::new(),
+                    });
+                }
+                crate::IpcAttachment::SignalSource(source) => {
+                    let syncobj = crate::drm::DrmSyncObj::from_timeline_source(source);
+                    let fs_desc = drm_fs_descriptor(
+                        "anon_inode:syncobj",
+                        crate::drm::DrmFd::SyncObj(syncobj),
+                        FsDescriptorFlags::READ,
+                    );
+                    passed_rights.push(helios_unix::PassedDescriptor {
+                        descriptor: helios_unix::FileDescriptor::File(helios_unix::OpenFile::new(
+                            fs_desc,
+                        )),
+                        description: helios_unix::OpenDescription::new(),
+                    });
+                }
+                crate::IpcAttachment::GpuBuffer(_) | crate::IpcAttachment::GpuImage(_) => {
+                    // Presentation-only GPU buffers and images never cross back
+                    // into Linux as mappable/submittable GEM objects.
+                    tracing::debug!(
+                        target: "helios_kernel::linux",
+                        "dropping presentation-only GPU attachment on unix bridge recv"
+                    );
+                }
+            }
         }
         Ok((message.bytes, false, passed_rights))
     }
@@ -14541,7 +14806,9 @@ mod tests {
             .expect("msg");
         assert_eq!(&msg.bytes[..], b"attach-rw");
         assert_eq!(msg.attachments.len(), 1);
-        let crate::IpcAttachment::SharedBuffer(sb_rw) = &msg.attachments[0];
+        let crate::IpcAttachment::SharedBuffer(sb_rw) = &msg.attachments[0] else {
+            panic!("expected SharedBuffer attachment");
+        };
         assert_eq!(
             sb_rw.rights(),
             crate::SharedBufferRights::READ | crate::SharedBufferRights::WRITE
@@ -14610,7 +14877,9 @@ mod tests {
             .expect("recv sealed")
             .expect("msg");
         assert_eq!(&msg.bytes[..], b"attach-sealed");
-        let crate::IpcAttachment::SharedBuffer(sb_sealed) = &msg.attachments[0];
+        let crate::IpcAttachment::SharedBuffer(sb_sealed) = &msg.attachments[0] else {
+            panic!("expected SharedBuffer attachment");
+        };
         assert_eq!(sb_sealed.rights(), crate::SharedBufferRights::READ);
         assert!(sb_sealed.is_write_sealed());
         assert_eq!(sb_sealed.read_vec(0, 16).unwrap(), b"sealed-payload!!");
@@ -14655,7 +14924,9 @@ mod tests {
             .expect("recv ro")
             .expect("msg");
         assert_eq!(&msg.bytes[..], b"attach-ro");
-        let crate::IpcAttachment::SharedBuffer(sb_ro) = &msg.attachments[0];
+        let crate::IpcAttachment::SharedBuffer(sb_ro) = &msg.attachments[0] else {
+            panic!("expected SharedBuffer attachment");
+        };
         assert_eq!(sb_ro.rights(), crate::SharedBufferRights::READ);
         assert!(!sb_ro.is_write_sealed());
         assert_eq!(sb_ro.read_vec(0, 16).unwrap(), b"frame-from-wasm!");
@@ -15053,6 +15324,1006 @@ mod tests {
             0
         );
         assert!(container.unix_bridges().is_empty());
+        drop(executor);
+    }
+
+    #[test]
+    fn linux_unix_bridge_transfers_dmabuf_sync_file_and_syncobj_end_to_end() {
+        use core::pin::pin;
+        use futures::channel::oneshot;
+        use helios_hal::cpu::ProcessorId;
+        use helios_hal::device::{DeviceRegion, DeviceRegionAttributes};
+        use helios_hal::display::{
+            BlobId, BlobRequest, CapsetId, CapsetInfo, CapsetList, CommandStream, ContextId,
+            ContextName, DisplayMode, FenceId, Gpu3d, Gpu3dCapabilities, Gpu3dResult, PixelFormat,
+            RingCount, RingIndex, Submission,
+        };
+        use helios_hal::iommu::PhysicalRange;
+        use helios_hal::watchdog::ProgressCounter;
+        use helios_linux::syscall::{
+            Credentials, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, DMA_BUF_SYNC_RW, DRM_CLOEXEC,
+            DRM_IOCTL_PRIME_HANDLE_TO_FD, DRM_IOCTL_SYNCOBJ_CREATE, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD,
+            DRM_IOCTL_SYNCOBJ_QUERY, DRM_IOCTL_VIRTGPU_CONTEXT_INIT, DRM_IOCTL_VIRTGPU_EXECBUFFER,
+            DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB, DRM_RDWR, SYNC_IOC_FILE_INFO, UtsField,
+            VIRTGPU_BLOB_FLAG_USE_SHAREABLE, VIRTGPU_BLOB_MEM_HOST3D,
+            VIRTGPU_CONTEXT_PARAM_CAPSET_ID, VIRTGPU_CONTEXT_PARAM_NUM_RINGS,
+            VIRTGPU_EXECBUF_FENCE_FD_OUT, VIRTGPU_EXECBUF_RING_IDX,
+        };
+        use std::sync::Mutex as StdMutex;
+
+        use crate::exec::{SignalTimeline as _, Timeline as _, TimelineSource};
+        use crate::gpu::{Gpu3dService, gpu3d_channels, serve_control, serve_submit};
+        use crate::test_support::UnsupportedStorage;
+        use crate::{
+            BOOT_DEVICE, BootFs, ContainerConfig, ContainerId, ContainerMountSharing,
+            ContainerMountSpec, EmbeddedBootFs, GuestIsa, LinuxContainer, MountTable, Namespace,
+            SharedOwner,
+        };
+
+        struct BridgeGpuState {
+            next_ctx: u32,
+            next_blob: u32,
+            destroyed_blobs: Vec<u32>,
+            pending_fences: Vec<oneshot::Sender<Gpu3dResult<()>>>,
+        }
+
+        #[derive(Clone)]
+        struct BridgeFakeGpu3d {
+            caps: Gpu3dCapabilities,
+            state: Arc<StdMutex<BridgeGpuState>>,
+        }
+
+        impl BridgeFakeGpu3d {
+            fn new() -> Self {
+                Self {
+                    caps: Gpu3dCapabilities {
+                        renders: true,
+                        blobs: true,
+                        host_visible: true,
+                        context_init: true,
+                        cross_device: true,
+                        blob_alignment: NonZeroU32::new(4096),
+                    },
+                    state: Arc::new(StdMutex::new(BridgeGpuState {
+                        next_ctx: 1,
+                        next_blob: 200,
+                        destroyed_blobs: Vec::new(),
+                        pending_fences: Vec::new(),
+                    })),
+                }
+            }
+
+            fn retire_all(&self) {
+                let waiters = core::mem::take(&mut self.state.lock().unwrap().pending_fences);
+                for tx in waiters {
+                    let _ = tx.send(Ok(()));
+                }
+            }
+
+            fn destroyed_blobs(&self) -> Vec<u32> {
+                self.state.lock().unwrap().destroyed_blobs.clone()
+            }
+        }
+
+        impl Gpu3d for BridgeFakeGpu3d {
+            fn capabilities(&self) -> Gpu3dCapabilities {
+                self.caps
+            }
+
+            async fn capsets(&self) -> Gpu3dResult<CapsetList> {
+                let mut list = CapsetList::new();
+                list.push(CapsetInfo {
+                    id: CapsetId::VENUS,
+                    max_version: 0,
+                    max_size: 16,
+                });
+                Ok(list)
+            }
+
+            async fn capset(
+                &self,
+                _id: CapsetId,
+                _version: u32,
+                out: &mut [u8],
+            ) -> Gpu3dResult<usize> {
+                let len = out.len().min(16);
+                out[..len].fill(0x5a);
+                Ok(len)
+            }
+
+            async fn create_context(
+                &self,
+                _capset: CapsetId,
+                _rings: RingCount,
+                _name: ContextName,
+            ) -> Gpu3dResult<ContextId> {
+                let mut st = self.state.lock().unwrap();
+                let id = ContextId::new(st.next_ctx);
+                st.next_ctx += 1;
+                Ok(id)
+            }
+
+            async fn destroy_context(&self, _context: ContextId) -> Gpu3dResult<()> {
+                Ok(())
+            }
+
+            async fn create_blob(&self, _request: BlobRequest<'_>) -> Gpu3dResult<BlobId> {
+                let mut st = self.state.lock().unwrap();
+                let id = BlobId::new(st.next_blob);
+                st.next_blob += 1;
+                Ok(id)
+            }
+
+            async fn destroy_blob(&self, blob: BlobId) -> Gpu3dResult<()> {
+                self.state.lock().unwrap().destroyed_blobs.push(blob.raw());
+                Ok(())
+            }
+
+            async fn map_blob(&self, _blob: BlobId) -> Gpu3dResult<DeviceRegion> {
+                Ok(DeviceRegion {
+                    physical: PhysicalRange {
+                        start: 0x9000_0000,
+                        bytes: 64 * 1024,
+                    },
+                    attributes: DeviceRegionAttributes::WRITE_COMBINING_MEMORY,
+                })
+            }
+
+            async fn unmap_blob(&self, _blob: BlobId) -> Gpu3dResult<()> {
+                Ok(())
+            }
+
+            async fn attach_resource(&self, _context: ContextId, _blob: BlobId) -> Gpu3dResult<()> {
+                Ok(())
+            }
+
+            async fn detach_resource(&self, _context: ContextId, _blob: BlobId) -> Gpu3dResult<()> {
+                Ok(())
+            }
+
+            async fn submit<'a, Posted>(
+                &'a self,
+                submission: Submission<'a>,
+                posted: &'a mut Posted,
+            ) -> Gpu3dResult<()>
+            where
+                Posted: FnMut() + Send,
+            {
+                let _ = match submission.commands {
+                    CommandStream::Inline(slice) => slice.len(),
+                    CommandStream::Pages(range) => range.bytes as usize,
+                };
+                let rx = if submission.fence.is_some() {
+                    let (tx, rx) = oneshot::channel();
+                    self.state.lock().unwrap().pending_fences.push(tx);
+                    Some(rx)
+                } else {
+                    None
+                };
+                posted();
+                if let Some(rx) = rx {
+                    rx.await.unwrap_or(Ok(()))
+                } else {
+                    Ok(())
+                }
+            }
+
+            async fn fences(
+                &self,
+                _context: ContextId,
+                _ring: RingIndex,
+                after: FenceId,
+            ) -> Gpu3dResult<FenceId> {
+                Ok(after)
+            }
+        }
+
+        let _pool_turn = crate::memory::test_pool::serialise();
+        let (listener, connector) = crate::ipc_listener(4);
+
+        let boot_fs = BootFs::new(EmbeddedBootFs::new(&[], &[]), BOOT_DEVICE);
+        let ns = Namespace::<UnsupportedStorage>::new(MountTable::new(boot_fs, 4));
+        let mut root_auth = ProcessAuthority::root();
+        root_auth.grant_device_classes(crate::DeviceClassRights::GPU);
+        let container = Arc::new(
+            poll_ready(LinuxContainer::create(
+                ContainerId::new(NonZeroU64::new(501).unwrap()),
+                &root_auth,
+                &ns,
+                root_auth.clone(),
+                ContainerConfig {
+                    root: ContainerMountSpec {
+                        source_path: String::from("/"),
+                        target_path: String::from("/"),
+                        rights: DirectoryAuthorityRights::READ
+                            | DirectoryAuthorityRights::WRITE
+                            | DirectoryAuthorityRights::EXECUTE,
+                        sharing: ContainerMountSharing::Shared,
+                    },
+                    mounts: Vec::new(),
+                    shared_owner: SharedOwner { uid: 0, gid: 0 },
+                    credentials: Credentials::root(),
+                    hostname: UtsField::from_bytes(b"gpu-bridge-box").unwrap(),
+                    domainname: UtsField::from_bytes(b"").unwrap(),
+                    socket_bridges: alloc::vec![crate::ContainerSocketBridge {
+                        path: String::from("/run/wayland-0"),
+                        connector,
+                    }],
+                },
+            ))
+            .expect("create GPU container with socket bridge"),
+        );
+        container.set_gpu_3d_available(true);
+
+        let fake_gpu = BridgeFakeGpu3d::new();
+        let (gpu_shared, gpu_control, gpu_submit) = gpu3d_channels(fake_gpu.capabilities());
+        let gpu_service = Gpu3dService::from_shared(gpu_shared.clone());
+
+        let cpu = NativeTestCpu {
+            isa: helios_hal::native::InstructionSet::X86_64,
+            user_end: 1usize << 32,
+        };
+        let executor = crate::Executor::new(
+            crate::ExecutorGroup::new(crate::test_support::single_node_pool(1)),
+            ProgressCounter::new(),
+            ProcessorId::new(0),
+        );
+        let spawner = executor.spawner(cpu.clone());
+        let timer = executor.timer(cpu.clone());
+        let runtime_state: HostRuntimeState<
+            NativeTestCpu,
+            crate::test_support::TestNetworkService,
+            UnsupportedStorage,
+            crate::NoVsock,
+        > = crate::RuntimeState::new(
+            cpu.timebase(),
+            1,
+            0,
+            crate::BootPayload::for_tests(),
+            GuestIsa::for_build_target(
+                crate::test_support::TestCpu::with_entropy(0).native_feature_probe(),
+            ),
+        );
+        runtime_state.install_root_entropy(triomphe::Arc::new(
+            crate::RootEntropy::from_platform(
+                &cpu,
+                None,
+                None,
+                crate::MachineGeneration::new(None),
+            )
+            .expect("test CPU has entropy"),
+        ));
+        runtime_state.install_gpu3d_service(gpu_service);
+
+        let instance_registry = crate::InstanceRegistry::new();
+        let launched_instance = instance_registry.register("linux-gpu-bridge-client", 1);
+        let instance_id = launched_instance.id();
+        let instance_spawner =
+            spawner.instance_spawner(crate::TaskFunding::Instance, &launched_instance);
+
+        let space = Arc::new(cpu.create_space().expect("create test space"));
+        let user = cpu.user_range();
+        let native_spaces = crate::NativeSpaceRegistry::new();
+        let swap_registration = Arc::new(native_spaces.register(
+            Arc::clone(&space),
+            crate::MemoryOwner::new(instance_id.raw()),
+            0,
+        ));
+
+        let pid = NonZeroU32::new(9).unwrap();
+        let mut process = Process::<
+            LinuxResources<crate::test_support::TestNetworkService, crate::NoVsock>,
+        >::new(Abi::X86_64, pid, 0x10_0000);
+
+        let exec_context = ProgramExecContext {
+            cpu: cpu.clone(),
+            timer: timer.clone(),
+            spawner: spawner.clone(),
+            runtime_state: runtime_state.clone(),
+            instance_registry,
+            parent_instance_id: None,
+            read_serial: |_, _| {},
+            write_serial: crate::DebugSerialWriter::of::<super::test_store::DiscardPort>(),
+        };
+        let output_mode = OutputMode::Serial;
+        let tty = LinuxTtyState::new(&root_auth, &output_mode, instance_id);
+        let shared = Arc::new(LinuxShared {
+            cpu: cpu.clone(),
+            timer,
+            spawner: instance_spawner,
+            runtime_state: runtime_state.clone(),
+            exec_runtime: LinuxExecRuntime {
+                exec_context,
+                native_spaces,
+                wasm: None,
+            },
+            read_serial: |_, _| {},
+            write_serial: crate::DebugSerialWriter::of::<super::test_store::DiscardPort>(),
+            output_mode,
+            launched_instance,
+            signal_state: WasixSignalState::new(),
+            container: Arc::clone(&container),
+            grants: LinuxGrants::derive(&root_auth),
+            pid,
+            ppid: 0,
+            exe_path: String::from("/bin/vk-client"),
+            argv: alloc::vec![String::from("/bin/vk-client")],
+            env: Vec::new(),
+            auxv: Vec::new(),
+            cwd_handle: process.cwd_handle(),
+            descriptors_handle: process.descriptors_handle(),
+            credentials_handle: process.credentials_handle(),
+            maps_source: process.maps_source(),
+            proc_signals: process.process_signals(),
+            tty: spin::Mutex::new(tty),
+            serial_peek: spin::Mutex::new(Vec::new()),
+            clock: spin::Mutex::new(crate::KernelClock::new(cpu.clone(), runtime_state)),
+            abi: Abi::X86_64,
+            registers: Abi::X86_64.system_call_registers(),
+            user,
+            stack_top: 0x80_0000,
+            stack_base: 0x70_0000,
+            image_end: 0x10_0000,
+            sigreturn_trampoline: 0,
+            maps: spin::Mutex::new(Vec::new()),
+            space: Arc::clone(&space),
+            swap_registration,
+            shared_mem: Arc::new(spin::Mutex::new(SharedMemoryTable::new())),
+            process_cpu_ticks: AtomicU64::new(0),
+            process_sys_ticks: AtomicU64::new(0),
+            peak_rss_kib: AtomicU64::new(0),
+            syslog_cursor: spin::Mutex::new(0),
+            syslog_clear_after: AtomicU64::new(0),
+            fatal_error: spin::Mutex::new(None),
+            exec_handoff: spin::Mutex::new(None),
+            running_tasks: AtomicUsize::new(0),
+            tasks_drained: helios_sync::Notify::new(),
+        });
+        let mut platform = LinuxThreadPlatform::new(Arc::clone(&shared), pid);
+        let mut thread = DummyThread;
+
+        let scratch = 0x20_0000u64;
+        space
+            .map(
+                VirtRange::new(VirtAddr::new(scratch as usize), 16 * PhysFrame::SIZE),
+                &[],
+                PageFlags::READ | PageFlags::WRITE,
+            )
+            .expect("map scratch");
+
+        const SYS_CLOSE: u64 = 3;
+        const SYS_POLL: u64 = 7;
+        const SYS_IOCTL: u64 = 16;
+        const SYS_SOCKET: u64 = 41;
+        const SYS_CONNECT: u64 = 42;
+        const SYS_SENDMSG: u64 = 46;
+        const SYS_RECVMSG: u64 = 47;
+        const SYS_FCNTL: u64 = 72;
+        const SYS_OPENAT: u64 = 257;
+
+        const AF_UNIX: u64 = 1;
+        const SOCK_STREAM: u64 = 1;
+        const SOL_SOCKET: u64 = 1;
+        const SCM_RIGHTS: i32 = 1;
+        const MSG_CMSG_CLOEXEC: u64 = 0x4000_0000;
+        const F_GETFD: u64 = 1;
+        const FD_CLOEXEC: u64 = 1;
+        const AT_FDCWD: u64 = (-100i64) as u64;
+        const O_RDWR: u64 = 2;
+        const O_CLOEXEC: u64 = 0o200_0000;
+        const POLLIN: i16 = 0x0001;
+
+        let neg = |errno: u64| errno.wrapping_neg();
+        let write_mem = |addr: u64, bytes: &[u8]| {
+            space
+                .write(VirtAddr::new(addr as usize), bytes)
+                .expect("write test guest memory");
+        };
+        let read_mem = |addr: u64, len: usize| -> Vec<u8> {
+            let mut buf = alloc::vec![0u8; len];
+            space
+                .read(VirtAddr::new(addr as usize), &mut buf)
+                .expect("read test guest memory");
+            buf
+        };
+
+        let gpu_cpu = crate::test_support::TestCpu::without_entropy();
+        let work = Box::pin(async {
+            let dispatch_sys = async |proc: &mut Process<
+                LinuxResources<crate::test_support::TestNetworkService, crate::NoVsock>,
+            >,
+                                      plat: &mut LinuxThreadPlatform<
+                NativeTestCpu,
+                crate::test_support::TestNetworkService,
+                crate::test_support::UnsupportedStorage,
+                crate::NoVsock,
+                NativeSpace<DummyTables>,
+            >,
+                                      thr: &mut DummyThread,
+                                      number: u64,
+                                      arguments: [u64; 6]|
+                   -> u64 {
+                let mut memory = shared.linux_memory(None);
+                match Box::pin(syscall::dispatch(
+                    proc,
+                    Call { number, arguments },
+                    &mut memory,
+                    thr,
+                    plat,
+                ))
+                .await
+                {
+                    ControlFlow::Continue(SyscallOutcome::Return(value)) => value,
+                    other => panic!("unexpected syscall outcome for #{number}: {other:?}"),
+                }
+            };
+
+            // 1. Connect Linux client to granted `/run/wayland-0` bridge.
+            let sock_fd = dispatch_sys(
+                &mut process,
+                &mut platform,
+                &mut thread,
+                SYS_SOCKET,
+                [AF_UNIX, SOCK_STREAM, 0, 0, 0, 0],
+            )
+            .await;
+            assert!((sock_fd as i64) >= 0);
+            let sa_addr = scratch;
+            let path = b"/run/wayland-0";
+            let mut sa = alloc::vec![0u8; 2 + path.len() + 1];
+            sa[0..2].copy_from_slice(&(AF_UNIX as u16).to_le_bytes());
+            sa[2..2 + path.len()].copy_from_slice(path);
+            write_mem(sa_addr, &sa);
+            assert_eq!(
+                dispatch_sys(
+                    &mut process,
+                    &mut platform,
+                    &mut thread,
+                    SYS_CONNECT,
+                    [sock_fd, sa_addr, sa.len() as u64, 0, 0, 0],
+                )
+                .await,
+                0
+            );
+            let server = listener
+                .accept()
+                .await
+                .expect("accept")
+                .expect("server endpoint");
+
+            // 2. Open `/dev/dri/renderD128`, init Venus context, create a 16 KiB blob,
+            //    submit a fenced execbuffer (producing an out sync_file + timeline syncobj),
+            //    and export PRIME dma-buf + syncobj fds.
+            let path_addr = scratch + 0x100;
+            write_mem(path_addr, b"/dev/dri/renderD128\0");
+            let drm_fd = dispatch_sys(
+                &mut process,
+                &mut platform,
+                &mut thread,
+                SYS_OPENAT,
+                [AT_FDCWD, path_addr, O_RDWR | O_CLOEXEC, 0, 0, 0],
+            )
+            .await;
+            assert!((drm_fd as i64) >= 0, "open renderD128 failed: {drm_fd}");
+
+            let params_addr = scratch + 0x200;
+            let mut ctx_params = [0u8; 32];
+            ctx_params[0..8].copy_from_slice(&VIRTGPU_CONTEXT_PARAM_CAPSET_ID.to_le_bytes());
+            ctx_params[8..16].copy_from_slice(&4u64.to_le_bytes());
+            ctx_params[16..24].copy_from_slice(&VIRTGPU_CONTEXT_PARAM_NUM_RINGS.to_le_bytes());
+            ctx_params[24..32].copy_from_slice(&2u64.to_le_bytes());
+            write_mem(params_addr, &ctx_params);
+            let ci_addr = scratch + 0x240;
+            let mut ci = [0u8; 16];
+            ci[0..4].copy_from_slice(&2u32.to_le_bytes());
+            ci[8..16].copy_from_slice(&params_addr.to_le_bytes());
+            write_mem(ci_addr, &ci);
+            assert_eq!(
+                dispatch_sys(
+                    &mut process,
+                    &mut platform,
+                    &mut thread,
+                    SYS_IOCTL,
+                    [
+                        drm_fd,
+                        DRM_IOCTL_VIRTGPU_CONTEXT_INIT as u64,
+                        ci_addr,
+                        0,
+                        0,
+                        0
+                    ],
+                )
+                .await,
+                0
+            );
+
+            let cb_addr = scratch + 0x280;
+            let mut cb = [0u8; 48];
+            cb[0..4].copy_from_slice(&VIRTGPU_BLOB_MEM_HOST3D.to_le_bytes());
+            cb[4..8].copy_from_slice(&VIRTGPU_BLOB_FLAG_USE_SHAREABLE.to_le_bytes());
+            cb[16..24].copy_from_slice(&16384u64.to_le_bytes());
+            cb[40..48].copy_from_slice(&1u64.to_le_bytes());
+            write_mem(cb_addr, &cb);
+            assert_eq!(
+                dispatch_sys(
+                    &mut process,
+                    &mut platform,
+                    &mut thread,
+                    SYS_IOCTL,
+                    [
+                        drm_fd,
+                        DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB as u64,
+                        cb_addr,
+                        0,
+                        0,
+                        0,
+                    ],
+                )
+                .await,
+                0
+            );
+            let cb_out = read_mem(cb_addr, 48);
+            let bo_handle = u32::from_le_bytes(cb_out[8..12].try_into().unwrap());
+            let res_handle = u32::from_le_bytes(cb_out[12..16].try_into().unwrap());
+
+            // Create timeline syncobj for explicit release / acquire testing.
+            let sc_addr = scratch + 0x2e0;
+            write_mem(sc_addr, &[0u8; 8]);
+            assert_eq!(
+                dispatch_sys(
+                    &mut process,
+                    &mut platform,
+                    &mut thread,
+                    SYS_IOCTL,
+                    [drm_fd, DRM_IOCTL_SYNCOBJ_CREATE as u64, sc_addr, 0, 0, 0],
+                )
+                .await,
+                0
+            );
+            let syncobj_handle = u32::from_le_bytes(read_mem(sc_addr, 4).try_into().unwrap());
+
+            // Submit fenced execbuffer targeting `bo_handle` and producing an out sync_file fd.
+            let bo_list_addr = scratch + 0x300;
+            write_mem(bo_list_addr, &bo_handle.to_le_bytes());
+            let cmd_addr = scratch + 0x310;
+            write_mem(cmd_addr, &[1, 2, 3, 4]);
+            let eb_addr = scratch + 0x340;
+            let mut eb = [0u8; 64];
+            eb[0..4].copy_from_slice(
+                &(VIRTGPU_EXECBUF_FENCE_FD_OUT | VIRTGPU_EXECBUF_RING_IDX).to_le_bytes(),
+            );
+            eb[4..8].copy_from_slice(&4u32.to_le_bytes());
+            eb[8..16].copy_from_slice(&cmd_addr.to_le_bytes());
+            eb[16..24].copy_from_slice(&bo_list_addr.to_le_bytes());
+            eb[24..28].copy_from_slice(&1u32.to_le_bytes());
+            eb[28..32].copy_from_slice(&(-1i32).to_le_bytes());
+            eb[32..36].copy_from_slice(&0u32.to_le_bytes());
+            write_mem(eb_addr, &eb);
+            assert_eq!(
+                dispatch_sys(
+                    &mut process,
+                    &mut platform,
+                    &mut thread,
+                    SYS_IOCTL,
+                    [
+                        drm_fd,
+                        DRM_IOCTL_VIRTGPU_EXECBUFFER as u64,
+                        eb_addr,
+                        0,
+                        0,
+                        0
+                    ],
+                )
+                .await,
+                0
+            );
+            let out_fence_fd = i32::from_le_bytes(read_mem(eb_addr + 28, 4).try_into().unwrap());
+            assert!(out_fence_fd >= 3);
+
+            // Export PRIME dma-buf fd.
+            let ph_addr = scratch + 0x3a0;
+            let mut ph = [0u8; 12];
+            ph[0..4].copy_from_slice(&bo_handle.to_le_bytes());
+            ph[4..8].copy_from_slice(&(DRM_CLOEXEC | DRM_RDWR).to_le_bytes());
+            write_mem(ph_addr, &ph);
+            assert_eq!(
+                dispatch_sys(
+                    &mut process,
+                    &mut platform,
+                    &mut thread,
+                    SYS_IOCTL,
+                    [
+                        drm_fd,
+                        DRM_IOCTL_PRIME_HANDLE_TO_FD as u64,
+                        ph_addr,
+                        0,
+                        0,
+                        0,
+                    ],
+                )
+                .await,
+                0
+            );
+            let dmabuf_fd = i32::from_le_bytes(read_mem(ph_addr + 8, 4).try_into().unwrap());
+            assert!(dmabuf_fd >= 3);
+
+            // Exercise DMA_BUF_IOCTL_IMPORT_SYNC_FILE on the exported dma-buf.
+            let imp_addr = scratch + 0x3c0;
+            let mut imp = [0u8; 8];
+            imp[0..4].copy_from_slice(&(DMA_BUF_SYNC_RW as u32).to_le_bytes());
+            imp[4..8].copy_from_slice(&out_fence_fd.to_le_bytes());
+            write_mem(imp_addr, &imp);
+            assert_eq!(
+                dispatch_sys(
+                    &mut process,
+                    &mut platform,
+                    &mut thread,
+                    SYS_IOCTL,
+                    [
+                        dmabuf_fd as u64,
+                        DMA_BUF_IOCTL_IMPORT_SYNC_FILE as u64,
+                        imp_addr,
+                        0,
+                        0,
+                        0,
+                    ],
+                )
+                .await,
+                0
+            );
+
+            // Export syncobj fd (flags == 0 -> DrmFd::SyncObj).
+            let sh_addr = scratch + 0x3e0;
+            let mut sh = [0u8; 16];
+            sh[0..4].copy_from_slice(&syncobj_handle.to_le_bytes());
+            write_mem(sh_addr, &sh);
+            assert_eq!(
+                dispatch_sys(
+                    &mut process,
+                    &mut platform,
+                    &mut thread,
+                    SYS_IOCTL,
+                    [
+                        drm_fd,
+                        DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD as u64,
+                        sh_addr,
+                        0,
+                        0,
+                        0,
+                    ],
+                )
+                .await,
+                0
+            );
+            let syncobj_fd = i32::from_le_bytes(read_mem(sh_addr + 8, 4).try_into().unwrap());
+            assert!(syncobj_fd >= 3);
+
+            // Helper to assemble `sendmsg` with `SCM_RIGHTS`.
+            let msghdr_addr = scratch + 0x500;
+            let iov_addr = scratch + 0x580;
+            let cmsg_addr = scratch + 0x600;
+            let data_addr = scratch + 0x700;
+            let build_sendmsg = |payload: &[u8], fds: &[i32]| {
+                write_mem(data_addr, payload);
+                let mut iov = [0u8; 16];
+                iov[0..8].copy_from_slice(&data_addr.to_le_bytes());
+                iov[8..16].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+                write_mem(iov_addr, &iov);
+
+                let cmsg_len = 16 + fds.len() * 4;
+                let padded_len = (cmsg_len + 7) & !7;
+                let mut cmsg = alloc::vec![0u8; padded_len];
+                cmsg[0..8].copy_from_slice(&(cmsg_len as u64).to_le_bytes());
+                cmsg[8..12].copy_from_slice(&(SOL_SOCKET as i32).to_le_bytes());
+                cmsg[12..16].copy_from_slice(&SCM_RIGHTS.to_le_bytes());
+                for (idx, &fd) in fds.iter().enumerate() {
+                    cmsg[16 + idx * 4..16 + (idx + 1) * 4].copy_from_slice(&fd.to_le_bytes());
+                }
+                write_mem(cmsg_addr, &cmsg);
+
+                let mut hdr = [0u8; 56];
+                hdr[16..24].copy_from_slice(&iov_addr.to_le_bytes());
+                hdr[24..32].copy_from_slice(&1u64.to_le_bytes());
+                hdr[32..40].copy_from_slice(&cmsg_addr.to_le_bytes());
+                hdr[40..48].copy_from_slice(&(padded_len as u64).to_le_bytes());
+                write_mem(msghdr_addr, &hdr);
+            };
+
+            // 3. Security check: smuggling `/dev/dri/renderD128` via SCM_RIGHTS is
+            //    refused atomically with EOPNOTSUPP and leaks zero bytes.
+            build_sendmsg(b"smuggle-drm", &[drm_fd as i32]);
+            assert_eq!(
+                dispatch_sys(
+                    &mut process,
+                    &mut platform,
+                    &mut thread,
+                    SYS_SENDMSG,
+                    [sock_fd, msghdr_addr, 0, 0, 0, 0],
+                )
+                .await,
+                neg(95), // EOPNOTSUPP
+            );
+            assert!(!server.readiness().readable);
+
+            // 4. Send [dmabuf_fd, out_fence_fd, syncobj_fd] over `/run/wayland-0` -> Wasm!
+            build_sendmsg(b"wl-dmabuf", &[dmabuf_fd, out_fence_fd, syncobj_fd]);
+            assert_eq!(
+                dispatch_sys(
+                    &mut process,
+                    &mut platform,
+                    &mut thread,
+                    SYS_SENDMSG,
+                    [sock_fd, msghdr_addr, 0, 0, 0, 0],
+                )
+                .await,
+                9
+            );
+            let msg = server
+                .recv_message(64)
+                .await
+                .expect("Wasm recv_message")
+                .expect("dmabuf message");
+            assert_eq!(&msg.bytes[..], b"wl-dmabuf");
+            assert_eq!(msg.attachments.len(), 3);
+            let mut it = msg.attachments.into_iter();
+            let crate::IpcAttachment::GpuBuffer(gpu_buf) = it.next().unwrap() else {
+                panic!("expected GpuBuffer");
+            };
+            let crate::IpcAttachment::Timeline(acquire_tl) = it.next().unwrap() else {
+                panic!("expected Timeline");
+            };
+            let crate::IpcAttachment::SignalSource(syncobj_src) = it.next().unwrap() else {
+                panic!("expected SignalSource");
+            };
+
+            assert_eq!(gpu_buf.size(), 16384);
+            assert_eq!(gpu_buf.blob_id().raw(), res_handle);
+
+            // Mint a validated `GpuImage` (as `wayland-bridge` does from `zwp_linux_dmabuf_v1`).
+            let gpu_img = gpu_buf
+                .image(
+                    DisplayMode {
+                        width: 64,
+                        height: 64,
+                    },
+                    PixelFormat::Bgra8888,
+                    0,
+                    256,
+                )
+                .expect("64x64 BGRA fits in 16384 bytes");
+            assert_eq!(gpu_img.layout().blob.raw(), res_handle);
+
+            // Close Linux dmabuf_fd and out_fence_fd; retire GPU fence -> Wasm acquire timeline wakes!
+            assert_eq!(
+                dispatch_sys(
+                    &mut process,
+                    &mut platform,
+                    &mut thread,
+                    SYS_CLOSE,
+                    [dmabuf_fd as u64, 0, 0, 0, 0, 0],
+                )
+                .await,
+                0
+            );
+            assert_eq!(
+                dispatch_sys(
+                    &mut process,
+                    &mut platform,
+                    &mut thread,
+                    SYS_CLOSE,
+                    [out_fence_fd as u64, 0, 0, 0, 0, 0],
+                )
+                .await,
+                0
+            );
+            assert_eq!(acquire_tl.value(), Ok(0));
+            fake_gpu.retire_all();
+            for _ in 0..8 {
+                crate::yield_now().await;
+            }
+            assert_eq!(acquire_tl.value(), Ok(1));
+            acquire_tl.wait(1).await.unwrap();
+
+            // Wasm signaling the imported syncobj advances Linux DRM_IOCTL_SYNCOBJ_QUERY!
+            syncobj_src.signal(4).unwrap();
+            let handles_addr = scratch + 0x420;
+            let points_addr = scratch + 0x430;
+            let q_addr = scratch + 0x440;
+            write_mem(handles_addr, &syncobj_handle.to_le_bytes());
+            write_mem(points_addr, &0u64.to_le_bytes());
+            let mut q = [0u8; 24];
+            q[0..8].copy_from_slice(&handles_addr.to_le_bytes());
+            q[8..16].copy_from_slice(&points_addr.to_le_bytes());
+            q[16..20].copy_from_slice(&1u32.to_le_bytes());
+            write_mem(q_addr, &q);
+            assert_eq!(
+                dispatch_sys(
+                    &mut process,
+                    &mut platform,
+                    &mut thread,
+                    SYS_IOCTL,
+                    [drm_fd, DRM_IOCTL_SYNCOBJ_QUERY as u64, q_addr, 0, 0, 0],
+                )
+                .await,
+                0
+            );
+            assert_eq!(
+                u64::from_le_bytes(read_mem(points_addr, 8).try_into().unwrap()),
+                4
+            );
+
+            // 5. Reverse direction: Wasm sends a release Timeline (like `image-surface.present`'s
+            //    returned `retired` timeline) -> Linux `recvmsg(MSG_CMSG_CLOEXEC)` receives a
+            //    `DrmSyncFile` fd waitable via `poll` and `SYNC_IOC_FILE_INFO`!
+            let release_src = TimelineSource::new(0);
+            server
+                .send_message(
+                    b"release",
+                    alloc::vec![crate::IpcAttachment::Timeline(release_src.reader())],
+                )
+                .await
+                .expect("Wasm send release fence");
+
+            let mut iov = [0u8; 16];
+            iov[0..8].copy_from_slice(&data_addr.to_le_bytes());
+            iov[8..16].copy_from_slice(&64u64.to_le_bytes());
+            write_mem(iov_addr, &iov);
+            write_mem(cmsg_addr, &[0u8; 64]);
+            let mut hdr = [0u8; 56];
+            hdr[16..24].copy_from_slice(&iov_addr.to_le_bytes());
+            hdr[24..32].copy_from_slice(&1u64.to_le_bytes());
+            hdr[32..40].copy_from_slice(&cmsg_addr.to_le_bytes());
+            hdr[40..48].copy_from_slice(&64u64.to_le_bytes());
+            write_mem(msghdr_addr, &hdr);
+
+            let n = dispatch_sys(
+                &mut process,
+                &mut platform,
+                &mut thread,
+                SYS_RECVMSG,
+                [sock_fd, msghdr_addr, MSG_CMSG_CLOEXEC, 0, 0, 0],
+            )
+            .await;
+            assert_eq!(n, 7);
+            assert_eq!(read_mem(data_addr, 7), b"release");
+            let cmsg = read_mem(cmsg_addr, 24);
+            let rel_sf_fd = i32::from_le_bytes(cmsg[16..20].try_into().unwrap()) as u64;
+            assert!(rel_sf_fd >= 3);
+
+            // FD_CLOEXEC honored.
+            assert_eq!(
+                dispatch_sys(
+                    &mut process,
+                    &mut platform,
+                    &mut thread,
+                    SYS_FCNTL,
+                    [rel_sf_fd, F_GETFD, 0, 0, 0, 0],
+                )
+                .await,
+                FD_CLOEXEC
+            );
+
+            // Before compositor signals release: poll(0) returns 0 and SYNC_IOC_FILE_INFO status == 0.
+            let pfd_addr = scratch + 0x480;
+            let mut pfd = [0u8; 8];
+            pfd[0..4].copy_from_slice(&(rel_sf_fd as i32).to_le_bytes());
+            pfd[4..6].copy_from_slice(&POLLIN.to_le_bytes());
+            write_mem(pfd_addr, &pfd);
+            assert_eq!(
+                dispatch_sys(
+                    &mut process,
+                    &mut platform,
+                    &mut thread,
+                    SYS_POLL,
+                    [pfd_addr, 1, 0, 0, 0, 0],
+                )
+                .await,
+                0
+            );
+            let sfi_addr = scratch + 0x4a0;
+            write_mem(sfi_addr, &[0u8; 56]);
+            assert_eq!(
+                dispatch_sys(
+                    &mut process,
+                    &mut platform,
+                    &mut thread,
+                    SYS_IOCTL,
+                    [rel_sf_fd, SYNC_IOC_FILE_INFO as u64, sfi_addr, 0, 0, 0],
+                )
+                .await,
+                0
+            );
+            assert_eq!(
+                i32::from_le_bytes(read_mem(sfi_addr + 32, 4).try_into().unwrap()),
+                0
+            );
+
+            // Compositor signals release fence to 1 -> poll immediately returns POLLIN and status == 1!
+            release_src.signal(1).unwrap();
+            assert_eq!(
+                dispatch_sys(
+                    &mut process,
+                    &mut platform,
+                    &mut thread,
+                    SYS_POLL,
+                    [pfd_addr, 1, 0, 0, 0, 0],
+                )
+                .await,
+                1
+            );
+            assert_eq!(
+                i16::from_le_bytes(read_mem(pfd_addr + 6, 2).try_into().unwrap()) & POLLIN,
+                POLLIN
+            );
+            write_mem(sfi_addr, &[0u8; 56]);
+            assert_eq!(
+                dispatch_sys(
+                    &mut process,
+                    &mut platform,
+                    &mut thread,
+                    SYS_IOCTL,
+                    [rel_sf_fd, SYNC_IOC_FILE_INFO as u64, sfi_addr, 0, 0, 0],
+                )
+                .await,
+                0
+            );
+            assert_eq!(
+                i32::from_le_bytes(read_mem(sfi_addr + 32, 4).try_into().unwrap()),
+                1
+            );
+
+            // 6. Close `/dev/dri/renderD128` while `gpu_img` is still held: blob stays pinned;
+            //    once `gpu_buf` and `gpu_img` drop, virtio-gpu cleanly destroys the blob!
+            assert_eq!(
+                dispatch_sys(
+                    &mut process,
+                    &mut platform,
+                    &mut thread,
+                    SYS_CLOSE,
+                    [drm_fd, 0, 0, 0, 0, 0],
+                )
+                .await,
+                0
+            );
+            for _ in 0..8 {
+                crate::yield_now().await;
+            }
+            assert!(
+                !fake_gpu.destroyed_blobs().contains(&res_handle),
+                "blob must stay pinned while presented GpuImage is alive"
+            );
+            drop(gpu_buf);
+            drop(gpu_img);
+            for _ in 0..16 {
+                crate::yield_now().await;
+            }
+            assert!(
+                fake_gpu.destroyed_blobs().contains(&res_handle),
+                "blob must be destroyed once last GpuImage drops"
+            );
+        });
+
+        futures_lite::future::block_on(async {
+            let servers = pin!(async {
+                futures::future::join(
+                    serve_control(&fake_gpu, &gpu_shared, &gpu_control),
+                    serve_submit(&fake_gpu, &gpu_submit, &gpu_cpu),
+                )
+                .await;
+            });
+            futures_lite::future::or(
+                async {
+                    let _: () = work.await;
+                    Some(())
+                },
+                async {
+                    servers.await;
+                    None
+                },
+            )
+            .await
+            .expect("GPU servers must stay alive during test");
+        });
         drop(executor);
     }
 }

@@ -2504,6 +2504,24 @@ impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher>
             SocketTime::Linger => options.linger = time,
         });
     }
+
+    /// Records the path MTU discovery policy (`IP_MTU_DISCOVER` / `IPV6_MTU_DISCOVER`).
+    pub fn set_pmtu_discover(&self, ipv6: bool, mode: PmtuDiscoverMode) {
+        self.with_options_mut(|options| {
+            if ipv6 {
+                options.pmtu_discover_v6 = mode;
+            } else {
+                options.pmtu_discover_v4 = mode;
+            }
+        });
+    }
+
+    /// Records sticky `IPV6_PKTINFO` ancillary configuration.
+    pub fn set_sticky_ipv6_pktinfo(&self, info: StickyIpv6PktInfo) {
+        self.with_options_mut(|options| {
+            options.sticky_ipv6_pktinfo = info;
+        });
+    }
 }
 
 impl<Net: SocketNetwork> TcpSocket<Net> {
@@ -2574,12 +2592,56 @@ pub enum SocketFlag {
     KeepAlive,
     OobInline,
     PassCred,
+    RecvPktInfoV4,
+    RecvPktInfoV6,
+    RecvErrV4,
+    RecvErrV6,
 }
 
 impl SocketFlag {
-    const fn bit(self) -> u16 {
-        1 << self as u16
+    const fn bit(self) -> u32 {
+        1 << self as u32
     }
+}
+
+/// Path MTU discovery policy (`IP_MTU_DISCOVER` / `IPV6_MTU_DISCOVER`,
+/// Linux `include/uapi/linux/in.h` `IP_PMTUDISC_*`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PmtuDiscoverMode {
+    Dont = 0,
+    #[default]
+    Want = 1,
+    Do = 2,
+    Probe = 3,
+    Interface = 4,
+    Omit = 5,
+}
+
+impl PmtuDiscoverMode {
+    pub const fn from_i32(value: i32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Dont),
+            1 => Some(Self::Want),
+            2 => Some(Self::Do),
+            3 => Some(Self::Probe),
+            4 => Some(Self::Interface),
+            5 => Some(Self::Omit),
+            _ => None,
+        }
+    }
+
+    pub const fn as_i32(self) -> i32 {
+        self as i32
+    }
+}
+
+/// Sticky `IPV6_PKTINFO` ancillary state (`struct in6_pktinfo`,
+/// `include/uapi/linux/in6.h`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StickyIpv6PktInfo {
+    pub addr: [u8; 16],
+    pub ifindex: u32,
 }
 
 /// A sized socket option.
@@ -2626,13 +2688,16 @@ const DEFAULT_MULTICAST_TTL: u64 = 1;
 /// A socket's options, as the socket records them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SocketOptions {
-    flags: u16,
+    flags: u32,
     receive_buffer_size: u64,
     send_buffer_size: u64,
     receive_low_water: u64,
     send_low_water: u64,
     ttl: u8,
     multicast_ttl_v4: u64,
+    pmtu_discover_v4: PmtuDiscoverMode,
+    pmtu_discover_v6: PmtuDiscoverMode,
+    sticky_ipv6_pktinfo: StickyIpv6PktInfo,
     receive_timeout: Option<u64>,
     send_timeout: Option<u64>,
     connect_timeout: Option<u64>,
@@ -2651,6 +2716,12 @@ impl SocketOptions {
             send_low_water: DEFAULT_LOW_WATER_BYTES,
             ttl: Net::LIMITS.default_hop_limit,
             multicast_ttl_v4: DEFAULT_MULTICAST_TTL,
+            pmtu_discover_v4: PmtuDiscoverMode::Want,
+            pmtu_discover_v6: PmtuDiscoverMode::Want,
+            sticky_ipv6_pktinfo: StickyIpv6PktInfo {
+                addr: [0; 16],
+                ifindex: 0,
+            },
             receive_timeout: None,
             send_timeout: None,
             connect_timeout: None,
@@ -2695,6 +2766,20 @@ impl SocketOptions {
     /// The TTL / hop limit this socket's packets carry.
     pub const fn hop_limit(&self) -> u8 {
         self.ttl
+    }
+
+    /// Path MTU discovery policy (`IP_MTU_DISCOVER` / `IPV6_MTU_DISCOVER`).
+    pub const fn pmtu_discover(&self, ipv6: bool) -> PmtuDiscoverMode {
+        if ipv6 {
+            self.pmtu_discover_v6
+        } else {
+            self.pmtu_discover_v4
+        }
+    }
+
+    /// Sticky `IPV6_PKTINFO` ancillary state (`struct in6_pktinfo`).
+    pub const fn sticky_ipv6_pktinfo(&self) -> StickyIpv6PktInfo {
+        self.sticky_ipv6_pktinfo
     }
 }
 
@@ -3237,5 +3322,38 @@ mod tests {
                 "dropping feeder x_r must reclaim downstream cycle"
             );
         }
+    }
+
+    #[test]
+    fn pmtu_discover_and_pktinfo_options_default_and_round_trip() {
+        let socket = Socket::<CountingNetwork>::udp(SocketFamily::Ipv6);
+        let dup = socket.clone();
+        assert_eq!(
+            socket.options().pmtu_discover(false),
+            PmtuDiscoverMode::Want
+        );
+        assert_eq!(socket.options().pmtu_discover(true), PmtuDiscoverMode::Want);
+        assert!(!socket.options().flag(SocketFlag::RecvPktInfoV4));
+        assert!(!socket.options().flag(SocketFlag::RecvPktInfoV6));
+        assert!(!socket.options().flag(SocketFlag::RecvErrV4));
+        assert!(!socket.options().flag(SocketFlag::RecvErrV6));
+        assert_eq!(
+            socket.options().sticky_ipv6_pktinfo(),
+            StickyIpv6PktInfo::default()
+        );
+
+        socket.set_flag(SocketFlag::RecvPktInfoV6, true).unwrap();
+        socket.set_flag(SocketFlag::RecvErrV6, true).unwrap();
+        socket.set_pmtu_discover(true, PmtuDiscoverMode::Probe);
+        let sticky = StickyIpv6PktInfo {
+            addr: [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+            ifindex: 2,
+        };
+        socket.set_sticky_ipv6_pktinfo(sticky);
+
+        assert!(dup.options().flag(SocketFlag::RecvPktInfoV6));
+        assert!(dup.options().flag(SocketFlag::RecvErrV6));
+        assert_eq!(dup.options().pmtu_discover(true), PmtuDiscoverMode::Probe);
+        assert_eq!(dup.options().sticky_ipv6_pktinfo(), sticky);
     }
 }

@@ -1,17 +1,96 @@
-//! Immutable image capabilities. Cloning retains the blob atomically; dropping
-//! the last capability wakes device cleanup. Layout validation happens before
-//! taking a hold, and consumers cannot change the layout independently of it.
+//! Immutable image and presentation-only buffer capabilities. Cloning retains
+//! the blob atomically; dropping the last capability wakes device cleanup.
+//! Layout validation happens before taking a hold, and consumers cannot change
+//! the layout independently of it.
 
-use helios_hal::display::{BlobScanout, DisplayMode, PixelFormat};
+use helios_hal::display::{BlobId, BlobScanout, DisplayMode, PixelFormat};
 use triomphe::Arc;
+
+use crate::exec::{SharedTimeline, SignalTimeline, TimelineSource};
 
 use super::service::BlobShared;
 use super::{BlobHold, Gpu3dServiceError};
+
+/// Presentation-only reference to a GPU blob's storage, retaining the
+/// underlying blob (and keeping its session's renderer resources pinned) until
+/// the last handle and every [`GpuImage`] minted from it drop.
+///
+/// Grants neither command-submission nor CPU-mapping authority: consumers can
+/// only inspect its byte size, await its implicit readiness timeline, and bind
+/// a validated linear [`GpuImage`] layout for presentation or scanout.
+#[derive(Clone)]
+pub struct GpuBuffer {
+    hold: BlobHold,
+}
+
+impl core::fmt::Debug for GpuBuffer {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("GpuBuffer")
+            .field("blob", &self.blob_id().raw())
+            .field("size", &self.size())
+            .finish()
+    }
+}
+
+impl GpuBuffer {
+    pub(crate) fn new(blob: &Arc<BlobShared>) -> Self {
+        Self {
+            hold: BlobHold::new(blob),
+        }
+    }
+
+    /// The underlying virtio resource identifier.
+    pub fn blob_id(&self) -> BlobId {
+        self.hold.blob()
+    }
+
+    /// Total byte size of the backing GPU blob.
+    pub fn size(&self) -> u64 {
+        self.hold.shared().size()
+    }
+
+    /// Validate a linear pixel layout against [`Self::size`] and mint an
+    /// immutable [`GpuImage`] capability retaining the same blob.
+    pub fn image(
+        &self,
+        mode: DisplayMode,
+        format: PixelFormat,
+        offset: u32,
+        stride: u32,
+    ) -> Result<GpuImage, Gpu3dServiceError> {
+        GpuImage::new(self.hold.shared(), mode, format, offset, stride)
+    }
+
+    /// Implicit completion timeline for the most recent rendering work
+    /// targeting this buffer (value 1 = ready). Returns an already-signaled
+    /// timeline when no pending implicit fence is attached.
+    pub fn ready_timeline(&self) -> SharedTimeline {
+        self.hold
+            .shared()
+            .implicit_fence()
+            .unwrap_or_else(|| TimelineSource::new(1).reader())
+    }
+}
 
 #[derive(Clone)]
 pub struct GpuImage {
     layout: BlobScanout,
     hold: BlobHold,
+}
+
+impl core::fmt::Debug for GpuImage {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("GpuImage")
+            .field("blob", &self.layout.blob.raw())
+            .field("width", &self.layout.mode.width)
+            .field("height", &self.layout.mode.height)
+            .field("format", &self.layout.format)
+            .field("offset", &self.layout.offset)
+            .field("stride", &self.layout.stride)
+            .finish()
+    }
 }
 
 impl GpuImage {
