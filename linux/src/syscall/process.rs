@@ -26,12 +26,14 @@ use core::task::Poll;
 use helios_sync::Notify;
 use helios_unix::{ChildTermination, Signal};
 
+use super::namespace::{SUPPORTED_CLONE_NEW_FLAGS, UserNamespace, apply_new_userns_caps};
 use super::signal::ProcessSignals;
-use super::system::Credentials;
+use super::system::{CAP_SYS_ADMIN, Credentials};
 use super::thread::{
     CLONE_CHILD_CLEARTID, CLONE_CHILD_SETTID, CLONE_CLEAR_SIGHAND, CLONE_DETACHED, CLONE_FILES,
-    CLONE_FS, CLONE_IO, CLONE_PARENT, CLONE_PARENT_SETTID, CLONE_PIDFD, CLONE_SETTLS,
-    CLONE_SIGHAND, CLONE_SYSVSEM, CLONE_UNTRACED, CLONE_VFORK, CLONE_VM, ParsedClone, write_tid,
+    CLONE_FS, CLONE_IO, CLONE_NEWIPC, CLONE_NEWNET, CLONE_NEWNS, CLONE_NEWPID, CLONE_NEWUSER,
+    CLONE_NEWUTS, CLONE_PARENT, CLONE_PARENT_SETTID, CLONE_PIDFD, CLONE_SETTLS, CLONE_SIGHAND,
+    CLONE_SYSVSEM, CLONE_UNTRACED, CLONE_VFORK, CLONE_VM, ParsedClone, write_tid,
 };
 use super::{
     EFAULT, EINVAL, ENOMEM, EPERM, ESRCH, GroupLifecycle, Process, ProcessShared, Resources,
@@ -100,7 +102,8 @@ const ALLOWED_PROCESS_CLONE_FLAGS: u64 = CLONE_VM
     | CLONE_UNTRACED
     | CLONE_CHILD_SETTID
     | CLONE_IO
-    | CLONE_CLEAR_SIGHAND;
+    | CLONE_CLEAR_SIGHAND
+    | SUPPORTED_CLONE_NEW_FLAGS;
 
 /// One-shot completion latch shared between a `vfork`/`CLONE_VFORK` parent
 /// and child so the parent stays suspended until the child calls `execve` or
@@ -151,6 +154,11 @@ pub struct SpawnedProcess<R: Resources> {
     /// Address ranges marked `MADV_DONTFORK` that must be unmapped in the
     /// child's address space when `!share_vm`.
     pub dontfork_ranges: Vec<(u64, u64)>,
+    /// `CLONE_NEW*` namespace flags requested by `clone`/`clone3`.
+    pub clone_ns_flags: u64,
+    /// True when the child entered a different PID namespace from its parent
+    /// (via `CLONE_NEWPID` or a prior `unshare(CLONE_NEWPID)` / `setns`).
+    pub entered_new_pid_ns: bool,
 }
 
 /// Decoded arguments of `execve` / `execveat` handed to [`Thread::prepare_exec`].
@@ -359,7 +367,9 @@ pub(super) struct ProcessTreeRecord {
     pub pidfd: helios_unix::PidFd,
     pub signals: Arc<ProcessSignals>,
     pub credentials: Arc<spin::Mutex<Credentials>>,
+    pub user_ns: Arc<spin::Mutex<UserNamespace>>,
     pub sched: Arc<spin::Mutex<super::thread::ThreadSchedState>>,
+    pub ancestor: Option<(super::PidNamespace, NonZeroU32)>,
 }
 
 impl ProcessTreeRecord {
@@ -368,6 +378,7 @@ impl ProcessTreeRecord {
         namespace_id: u64,
         signals: Arc<ProcessSignals>,
         credentials: Arc<spin::Mutex<Credentials>>,
+        user_ns: Arc<spin::Mutex<UserNamespace>>,
         sched: Arc<spin::Mutex<super::thread::ThreadSchedState>>,
     ) -> Self {
         Self {
@@ -384,7 +395,9 @@ impl ProcessTreeRecord {
             pidfd: helios_unix::PidFd::new(pid, namespace_id),
             signals,
             credentials,
+            user_ns,
             sched,
+            ancestor: None,
         }
     }
 
@@ -407,6 +420,19 @@ pub(super) fn validate_process_clone_flags(
         return Err(EINVAL);
     }
     if flags & CLONE_SIGHAND != 0 && flags & CLONE_CLEAR_SIGHAND != 0 {
+        return Err(EINVAL);
+    }
+    // `kernel/fork.c` `copy_process` namespace flag conflict rules (Linux v6.12).
+    if flags & (CLONE_NEWNS | CLONE_FS) == (CLONE_NEWNS | CLONE_FS) {
+        return Err(EINVAL);
+    }
+    if flags & (CLONE_NEWUSER | CLONE_FS) == (CLONE_NEWUSER | CLONE_FS) {
+        return Err(EINVAL);
+    }
+    if flags & (CLONE_NEWIPC | CLONE_SYSVSEM) == (CLONE_NEWIPC | CLONE_SYSVSEM) {
+        return Err(EINVAL);
+    }
+    if flags & CLONE_PARENT != 0 && flags & (CLONE_NEWUSER | CLONE_NEWPID) != 0 {
         return Err(EINVAL);
     }
     if flags & CLONE_PIDFD != 0 {
@@ -513,35 +539,9 @@ pub(super) async fn clone_process<
     };
 
     let parent_pid = process.pid();
-    let (ppid, pgid, sid) = if parsed.flags & CLONE_PARENT != 0 {
-        if parent_pid.get() == 1 {
-            return errno(EINVAL);
-        }
-        let parent_ppid = process.shared.pids.ppid(parent_pid.get());
-        let pgid = process
-            .shared
-            .pids
-            .pgid(parent_pid.get())
-            .unwrap_or(parent_pid);
-        let sid = process
-            .shared
-            .pids
-            .sid(parent_pid.get())
-            .unwrap_or(parent_pid);
-        (parent_ppid, pgid, sid)
-    } else {
-        let pgid = process
-            .shared
-            .pids
-            .pgid(parent_pid.get())
-            .unwrap_or(parent_pid);
-        let sid = process
-            .shared
-            .pids
-            .sid(parent_pid.get())
-            .unwrap_or(parent_pid);
-        (parent_pid.get(), pgid, sid)
-    };
+    if parsed.flags & CLONE_PARENT != 0 && parent_pid.get() == 1 {
+        return errno(EINVAL);
+    }
 
     if parsed.flags & CLONE_PIDFD != 0
         && (parsed.pidfd == 0 || memory.check_writable(parsed.pidfd, 4).await.is_err())
@@ -549,23 +549,67 @@ pub(super) async fn clone_process<
         return errno(EFAULT);
     }
 
+    // Namespace validation and creation (`kernel/fork.c` `copy_process`).
+    let clone_ns_flags = parsed.flags & SUPPORTED_CLONE_NEW_FLAGS;
+    let parent_user_ns = process.user_ns();
+    let parent_creds = process.credentials.lock().clone();
+    let (child_user_ns_val, child_creds_val) = if parsed.flags & CLONE_NEWUSER != 0 {
+        let child_uns = match parent_user_ns
+            .create_child(parent_creds.user.effective, parent_creds.group.effective)
+        {
+            Ok(ns) => ns,
+            Err(err) => return errno(err),
+        };
+        let mut creds = parent_creds.clone();
+        apply_new_userns_caps(&mut creds, &child_uns);
+        (child_uns, creds)
+    } else {
+        (parent_user_ns.clone(), parent_creds.clone())
+    };
+
+    let other_ns_flags =
+        parsed.flags & (CLONE_NEWPID | CLONE_NEWNS | CLONE_NEWNET | CLONE_NEWIPC | CLONE_NEWUTS);
+    if other_ns_flags != 0
+        && !child_user_ns_val.ns_capable(&child_creds_val, &child_user_ns_val, CAP_SYS_ADMIN)
+    {
+        return errno(EPERM);
+    }
+
+    let base_pid_ns = process.shared.pid_ns_for_children.lock().clone();
+    let child_pid_ns = if parsed.flags & CLONE_NEWPID != 0 {
+        match base_pid_ns.create_child(child_user_ns_val.clone()) {
+            Ok(ns) => ns,
+            Err(err) => return errno(err),
+        }
+    } else {
+        base_pid_ns
+    };
+    let entered_new_pid_ns = child_pid_ns.id() != process.shared.pids.id();
+
     // Enforce container `RLIMIT_NPROC`.
     let nproc = process.limit(super::Resource::Nproc).current;
     if u64::from(process.shared.pids.process_count()) >= nproc {
         return errno(EAGAIN);
     }
 
-    let child_pid = match process.shared.pids.allocate_process() {
-        Ok(pid) => pid,
+    let pid_chain = match child_pid_ns.allocate_process_hierarchy() {
+        Ok(chain) => chain,
         Err(err) => return errno(err),
     };
+    let child_pid = pid_chain[0].1;
+    let parent_view_pid = pid_chain
+        .iter()
+        .find(|(ns, _)| ns.id() == process.shared.pids.id())
+        .map_or(child_pid, |(_, pid)| *pid);
 
     if parsed.flags & CLONE_PARENT_SETTID != 0
-        && write_tid(parsed.parent_tid, child_pid.get(), memory)
+        && write_tid(parsed.parent_tid, parent_view_pid.get(), memory)
             .await
             .is_err()
     {
-        process.shared.pids.release_process(child_pid);
+        for (ns, pid) in &pid_chain {
+            ns.release_process(*pid);
+        }
         return errno(EFAULT);
     }
 
@@ -599,11 +643,13 @@ pub(super) async fn clone_process<
                 .memory_id
                 .raw()
                 .wrapping_mul(0x9e37_79b9_7f4a_7c15))
-                ^ u64::from(child_pid.get()),
+                ^ u64::from(parent_view_pid.get())
+                ^ (child_pid_ns.id().wrapping_shl(17)),
         )
     };
 
-    let child_creds = Arc::new(spin::Mutex::new(process.credentials.lock().clone()));
+    let child_creds = Arc::new(spin::Mutex::new(child_creds_val));
+    let child_user_ns = Arc::new(spin::Mutex::new(child_user_ns_val));
     let child_sched = Arc::new(spin::Mutex::new(process.sched.lock().clone_for_fork()));
     let child_attrs = process.shared.attributes.lock().clone();
     let child_stdin_carry = process.shared.stdin_carry.lock().clone();
@@ -614,33 +660,70 @@ pub(super) async fn clone_process<
             .shared
             .signals
             .clone_for_fork(child_pid, share_sighand, clear_sighand);
-    child_signals.set_pgid(pgid.get());
+    let leaf_pgid = if entered_new_pid_ns {
+        child_pid
+    } else {
+        process
+            .shared
+            .pids
+            .pgid(parent_pid.get())
+            .unwrap_or(parent_pid)
+    };
+    child_signals.set_pgid(leaf_pgid.get());
     let child_thread_signals =
         child_signals.register_thread(child_pid, process.signals.current_mask());
     child_thread_signals.set_altstack(process.signals.clone_altstack());
 
-    let parent_tid_val = if parsed.flags & CLONE_PARENT != 0 {
-        ppid
-    } else {
-        process.tid.get()
-    };
-    let child_pidfd = process.shared.pids.register_child_process(
-        child_pid,
-        ppid,
-        parent_tid_val,
-        pgid,
-        sid,
-        exit_signal,
-        child_signals.clone(),
-        child_creds.clone(),
-        child_sched.clone(),
-    );
+    // Register the child across every PID namespace in `pid_chain` (root -> leaf)
+    // so ancestors observe the child under its ancestor PID while descendants
+    // only see their own PID subtree (`kernel/pid.c`).
+    let mut parent_pidfd: Option<helios_unix::PidFd> = None;
+    for idx in (0..pid_chain.len()).rev() {
+        let (ref ns, pid_in_ns) = pid_chain[idx];
+        let ancestor = (idx + 1 < pid_chain.len()).then(|| pid_chain[idx + 1].clone());
+        let parent_pid_in_ns = process.pid_in_namespace(ns.id());
+        let (ppid_in_ns, parent_tid_in_ns, pgid_in_ns, sid_in_ns) = match parent_pid_in_ns {
+            Some(p_pid) => {
+                let p_pgid = ns.pgid(p_pid.get()).unwrap_or(p_pid);
+                let p_sid = ns.sid(p_pid.get()).unwrap_or(p_pid);
+                if parsed.flags & CLONE_PARENT != 0 {
+                    let p_ppid = ns.ppid(p_pid.get());
+                    (p_ppid, p_ppid, p_pgid, p_sid)
+                } else {
+                    let p_tid = if ns.id() == process.shared.pids.id() {
+                        process.tid.get()
+                    } else {
+                        p_pid.get()
+                    };
+                    (p_pid.get(), p_tid, p_pgid, p_sid)
+                }
+            }
+            None => (0, 0, pid_in_ns, pid_in_ns),
+        };
+        let pidfd_here = ns.register_child_process(
+            pid_in_ns,
+            ppid_in_ns,
+            parent_tid_in_ns,
+            pgid_in_ns,
+            sid_in_ns,
+            exit_signal,
+            child_signals.clone(),
+            child_creds.clone(),
+            child_user_ns.clone(),
+            child_sched.clone(),
+            ancestor,
+        );
+        if ns.id() == process.shared.pids.id() {
+            parent_pidfd = Some(pidfd_here);
+        }
+    }
+    let child_pidfd = parent_pidfd.expect("parent PID namespace is in child pid_chain");
     let installed_pidfd = if parsed.flags & CLONE_PIDFD != 0 {
         let entry = super::Entry::<R>::new(helios_unix::FileDescriptor::PidFd(child_pidfd), true);
         let fd_num = match process.shared.descriptors.lock().insert_entry(entry) {
             Ok(fd) => fd,
             Err(err) => {
-                process.shared.pids.release_process(child_pid);
+                child_pid_ns.release_process(child_pid);
                 return super::io::descriptor_errno(err);
             }
         };
@@ -650,17 +733,18 @@ pub(super) async fn clone_process<
             .is_err()
         {
             let _ = process.shared.descriptors.lock().close(fd_num as i32);
-            process.shared.pids.release_process(child_pid);
+            child_pid_ns.release_process(child_pid);
             return errno(EFAULT);
         }
         Some(fd_num as i32)
     } else {
         None
     };
-    process.shared.pids.register_thread(
+    child_pid_ns.register_thread(
         child_pid,
         child_thread_signals.clone(),
         child_creds.clone(),
+        child_user_ns.clone(),
         child_sched.clone(),
     );
 
@@ -669,7 +753,7 @@ pub(super) async fn clone_process<
     let lifecycle = Arc::new(GroupLifecycle {
         threads: spin::Mutex::new(super::thread::ThreadGroup::new(
             child_pid,
-            process.shared.pids.clone(),
+            child_pid_ns.clone(),
             robust_list.clone(),
             child_seccomp.clone(),
             child_creds.clone(),
@@ -741,7 +825,9 @@ pub(super) async fn clone_process<
             abi: process.shared.abi,
             identity: helios_unix::ProcessIdentity::new(child_pid.into()),
             memory_id: child_memory_id,
-            pids: process.shared.pids.clone(),
+            pids: child_pid_ns.clone(),
+            pid_ns_for_children: spin::Mutex::new(child_pid_ns.clone()),
+            pid_chain,
             futex: process.shared.futex.clone(),
             descriptors: child_descriptors,
             cwd: child_cwd,
@@ -768,6 +854,7 @@ pub(super) async fn clone_process<
         tid: child_pid,
         signals: child_thread_signals,
         credentials: child_creds,
+        user_ns: child_user_ns,
         sched: child_sched,
         seccomp: child_seccomp,
         clear_child_tid: if parsed.flags & CLONE_CHILD_CLEARTID != 0 {
@@ -788,17 +875,19 @@ pub(super) async fn clone_process<
             tls,
             child_tid_addr,
             dontfork_ranges,
+            clone_ns_flags,
+            entered_new_pid_ns,
         })
         .await
     {
         Ok(()) => {
             if !child_memfds.is_empty() {
-                fs.sync_process_memfds(child_pid.get(), &child_memfds);
+                fs.sync_process_memfds(parent_view_pid.get(), &child_memfds);
             }
             if let Some(done) = vfork_done {
                 done.wait().await;
             }
-            u64::from(child_pid.get())
+            u64::from(parent_view_pid.get())
         }
         Err(error) => {
             if let Some(pidfd_num) = installed_pidfd {
@@ -807,7 +896,7 @@ pub(super) async fn clone_process<
             for shmid in inherited_shmids {
                 fs.shm_fork_rollback(shmid);
             }
-            process.shared.pids.release_process(child_pid);
+            child_pid_ns.release_process(child_pid);
             errno(match error {
                 SpawnError::OutOfMemory => ENOMEM,
                 SpawnError::Busy => EAGAIN,

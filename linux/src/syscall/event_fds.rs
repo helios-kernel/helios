@@ -318,26 +318,31 @@ pub(super) async fn pidfd_send_signal<R: Resources, M: UserMemory>(
         None
     };
 
-    let Some((target_signals, target_creds)) = process.shared.pids.lookup_process_by_pidfd(&handle)
+    let Some((target_signals, target_creds, target_user_ns)) =
+        process.shared.pids.lookup_process_by_pidfd(&handle)
     else {
         return errno(ESRCH);
     };
 
     let caller_tgid = process.pid();
     let caller_creds = process.credentials.lock().clone();
+    let caller_user_ns = process.user_ns();
     let target_creds = target_creds.lock().clone();
+    let target_uns = target_user_ns.lock().clone();
 
     if let Some(ref info) = parsed_info
         && (info.code >= 0 || info.code == SI_TKILL)
-        && target_signals.tgid() != caller_tgid
+        && handle.pid() != caller_tgid
     {
         return errno(EPERM);
     }
     if !can_signal(
         &process.shared.pids,
+        &caller_user_ns,
         caller_tgid,
         &caller_creds,
-        target_signals.tgid(),
+        &target_uns,
+        handle.pid(),
         &target_creds,
         signal,
     ) {
@@ -358,8 +363,8 @@ pub(super) async fn pidfd_send_signal<R: Resources, M: UserMemory>(
             },
             None => SigInfo::from_kill(sig, caller_tgid.get(), caller_creds.user.real),
         };
-        if target_signals.raise_process(siginfo) {
-            process.shared.pids.mark_continued(target_signals.tgid());
+        if target_signals.raise_process_from_ns(siginfo, process.shared.pids.level()) {
+            process.shared.pids.mark_continued(handle.pid());
         }
     }
     0

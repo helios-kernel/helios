@@ -1,6 +1,6 @@
 use crate::{
     DescriptorSlots, Epoll, EventFd, FifoReadWrite, FifoReader, FifoWriter, InotifyWatcher,
-    NoInotify, OpenFile, PidFd, PseudoDevice, PtyMaster, PtySlave, ReadinessEpoch, SignalFd,
+    NoInotify, NsFd, OpenFile, PidFd, PseudoDevice, PtyMaster, PtySlave, ReadinessEpoch, SignalFd,
     Socket, SocketNetwork, TimerFd,
 };
 use alloc::string::String;
@@ -231,6 +231,7 @@ pub enum FileDescriptor<
     Timer(TimerFd),
     Signal(SignalFd),
     PidFd(PidFd),
+    NsFd(NsFd),
     Preopen {
         guest_name: String,
         descriptor: File,
@@ -278,7 +279,8 @@ impl<File: Clone, Net: SocketNetwork, Data: Clone, Watch: InotifyWatcher>
             | Self::File(_)
             | Self::NullDevice
             | Self::PseudoDevice(_)
-            | Self::Epoll(_) => ReadinessEpoch::default(),
+            | Self::Epoll(_)
+            | Self::NsFd(_) => ReadinessEpoch::default(),
         }
     }
 }
