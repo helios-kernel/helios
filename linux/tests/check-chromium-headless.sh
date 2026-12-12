@@ -247,17 +247,16 @@ fi
 nu_script=$(cat <<NU
 mount ${mount_source} /run/chromium --ro
 let ctr = (container create --rootfs /run/chromium --hostname chromium-smoke --grants ["net:all" "tty:all" "process:all" "link:all"])
-let dom = (container spawn \$ctr /usr/local/bin/chromium-smoke.sh "${target_url}")
-let code = \$env.LAST_EXIT_CODE
+let run = (container spawn \$ctr /usr/local/bin/chromium-smoke.sh "${target_url}" | complete)
 container rm \$ctr
 let remaining = (container ls | where hostname == "chromium-smoke" | length)
 if \$remaining != 0 {
   error make { msg: \$"container leak: (\$remaining) chromium-smoke container(s) remained" }
 }
-if \$code != 0 {
-  error make { msg: \$"chromium-smoke exited with (\$code)" }
+if \$run.exit_code != 0 {
+  error make { msg: \$"chromium-smoke exited with (\$run.exit_code): (\$run.stderr)" }
 }
-\$dom
+\$run.stdout
 NU
 )
 
