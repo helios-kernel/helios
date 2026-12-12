@@ -258,6 +258,7 @@ impl Network<helios_unix::NoNetwork> for TestHost {
     }
 }
 impl Drm<NoBacking> for TestHost {}
+impl helios_linux::syscall::UnixBridge<NoBacking> for TestHost {}
 
 struct TestThread {
     pc: u64,
