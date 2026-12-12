@@ -17,22 +17,25 @@
 //! held. Frames are reached through the kernel's direct map, never through a
 //! user address.
 //!
-//! [`NativeSpace`] keeps the slice count `helios_hal::native` describes in
-//! a cache line of its own: every processor entering or leaving a slice of
-//! the space writes it and every removal reads it, so it shares no line
-//! with the lock word removals and copies spin on. A removal holds the lock
-//! from its first table write through its shootdown, so no copy, fault
-//! resolution or other change of the space sees a page whose translation
-//! is gone from the tables but not yet from every processor.
+//! [`NativeSpace`] tracks active-slice processor membership in per-processor
+//! cache-padded slots ([`ActiveSliceTracker`]): each processor entering or
+//! leaving a slice of the space writes only its own slot, avoiding cross-core
+//! false sharing on the slice hot path, while slow-path removals and
+//! cross-processor serializing barriers sample the slots after a `SeqCst`
+//! fence. A removal holds the lock from its first table write through its
+//! shootdown, so no copy, fault resolution or other change of the space sees a
+//! page whose translation is gone from the tables but not yet from every
+//! processor.
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering, fence};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 
 use crossbeam_utils::CachePadded;
+use helios_hal::cpu::ProcessorId;
 use helios_hal::device::MemoryKind;
 use helios_hal::native::{
     Mapping, NativeError, RegionKind, SharedDeviceMapping, SharedFrame, UserSpace,
@@ -133,6 +136,290 @@ pub unsafe trait UserTranslation: Send + 'static {
     fn test_and_clear_accessed(&mut self, _base: u64) -> bool {
         false
     }
+
+    /// Issues a synchronous cross-processor memory and instruction-stream
+    /// serializing barrier to every online processor whose bit is set in
+    /// `processor_mask` (bit `i` names logical [`ProcessorId`] `i`), excluding
+    /// the calling processor, returning once every targeted processor has
+    /// acknowledged.
+    ///
+    /// Processors whose bits are clear in `processor_mask` — including parked
+    /// idle processors and processors running unrelated spaces — must not be
+    /// interrupted. Runs in task context with interrupts enabled.
+    fn serialize_processors(&self, _processor_mask: u64) {}
+}
+
+/// Lock-free per-processor active-slice membership tracker.
+///
+/// # Concurrency contract
+///
+/// - Each possible processor `i` owns `slots[i]` on a dedicated cache line
+///   (`CachePadded<AtomicU32>`). On the slice entry/exit hot path, processor
+///   `i` writes only `slots[i]` with `Ordering::SeqCst`, avoiding false
+///   sharing with other processors entering or leaving slices concurrently.
+/// - Slow-path observers ([`Self::active_mask`]) issue `fence(Ordering::SeqCst)`
+///   and then load every slot with `Ordering::SeqCst`. By the Dekker pairing
+///   between `enter`/`leave` and `active_mask`, any store executed before
+///   `active_mask` is visible to every slice whose processor bit is NOT
+///   observed in the returned mask, and every slice that entered before
+///   observing those stores IS present in the returned mask.
+/// - Bounded to `u64::BITS` (64) processors, matching the machine bitmask used
+///   by `x86` and `aarch64` SMP coordination.
+pub struct ActiveSliceTracker {
+    slots: Box<[CachePadded<AtomicU32>]>,
+}
+
+impl ActiveSliceTracker {
+    /// Creates a tracker sized for `processor_count` possible processors
+    /// (`1..=64`).
+    pub fn new(processor_count: usize) -> Self {
+        assert!(
+            processor_count > 0 && processor_count <= u64::BITS as usize,
+            "active-slice tracker supports 1..={} processors; got {processor_count}",
+            u64::BITS
+        );
+        let slots = (0..processor_count)
+            .map(|_| CachePadded::new(AtomicU32::new(0)))
+            .collect();
+        Self { slots }
+    }
+
+    /// Creates a tracker sized for the installed machine topology (or 1 when
+    /// running in a host test without a primed user-memory pool).
+    pub fn for_machine() -> Self {
+        let count = crate::memory::installed_user_memory_pool()
+            .map_or(1, |pool| pool.locality().processor_count())
+            .max(1);
+        Self::new(count)
+    }
+
+    /// Number of processor slots tracked by this instance.
+    pub fn processor_count(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Records that `processor` has entered an active slice.
+    pub fn enter_on(&self, processor: ProcessorId) -> ActiveSliceGuard<'_> {
+        let index = usize::from(processor.id());
+        assert!(
+            index < self.slots.len(),
+            "active-slice processor {} exceeds tracked processor count {}",
+            index,
+            self.slots.len()
+        );
+        let previous = self.slots[index].fetch_add(1, Ordering::SeqCst);
+        assert!(
+            previous < u32::MAX,
+            "active-slice nesting overflow on processor {index}"
+        );
+        ActiveSliceGuard {
+            tracker: self,
+            processor,
+        }
+    }
+
+    /// Records that the executing processor has entered an active slice.
+    pub fn enter(&self) -> ActiveSliceGuard<'_> {
+        self.enter_on(helios_hal::cpu::current_processor())
+    }
+
+    /// Returns a bitmask of processors currently inside an active slice (bit
+    /// `i` set iff processor `i` has a non-zero nesting count).
+    pub fn active_mask(&self) -> u64 {
+        fence(Ordering::SeqCst);
+        let mut mask = 0u64;
+        for (index, slot) in self.slots.iter().enumerate() {
+            if slot.load(Ordering::SeqCst) != 0 {
+                mask |= 1u64 << index;
+            }
+        }
+        mask
+    }
+}
+
+/// RAII guard for one active slice recorded in an [`ActiveSliceTracker`].
+pub struct ActiveSliceGuard<'a> {
+    tracker: &'a ActiveSliceTracker,
+    processor: ProcessorId,
+}
+
+impl Drop for ActiveSliceGuard<'_> {
+    fn drop(&mut self) {
+        let index = usize::from(self.processor.id());
+        let previous = self.tracker.slots[index].fetch_sub(1, Ordering::SeqCst);
+        debug_assert!(
+            previous > 0,
+            "active-slice nesting underflow on processor {index}"
+        );
+    }
+}
+
+/// Platform-independent SMP coordinator for targeted cross-processor memory
+/// and instruction-stream serializing IPIs, shared by `x86` and `aarch64`.
+///
+/// # Concurrency contract
+///
+/// - `online_mask`: bitmask of processors currently online and accepting
+///   serializing IPIs (`join` / `leave`). Mutated only under `serialize_lock`.
+/// - `generation`: monotonic counter incremented under `serialize_lock` before
+///   sending targeted unicast IPIs to `target_mask & online_mask & !self_bit`.
+/// - `serialize_lock`: serializes concurrent barrier broadcasts and online-set
+///   transitions. Never acquired with local interrupts masked while the
+///   calling processor is in `online_mask` (otherwise two concurrent callers
+///   could wait on each other without taking IPIs).
+/// - `acks`: one `CachePadded<AtomicU64>` slot per possible processor; slot
+///   `i` is written only by processor `i` (in [`Self::handle_interrupt`], or
+///   under `serialize_lock` during [`Self::join`]).
+/// - Because `synchronize` only interrupts bits present in `target_mask`,
+///   parked idle processors and processors running unrelated spaces are never
+///   sent IPIs.
+pub struct CrossProcessorBarrier {
+    online_mask: CachePadded<AtomicU64>,
+    generation: CachePadded<AtomicU64>,
+    serialize_lock: CachePadded<Mutex<()>>,
+    acks: Box<[CachePadded<AtomicU64>]>,
+}
+
+impl CrossProcessorBarrier {
+    /// Builds a coordinator sized for `processor_count` possible processors
+    /// (`1..=64`), none online yet.
+    pub fn new(processor_count: usize) -> Self {
+        assert!(
+            processor_count > 0 && processor_count <= u64::BITS as usize,
+            "cross-processor barrier supports 1..={} processors; got {processor_count}",
+            u64::BITS
+        );
+        let acks = (0..processor_count)
+            .map(|_| CachePadded::new(AtomicU64::new(0)))
+            .collect();
+        Self {
+            online_mask: CachePadded::new(AtomicU64::new(0)),
+            generation: CachePadded::new(AtomicU64::new(0)),
+            serialize_lock: CachePadded::new(Mutex::new(())),
+            acks,
+        }
+    }
+
+    /// Bitmask of processors currently online in this barrier domain.
+    pub fn online_mask(&self) -> u64 {
+        self.online_mask.load(Ordering::Acquire)
+    }
+
+    /// Current monotonic barrier generation.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// Adds `processor` to the online barrier domain at bring-up or restart.
+    ///
+    /// Must run on `processor` before it enables interrupts, while it is not
+    /// yet in `online_mask`, so taking `serialize_lock` with interrupts masked
+    /// cannot deadlock.
+    pub fn join(&self, processor: ProcessorId) {
+        let index = usize::from(processor.id());
+        assert!(
+            index < self.acks.len(),
+            "cross-processor barrier processor {} exceeds capacity {}",
+            index,
+            self.acks.len()
+        );
+        let bit = 1u64 << index;
+        let _guard = self.serialize_lock.lock();
+        debug_assert!(
+            self.online_mask.load(Ordering::Relaxed) & bit == 0,
+            "processor {index} joined cross-processor barrier domain while already online"
+        );
+        let current_gen = self.generation.load(Ordering::Relaxed);
+        self.acks[index].store(current_gen, Ordering::Release);
+        self.online_mask.fetch_or(bit, Ordering::SeqCst);
+    }
+
+    /// Removes `processor` from the online barrier domain before stopping.
+    ///
+    /// Must run on `processor` with local interrupts enabled so any in-flight
+    /// barrier that already included `processor` is acknowledged while waiting
+    /// for `serialize_lock`.
+    pub fn leave(&self, processor: ProcessorId) {
+        let index = usize::from(processor.id());
+        assert!(
+            index < self.acks.len(),
+            "cross-processor barrier processor {} exceeds capacity {}",
+            index,
+            self.acks.len()
+        );
+        let bit = 1u64 << index;
+        let _guard = self.serialize_lock.lock();
+        self.online_mask.fetch_and(!bit, Ordering::SeqCst);
+    }
+
+    /// Sends a synchronous serializing IPI exclusively to online processors
+    /// whose bits are set in `target_mask` (excluding `current`), waiting
+    /// until each targeted processor acknowledges completion.
+    ///
+    /// Returns the bitmask of processors that were actually interrupted.
+    pub fn synchronize(
+        &self,
+        target_mask: u64,
+        current: ProcessorId,
+        interrupts_enabled: bool,
+        mut send_ipi: impl FnMut(ProcessorId),
+    ) -> u64 {
+        fence(Ordering::SeqCst);
+        let current_index = usize::from(current.id());
+        let self_bit = if current_index < u64::BITS as usize {
+            1u64 << current_index
+        } else {
+            0
+        };
+        let desired = target_mask & !self_bit;
+        if desired == 0 {
+            return 0;
+        }
+        assert!(
+            self.online_mask.load(Ordering::Acquire) & self_bit == 0 || interrupts_enabled,
+            "cross-processor barrier invoked by processor {current_index} with interrupts masked \
+             while online: concurrent barriers would deadlock waiting on each other"
+        );
+        let _guard = self.serialize_lock.lock();
+        let online = self.online_mask.load(Ordering::Acquire);
+        let targets = desired & online;
+        if targets == 0 {
+            return 0;
+        }
+        let new_gen = self
+            .generation
+            .fetch_add(1, Ordering::SeqCst)
+            .checked_add(1)
+            .expect("cross-processor barrier generation overflow");
+        let mut remaining = targets;
+        while remaining != 0 {
+            let target = remaining.trailing_zeros() as usize;
+            remaining &= remaining - 1;
+            send_ipi(ProcessorId::new(target as u16));
+        }
+        let mut remaining = targets;
+        while remaining != 0 {
+            let target = remaining.trailing_zeros() as usize;
+            remaining &= remaining - 1;
+            while self.acks[target].load(Ordering::Acquire) < new_gen {
+                core::hint::spin_loop();
+            }
+        }
+        fence(Ordering::SeqCst);
+        targets
+    }
+
+    /// Handles a serializing IPI on `current` with interrupts masked.
+    ///
+    /// Executes `local_serialize` (memory + instruction-stream serialization)
+    /// before acknowledging the latest generation so the initiator's `Acquire`
+    /// wait observes every prior store from this processor.
+    pub fn handle_interrupt(&self, current: ProcessorId, local_serialize: impl FnOnce()) {
+        local_serialize();
+        let current_gen = self.generation.load(Ordering::Acquire);
+        let index = usize::from(current.id());
+        self.acks[index].store(current_gen, Ordering::Release);
+    }
 }
 
 /// A native user address space: the page index and the backend's
@@ -155,9 +442,9 @@ const _: () = assert!(align_of::<NativeSpace<()>>() == align_of::<usize>());
 
 struct Shared<Tables> {
     state: Mutex<SpaceState<Tables>>,
-    /// Slices of this space running now, on any processor. Every processor
-    /// that enters or leaves a slice of the space writes it.
-    slices: CachePadded<AtomicUsize>,
+    /// Per-processor active-slice membership for this space. Each processor
+    /// entering or leaving a slice writes only its own cache-padded slot.
+    active_slices: ActiveSliceTracker,
 }
 
 struct SpaceState<Tables> {
@@ -165,11 +452,13 @@ struct SpaceState<Tables> {
     tables: Tables,
 }
 
-/// One running slice of a [`NativeSpace`], counted from before it reads
-/// the space's root until it is dropped. A backend drops it only once the
-/// slice's exit has left no translation of the space on its processor.
+/// One running slice of a [`NativeSpace`], tracked on its executing processor
+/// from before it reads the space's root until it is dropped. A backend drops
+/// it only once the slice's exit has left no translation of the space on its
+/// processor.
 pub struct NativeSlice<'a, Tables> {
     space: &'a NativeSpace<Tables>,
+    _guard: ActiveSliceGuard<'a>,
 }
 
 impl<Tables: UserTranslation> NativeSlice<'_, Tables> {
@@ -177,12 +466,6 @@ impl<Tables: UserTranslation> NativeSlice<'_, Tables> {
     /// as a slice's entry does to read the root it loads.
     pub fn with_tables<Output>(&self, operation: impl FnOnce(&mut Tables) -> Output) -> Output {
         operation(&mut self.space.shared.state.lock().tables)
-    }
-}
-
-impl<Tables> Drop for NativeSlice<'_, Tables> {
-    fn drop(&mut self) {
-        self.space.shared.slices.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -702,8 +985,18 @@ struct Failed {
     removed: Removed,
 }
 
+fn processor_bit_or_zero(processor: ProcessorId) -> u64 {
+    let index = usize::from(processor.id());
+    if index < u64::BITS as usize {
+        1u64 << index
+    } else {
+        0
+    }
+}
+
 impl<Tables: UserTranslation> NativeSpace<Tables> {
-    /// An empty space whose user range is `[start, end)`.
+    /// An empty space whose user range is `[start, end)`, sized for the
+    /// machine's processor topology.
     pub fn new(tables: Tables, start: u64, end: u64) -> Self {
         Self {
             shared: Box::new(Shared {
@@ -711,29 +1004,71 @@ impl<Tables: UserTranslation> NativeSpace<Tables> {
                     pages: NativePages::new(start, end),
                     tables,
                 }),
-                slices: CachePadded::new(AtomicUsize::new(0)),
+                active_slices: ActiveSliceTracker::for_machine(),
             }),
         }
     }
 
-    /// Counts a slice of this space as running. The caller takes it before
-    /// it reads the root it loads, so a removal that misses the count wrote
-    /// its tables before that slice walks them.
+    /// An empty space whose user range is `[start, end)` with explicit
+    /// `processor_count` active-slice tracking slots.
+    pub fn with_processor_count(
+        tables: Tables,
+        start: u64,
+        end: u64,
+        processor_count: usize,
+    ) -> Self {
+        Self {
+            shared: Box::new(Shared {
+                state: Mutex::new(SpaceState {
+                    pages: NativePages::new(start, end),
+                    tables,
+                }),
+                active_slices: ActiveSliceTracker::new(processor_count),
+            }),
+        }
+    }
+
+    /// Records a slice of this space as running on the executing processor.
+    /// The caller takes it before it reads the root it loads, so a removal or
+    /// cross-processor serializing barrier that misses it ordered its prior
+    /// writes before that slice runs.
     pub fn begin_slice(&self) -> NativeSlice<'_, Tables> {
-        self.shared.slices.fetch_add(1, Ordering::SeqCst);
-        NativeSlice { space: self }
+        self.begin_slice_on(helios_hal::cpu::current_processor())
+    }
+
+    /// Records a slice of this space as running on `processor`.
+    pub fn begin_slice_on(&self, processor: ProcessorId) -> NativeSlice<'_, Tables> {
+        let guard = self.shared.active_slices.enter_on(processor);
+        NativeSlice {
+            space: self,
+            _guard: guard,
+        }
+    }
+
+    /// Bitmask of processors currently executing a slice of this space.
+    pub fn active_slice_mask(&self) -> u64 {
+        self.shared.active_slices.active_mask()
+    }
+
+    /// Issues a synchronous cross-processor serializing barrier to every
+    /// processor other than `current` currently executing a slice of this
+    /// space.
+    pub fn serialize_active_slices_from(&self, current: ProcessorId) {
+        let remote = self.active_slice_mask() & !processor_bit_or_zero(current);
+        if remote != 0 {
+            self.shared.state.lock().tables.serialize_processors(remote);
+        }
     }
 
     /// Runs a TLB shootdown over `[first, last)` whenever any slice of this
     /// space may be executing on another processor.
     fn invalidate_if_active(&self, tables: &Tables, first: u64, last: u64) {
         if first < last {
-            // Pairs with `begin_slice`: either this load sees a slice that
-            // is starting, or that slice counts itself after it and the root
-            // it loads walks the tables as written above. A slice that has
+            // Pairs with `begin_slice`: either this scan observes a slice that
+            // is starting, or that slice records itself after the fence and the
+            // root it loads walks the tables as written above. A slice that has
             // ended left nothing behind on its processor.
-            fence(Ordering::SeqCst);
-            if self.shared.slices.load(Ordering::SeqCst) != 0 {
+            if self.active_slice_mask() != 0 {
                 tables.invalidate(first, last);
             }
         }
@@ -1417,7 +1752,7 @@ unsafe impl<Tables: UserTranslation> UserSpace for NativeSpace<Tables> {
                     pages: child_pages,
                     tables: child_tables,
                 }),
-                slices: CachePadded::new(AtomicUsize::new(0)),
+                active_slices: ActiveSliceTracker::new(self.shared.active_slices.processor_count()),
             }),
         })
     }
@@ -1825,8 +2160,7 @@ unsafe impl<Tables: UserTranslation> UserSpace for NativeSpace<Tables> {
             return Err(NativeError::NotMapped);
         }
         // Only detach a page when no user slice is running on this space.
-        fence(Ordering::SeqCst);
-        if self.shared.slices.load(Ordering::SeqCst) != 0 {
+        if self.active_slice_mask() != 0 {
             return Err(NativeError::Overlap);
         }
         if !matches!(state.pages.frames.get(&base), Some(FrameRef::Unique(_))) {
@@ -1906,6 +2240,18 @@ unsafe impl<Tables: UserTranslation> UserSpace for NativeSpace<Tables> {
             if let Some(FrameRef::Swapped(token)) = state.pages.remove_frame_ref(base) {
                 out.push(token);
             }
+        }
+    }
+
+    fn serialize_active_slices(&self) {
+        self.serialize_active_slices_from(helios_hal::cpu::current_processor());
+    }
+
+    fn serialize_processors(&self, processor_mask: u64) {
+        fence(Ordering::SeqCst);
+        let remote = processor_mask & !processor_bit_or_zero(helios_hal::cpu::current_processor());
+        if remote != 0 {
+            self.shared.state.lock().tables.serialize_processors(remote);
         }
     }
 }
@@ -3788,5 +4134,169 @@ mod tests {
         assert_eq!(*log.invalidated.lock(), vec![(0x50000, 0x52000, false)]);
         drop(slice);
         drop(space);
+    }
+
+    struct BarrierLog {
+        masks: Mutex<Vec<u64>>,
+    }
+
+    // SAFETY: test model records serializing target masks without hardware tables.
+    unsafe impl UserTranslation for alloc::sync::Arc<BarrierLog> {
+        fn install(&mut self, _: u64, _: u64, _: PageFlags) -> Result<(), NativeError> {
+            Ok(())
+        }
+        fn uninstall(&mut self, _: u64) {}
+        fn protect(&mut self, _: u64, _: PageFlags) {}
+        fn invalidate(&self, _: u64, _: u64) {}
+        fn physical(&self, frame: NonNull<u8>) -> u64 {
+            frame.as_ptr() as u64
+        }
+        fn new_empty(&self) -> Result<Self, NativeError> {
+            Ok(alloc::sync::Arc::new(BarrierLog {
+                masks: Mutex::new(Vec::new()),
+            }))
+        }
+        fn serialize_processors(&self, processor_mask: u64) {
+            self.masks.lock().push(processor_mask);
+        }
+    }
+
+    #[test]
+    fn native_space_active_slice_mask_targets_only_active_remote_processors() {
+        let log_a = alloc::sync::Arc::new(BarrierLog {
+            masks: Mutex::new(Vec::new()),
+        });
+        let log_b = alloc::sync::Arc::new(BarrierLog {
+            masks: Mutex::new(Vec::new()),
+        });
+        let space_a = NativeSpace::with_processor_count(log_a.clone(), PAGE, 1 << 47, 8);
+        let space_b = NativeSpace::with_processor_count(log_b.clone(), PAGE, 1 << 47, 8);
+
+        // Cache-padded slots keep distinct processors on distinct cache lines.
+        assert!(size_of::<CachePadded<AtomicU32>>() >= 64);
+
+        // No active slices: no remote processor is interrupted.
+        assert_eq!(space_a.active_slice_mask(), 0);
+        space_a.serialize_active_slices_from(ProcessorId::new(0));
+        assert!(log_a.masks.lock().is_empty());
+
+        // CPU 1 and CPU 3 run slices of space A; CPU 2 runs space B; CPU 4..7 are idle.
+        let slice_a1 = space_a.begin_slice_on(ProcessorId::new(1));
+        let slice_a3 = space_a.begin_slice_on(ProcessorId::new(3));
+        let slice_b2 = space_b.begin_slice_on(ProcessorId::new(2));
+
+        assert_eq!(space_a.active_slice_mask(), (1 << 1) | (1 << 3));
+        assert_eq!(space_b.active_slice_mask(), 1 << 2);
+
+        // Serializing space A from CPU 0 targets ONLY CPUs 1 and 3 (skipping
+        // self 0, unrelated space B on CPU 2, and idle CPUs 4..7).
+        space_a.serialize_active_slices_from(ProcessorId::new(0));
+        assert_eq!(*log_a.masks.lock(), vec![(1 << 1) | (1 << 3)]);
+        assert!(log_b.masks.lock().is_empty());
+
+        // Serializing space A from CPU 1 excludes self (1) and targets ONLY CPU 3.
+        space_a.serialize_active_slices_from(ProcessorId::new(1));
+        assert_eq!(*log_a.masks.lock(), vec![(1 << 1) | (1 << 3), 1 << 3]);
+
+        // Dropping CPU 3's slice removes it immediately; CPU 1 alone remains.
+        drop(slice_a3);
+        assert_eq!(space_a.active_slice_mask(), 1 << 1);
+        space_a.serialize_active_slices_from(ProcessorId::new(1));
+        assert_eq!(log_a.masks.lock().len(), 2);
+
+        // Nested slices on the same processor stay active until all guards drop.
+        let slice_a1_nested = space_a.begin_slice_on(ProcessorId::new(1));
+        drop(slice_a1);
+        assert_eq!(space_a.active_slice_mask(), 1 << 1);
+        drop(slice_a1_nested);
+        assert_eq!(space_a.active_slice_mask(), 0);
+
+        // Unrelated space B is completely unaffected.
+        assert_eq!(space_b.active_slice_mask(), 1 << 2);
+        drop(slice_b2);
+        assert_eq!(space_b.active_slice_mask(), 0);
+    }
+
+    #[test]
+    fn cross_processor_barrier_targets_only_requested_online_cpus_and_orders_memory() {
+        use core::sync::atomic::AtomicBool;
+
+        let barrier = CrossProcessorBarrier::new(4);
+        // Processors 0, 1, 2 are online; processor 3 is offline.
+        barrier.join(ProcessorId::new(0));
+        barrier.join(ProcessorId::new(1));
+        barrier.join(ProcessorId::new(2));
+        assert_eq!(barrier.online_mask(), 0b0111);
+
+        let ipi_pending: [AtomicBool; 4] = core::array::from_fn(|_| AtomicBool::new(false));
+        let ipi_counts: [AtomicU32; 4] = core::array::from_fn(|_| AtomicU32::new(0));
+        let stop = AtomicBool::new(false);
+        let shared_x = AtomicU32::new(0);
+        let shared_y = AtomicU32::new(0);
+        let observed_by_cpu1 = AtomicU32::new(0);
+
+        std::thread::scope(|scope| {
+            // Simulate processor 1 taking targeted serializing IPIs while running a slice.
+            scope.spawn(|| {
+                while !stop.load(Ordering::Acquire) {
+                    if ipi_pending[1].swap(false, Ordering::AcqRel) {
+                        ipi_counts[1].fetch_add(1, Ordering::Relaxed);
+                        barrier.handle_interrupt(ProcessorId::new(1), || {
+                            fence(Ordering::SeqCst);
+                            shared_x.store(42, Ordering::Relaxed);
+                            observed_by_cpu1
+                                .store(shared_y.load(Ordering::Relaxed), Ordering::Relaxed);
+                        });
+                    } else {
+                        std::thread::yield_now();
+                    }
+                }
+            });
+
+            // Processor 0 writes Y, then issues a barrier targeting ONLY CPU 1
+            // (and offline CPU 3, which must be ignored) — CPU 2 is parked idle
+            // and must NEVER receive an IPI.
+            shared_y.store(99, Ordering::Relaxed);
+            let sent = barrier.synchronize(
+                (1 << 0) | (1 << 1) | (1 << 3),
+                ProcessorId::new(0),
+                true,
+                |target| {
+                    let idx = usize::from(target.id());
+                    ipi_pending[idx].store(true, Ordering::Release);
+                },
+            );
+            assert_eq!(sent, 1 << 1);
+            assert_eq!(shared_x.load(Ordering::Relaxed), 42);
+            assert_eq!(observed_by_cpu1.load(Ordering::Relaxed), 99);
+            assert_eq!(ipi_counts[0].load(Ordering::Relaxed), 0);
+            assert_eq!(ipi_counts[1].load(Ordering::Relaxed), 1);
+            assert_eq!(ipi_counts[2].load(Ordering::Relaxed), 0);
+            assert_eq!(ipi_counts[3].load(Ordering::Relaxed), 0);
+
+            // Empty / self-only target mask issues zero IPIs.
+            let sent_self =
+                barrier.synchronize(1 << 0, ProcessorId::new(0), true, |_| panic!("no IPI"));
+            assert_eq!(sent_self, 0);
+
+            // After processor 1 leaves (hot-unplug), targeting it sends zero IPIs
+            // and returns immediately without hanging.
+            stop.store(true, Ordering::Release);
+        });
+
+        barrier.leave(ProcessorId::new(1));
+        assert_eq!(barrier.online_mask(), 0b0101);
+        let sent_after_leave =
+            barrier.synchronize(1 << 1, ProcessorId::new(0), true, |_| panic!("offline"));
+        assert_eq!(sent_after_leave, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "interrupts masked while online")]
+    fn cross_processor_barrier_panics_when_invoked_with_interrupts_masked() {
+        let barrier = CrossProcessorBarrier::new(2);
+        barrier.join(ProcessorId::new(0));
+        barrier.join(ProcessorId::new(1));
+        barrier.synchronize(1 << 1, ProcessorId::new(0), false, |_| {});
     }
 }

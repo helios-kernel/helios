@@ -21,8 +21,8 @@ use helios_hal::DeviceInventory;
 use helios_hal::cpu::{GUEST_STACK_LIMIT_OFFSET, ProcessorId, Timebase};
 use helios_hal::critical_section::ProcessorIdentity;
 use helios_kernel::{
-    InstructionSampler, LocalMemory, PerProcessor, SampleCapture, Timer, UserMemoryPool,
-    WasmtimeTlsSlots,
+    CrossProcessorBarrier, InstructionSampler, LocalMemory, PerProcessor, SampleCapture, Timer,
+    UserMemoryPool, WasmtimeTlsSlots,
 };
 use helios_x86_vmm::shootdown::{ShootdownHardware, TlbShootdownCoordinator, processor_bit};
 use pci_types::ConfigRegionAccess;
@@ -183,6 +183,59 @@ impl TlbShootdown {
     }
 }
 
+/// Platform-owned targeted cross-processor serializing barrier coordinator,
+/// owned by [`X86PlatformState`] and reached through each processor's
+/// [`ProcessorRuntime`].
+///
+/// Sends unicast [`crate::exceptions::SERIALIZE_IPI_INTERRUPT_VECTOR`] IPIs
+/// strictly to processors in the caller's target mask, never waking parked
+/// idle processors or interrupting unrelated address spaces.
+pub(crate) struct ProcessorBarrier {
+    coordinator: CrossProcessorBarrier,
+    #[cfg(feature = "native-users")]
+    apic_ids: Box<[u32]>,
+}
+
+impl ProcessorBarrier {
+    fn new(apic_ids: &[u32]) -> Self {
+        let coordinator = CrossProcessorBarrier::new(apic_ids.len());
+        Self {
+            coordinator,
+            #[cfg(feature = "native-users")]
+            apic_ids: apic_ids.into(),
+        }
+    }
+
+    fn join(&self, processor: ProcessorId) {
+        self.coordinator.join(processor);
+    }
+
+    fn leave(&self, processor: ProcessorId) {
+        self.coordinator.leave(processor);
+    }
+
+    #[cfg(feature = "native-users")]
+    fn synchronize(&self, target_mask: u64) {
+        let current = current_processor();
+        let interrupts_enabled = x86_64::instructions::interrupts::are_enabled();
+        self.coordinator
+            .synchronize(target_mask, current, interrupts_enabled, |target| {
+                send_serialize_ipi(self.apic_ids[usize::from(target.id())]);
+            });
+    }
+
+    fn handle_interrupt(&self) {
+        self.coordinator.handle_interrupt(current_processor(), || {
+            // Interrupt entry/exit via `iretq` (and `CR3` write on native
+            // slice exit) is architecturally core-serializing on x86-64
+            // (Intel SDM Vol. 3A §9.3); `SeqCst` fence orders memory accesses
+            // prior to the ACK store.
+            core::sync::atomic::fence(Ordering::SeqCst);
+        });
+        local_apic_eoi();
+    }
+}
+
 /// The anchor the bootstrap processor runs on between its first Rust
 /// instruction and [`activate_runtime`].
 ///
@@ -272,6 +325,9 @@ pub(crate) struct ProcessorRuntime {
     /// Platform-owned TLB-shootdown coordination state, published once in
     /// [`build_boot_context`] before any processor activates its runtime.
     tlb_shootdown: Once<&'static TlbShootdown>,
+    /// Platform-owned cross-processor serializing barrier coordinator,
+    /// published once in [`build_boot_context`].
+    processor_barrier: Once<&'static ProcessorBarrier>,
     /// Shared Intel VT-x state published on BSP before any secondary starts.
     #[cfg(feature = "hv")]
     hv_hardware: Once<triomphe::Arc<crate::hv::Hardware>>,
@@ -371,6 +427,12 @@ impl ProcessorRuntime {
             .expect("x86 TLB shootdown state was read before build_boot_context published it")
     }
 
+    pub(crate) fn processor_barrier(&self) -> &'static ProcessorBarrier {
+        self.processor_barrier.get().copied().expect(
+            "x86 cross-processor barrier state was read before build_boot_context published it",
+        )
+    }
+
     #[cfg(feature = "hv")]
     pub(crate) fn hv_hardware(&self) -> Option<&triomphe::Arc<crate::hv::Hardware>> {
         self.hv_hardware.get()
@@ -448,6 +510,9 @@ pub(crate) struct X86PlatformState {
     /// Platform-owned TLB-shootdown coordination state, shared by every
     /// processor through [`ProcessorRuntime::tlb_shootdown`].
     tlb_shootdown: TlbShootdown,
+    /// Platform-owned targeted serializing barrier state, shared by every
+    /// processor through [`ProcessorRuntime::processor_barrier`].
+    processor_barrier: ProcessorBarrier,
     /// One slot per possible processor, present or not, in memory of the
     /// processor's node. Index: logical processor id.
     processors: PerProcessor<ProcessorSlot>,
@@ -614,6 +679,7 @@ pub(crate) fn build_boot_context(
                 tsc_hz,
                 apic_mode,
                 tlb_shootdown: Once::new(),
+                processor_barrier: Once::new(),
                 #[cfg(feature = "hv")]
                 hv_hardware: Once::new(),
                 wasmtime_tls: WasmtimeTlsSlots::new(),
@@ -661,6 +727,7 @@ pub(crate) fn build_boot_context(
     };
     publish_anchor_identities(&processors);
     let apic_ids: Box<[u32]> = possible.iter().map(|processor| processor.apic_id).collect();
+    let processor_barrier = ProcessorBarrier::new(&apic_ids);
     let tlb_shootdown = TlbShootdown::new(apic_ids);
     let executor_group = helios_kernel::ExecutorGroup::new(pool);
     debug_state.install_executor_group(executor_group);
@@ -674,6 +741,7 @@ pub(crate) fn build_boot_context(
         watchdog,
         io_apics,
         tlb_shootdown,
+        processor_barrier,
         processors,
         wakeup_page,
         boot_context: AtomicPtr::new(core::ptr::null_mut()),
@@ -697,8 +765,10 @@ pub(crate) fn build_boot_context(
         mtrrs: Mtrrs::capture(),
     }));
     let shootdown = &context.platform.tlb_shootdown;
+    let barrier = &context.platform.processor_barrier;
     for (_, slot) in context.platform.processors.iter() {
         slot.runtime.tlb_shootdown.call_once(|| shootdown);
+        slot.runtime.processor_barrier.call_once(|| barrier);
     }
     context
         .platform
@@ -762,7 +832,10 @@ pub(crate) fn activate_runtime(runtime: &ProcessorRuntime) {
 /// itself before this point, so joining late leaves no translation
 /// unflushed.
 pub(crate) fn join_shootdown_targets() {
-    current_runtime().tlb_shootdown().join(current_processor());
+    let runtime = current_runtime();
+    let processor = current_processor();
+    runtime.tlb_shootdown().join(processor);
+    runtime.processor_barrier().join(processor);
 }
 
 /// Marks the calling processor as parked idle so subsequent TLB shootdowns
@@ -956,7 +1029,10 @@ pub(crate) extern "C" fn resume_current_rust(
 /// caller's interrupts are enabled; once it is held, no broadcast is in
 /// flight and none that starts later targets this processor.
 fn leave_shootdown_targets() {
-    current_runtime().tlb_shootdown().leave(current_processor());
+    let runtime = current_runtime();
+    let processor = current_processor();
+    runtime.tlb_shootdown().leave(processor);
+    runtime.processor_barrier().leave(processor);
 }
 
 /// Joins the shootdown set again after a stop, with a full local TLB
@@ -966,9 +1042,10 @@ fn leave_shootdown_targets() {
 /// The processor is not a target while it takes the lock with interrupts
 /// masked, so it cannot hold up a broadcaster.
 fn rejoin_shootdown_targets() {
-    current_runtime()
-        .tlb_shootdown()
-        .rejoin(current_processor());
+    let runtime = current_runtime();
+    let processor = current_processor();
+    runtime.tlb_shootdown().rejoin(processor);
+    runtime.processor_barrier().join(processor);
 }
 
 /// The identity word at `fs:0`.
@@ -1822,6 +1899,19 @@ pub(crate) fn handle_hv_ipi_interrupt() {
     local_apic_eoi();
 }
 
+pub(crate) fn handle_serialize_ipi_interrupt() {
+    current_runtime().processor_barrier().handle_interrupt();
+}
+
+/// Issues a synchronous serializing IPI to every online processor whose bit is
+/// set in `target_mask` (excluding the calling processor).
+#[cfg(feature = "native-users")]
+pub(crate) fn serialize_processors(target_mask: u64) {
+    current_runtime()
+        .processor_barrier()
+        .synchronize(target_mask);
+}
+
 /// Sends `icr` through the mapped xAPIC ICR registers (`XAPIC_ICR1`
 /// followed by `XAPIC_ICR0`, which triggers delivery) and waits for the
 /// delivery-status bit to clear (Intel SDM Vol. 3A §10.6.1).
@@ -1959,6 +2049,19 @@ pub(crate) fn send_hv_ipi(target_apic_id: u32) {
     );
     send_fixed_ipi(
         crate::exceptions::HV_IPI_INTERRUPT_VECTOR,
+        IpiDestination::Processor(target_apic_id),
+    );
+}
+
+#[cfg(feature = "native-users")]
+fn send_serialize_ipi(target_apic_id: u32) {
+    let runtime = current_runtime();
+    debug_assert!(
+        runtime.local_apic_attached.load(Ordering::Acquire),
+        "x86 serialize IPI sent before this processor attached its local APIC"
+    );
+    send_fixed_ipi(
+        crate::exceptions::SERIALIZE_IPI_INTERRUPT_VECTOR,
         IpiDestination::Processor(target_apic_id),
     );
 }

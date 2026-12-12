@@ -38,8 +38,8 @@ use helios_hal::{
     DeviceInventory, DmaModel, Platform, ProcessorStartupPolicy, ProcessorTopology, align_up,
 };
 use helios_kernel::{
-    DebugSerialAccess, DebugSerialInterrupt, KernelException, KernelExceptionCause, PerProcessor,
-    Timer, UserMemoryPool, WasmtimeTlsSlots,
+    CrossProcessorBarrier, DebugSerialAccess, DebugSerialInterrupt, KernelException,
+    KernelExceptionCause, PerProcessor, Timer, UserMemoryPool, WasmtimeTlsSlots,
 };
 use limine::BaseRevision;
 use limine::file::File;
@@ -474,6 +474,73 @@ struct ProcessorRuntime {
     /// from nor access a user page (`native::verify_user_isolation`).
     #[cfg(feature = "native-users")]
     isolation_probe: native::IsolationProbe,
+    /// Platform-owned targeted cross-processor serializing barrier coordinator,
+    /// published once during [`Aarch64PlatformState::from_possible`].
+    processor_barrier: Once<&'static ProcessorBarrier>,
+}
+
+/// Platform-owned targeted cross-processor serializing barrier coordinator,
+/// owned by [`Aarch64PlatformState`] and reached through each processor's
+/// [`ProcessorRuntime`].
+///
+/// Sends unicast [`gic::BARRIER_SGI`] SGIs strictly to processors in the
+/// caller's target mask, never waking parked idle processors or interrupting
+/// unrelated address spaces.
+pub(crate) struct ProcessorBarrier {
+    coordinator: CrossProcessorBarrier,
+    #[cfg(feature = "native-users")]
+    mpidrs: Box<[u64]>,
+}
+
+impl ProcessorBarrier {
+    fn new(mpidrs: &[u64]) -> Self {
+        let coordinator = CrossProcessorBarrier::new(mpidrs.len());
+        Self {
+            coordinator,
+            #[cfg(feature = "native-users")]
+            mpidrs: mpidrs.into(),
+        }
+    }
+
+    pub(crate) fn join(&self, processor: ProcessorId) {
+        self.coordinator.join(processor);
+    }
+
+    pub(crate) fn leave(&self, processor: ProcessorId) {
+        self.coordinator.leave(processor);
+    }
+
+    #[cfg(feature = "native-users")]
+    fn synchronize(&self, target_mask: u64) {
+        let current = current_processor();
+        let interrupts_enabled = read_daif() & DAIF_IRQ_MASKED == 0;
+        self.coordinator
+            .synchronize(target_mask, current, interrupts_enabled, |target| {
+                gic::send_barrier_sgi(self.mpidrs[usize::from(target.id())]);
+            });
+    }
+
+    fn handle_interrupt(&self) {
+        self.coordinator.handle_interrupt(current_processor(), || {
+            // `dsb ish; isb` ensures full inner-shareable memory ordering and
+            // context synchronization on this PE prior to the ACK store
+            // (Arm ARM D1.7.1; EL0/EL1 exception entry and `eret` also perform
+            // context synchronization).
+            // SAFETY: barrier instructions only; touch no memory or stack.
+            unsafe {
+                asm!("dsb ish", "isb", options(nostack, preserves_flags));
+            }
+        });
+    }
+}
+
+/// Issues a synchronous serializing SGI to every online processor whose bit is
+/// set in `target_mask` (excluding the calling processor).
+#[cfg(feature = "native-users")]
+pub(crate) fn serialize_processors(target_mask: u64) {
+    current_processor_runtime()
+        .processor_barrier()
+        .synchronize(target_mask);
 }
 
 impl ProcessorRuntime {
@@ -497,7 +564,14 @@ impl ProcessorRuntime {
             timer_interrupt: gic::host_timer_interrupt(),
             #[cfg(feature = "native-users")]
             isolation_probe: native::IsolationProbe::new(),
+            processor_barrier: Once::new(),
         }
+    }
+
+    fn processor_barrier(&self) -> &'static ProcessorBarrier {
+        self.processor_barrier.get().copied().expect(
+            "AArch64 cross-processor barrier was read before Aarch64PlatformState published it",
+        )
     }
 }
 
@@ -572,6 +646,9 @@ pub(crate) struct Aarch64PlatformState {
     /// Shared executor group built once on the bootstrap processor and passed
     /// explicitly to every processor's kernel initialization.
     executor_group: helios_kernel::ExecutorGroup,
+    /// Platform-owned targeted serializing barrier state, shared by every
+    /// processor through [`ProcessorRuntime::processor_barrier`].
+    processor_barrier: ProcessorBarrier,
 }
 
 /// What `detect_aarch64_native_feature` answers for every ISA level feature
@@ -615,7 +692,9 @@ impl Aarch64PlatformState {
                 mte_seed: AtomicU16::new(1),
             }
         });
-        Box::leak(Box::new(Self {
+        let mpidrs: alloc::vec::Vec<u64> = processors.iter().map(|(_, slot)| slot.mpidr).collect();
+        let processor_barrier = ProcessorBarrier::new(&mpidrs);
+        let state: &'static Self = Box::leak(Box::new(Self {
             processors,
             psci: psci.map(lifecycle::Psci::new),
             timebase,
@@ -633,7 +712,13 @@ impl Aarch64PlatformState {
             isa_answers: probe_isa_answers(),
             user_isolation: isolation::UserIsolation::probe(),
             executor_group,
-        }))
+            processor_barrier,
+        }));
+        let barrier = &state.processor_barrier;
+        for (_, slot) in state.processors.iter() {
+            slot.runtime.processor_barrier.call_once(|| barrier);
+        }
+        state
     }
 
     fn executor_group(&self) -> helios_kernel::ExecutorGroup {
@@ -1557,6 +1642,7 @@ extern "C" fn aarch64_kernel_main() -> ! {
     ) {
         runtime.install_program_service(program_service);
     }
+    runtime.processor_barrier().join(current_processor());
     // SAFETY: this processor's CPU interface is initialised, its timer
     // and device routes are published, and every device SPI is routed
     // here, so an arriving interrupt now finds a handler.
@@ -1768,6 +1854,7 @@ impl Cpu for Aarch64Cpu {
             self.state.gic(),
             &runtime.wake_pending,
             self.state.user_isolation,
+            runtime.processor_barrier(),
         );
     }
 
@@ -2281,6 +2368,7 @@ unsafe extern "C" fn aarch64_secondary_main_inner(
         panic!("AArch64 secondary processor started before program service installation")
     });
     runtime.install_program_service(program_service);
+    runtime.processor_barrier().join(current_processor());
     // SAFETY: this processor's CPU interface is initialised and its
     // timer is published; device interrupts are routed to the
     // bootstrap processor, so only private interrupts arrive here.
@@ -2692,6 +2780,8 @@ fn handle_pending_interrupts() -> bool {
         if intid == gic::WAKE_SGI {
             // The wake carries no payload: returning from `wfi` is the
             // whole message, and `park_current` owns the flag.
+        } else if intid == gic::BARRIER_SGI {
+            runtime.processor_barrier().handle_interrupt();
         } else if intid == runtime.timer_interrupt {
             timer = true;
             // Every processor's timer interrupt ends the slice of every

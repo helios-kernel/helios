@@ -71,6 +71,7 @@ pub(crate) const TIMER_INTERRUPT_VECTOR: u8 = 0x20;
 pub(crate) const WAKE_INTERRUPT_VECTOR: u8 = 0xe1;
 pub(crate) const TLB_SHOOTDOWN_INTERRUPT_VECTOR: u8 = 0xe2;
 pub(crate) const HV_IPI_INTERRUPT_VECTOR: u8 = 0xe3;
+pub(crate) const SERIALIZE_IPI_INTERRUPT_VECTOR: u8 = 0xe4;
 /// The `CR8` value that passes only priority class 14 and above: `CR8`
 /// holds the task-priority class in bits 3:0, and a vector is delivered
 /// when its class is greater than it.
@@ -101,11 +102,13 @@ const _: () = {
     assert!((WAKE_INTERRUPT_VECTOR >> 4) as u64 > WAKE_ONLY_TASK_PRIORITY);
     assert!((TLB_SHOOTDOWN_INTERRUPT_VECTOR >> 4) as u64 > WAKE_ONLY_TASK_PRIORITY);
     assert!((HV_IPI_INTERRUPT_VECTOR >> 4) as u64 > WAKE_ONLY_TASK_PRIORITY);
+    assert!((SERIALIZE_IPI_INTERRUPT_VECTOR >> 4) as u64 > WAKE_ONLY_TASK_PRIORITY);
     assert!(SPURIOUS_INTERRUPT_VECTOR as u16 >= 0x20);
     assert!(SPURIOUS_INTERRUPT_VECTOR & 0x0f == 0x0f);
     assert!(SPURIOUS_INTERRUPT_VECTOR != WAKE_INTERRUPT_VECTOR);
     assert!(SPURIOUS_INTERRUPT_VECTOR != TLB_SHOOTDOWN_INTERRUPT_VECTOR);
     assert!(SPURIOUS_INTERRUPT_VECTOR != HV_IPI_INTERRUPT_VECTOR);
+    assert!(SPURIOUS_INTERRUPT_VECTOR != SERIALIZE_IPI_INTERRUPT_VECTOR);
     // Every other external vector the IDT installs below.
     assert!(held_by_wake_only_mask(&[
         TIMER_INTERRUPT_VECTOR,
@@ -199,6 +202,7 @@ global_asm!(
     wake_vector = const WAKE_INTERRUPT_VECTOR,
     tlb_shootdown_vector = const TLB_SHOOTDOWN_INTERRUPT_VECTOR,
     hv_ipi_vector = const HV_IPI_INTERRUPT_VECTOR,
+    serialize_ipi_vector = const SERIALIZE_IPI_INTERRUPT_VECTOR,
     rflags_offset = const EXCEPTION_FRAME_RFLAGS_OFFSET,
     rflags_if = const RFLAGS_INTERRUPT_FLAG,
     native_users = const cfg!(feature = "native-users") as u8,
@@ -235,6 +239,7 @@ unsafe extern "C" {
     fn helios_x86_interrupt_apic_error();
     fn helios_x86_interrupt_tlb_shootdown();
     fn helios_x86_interrupt_hv_ipi();
+    fn helios_x86_interrupt_serialize_ipi();
     fn helios_x86_interrupt_network();
     fn helios_x86_interrupt_network_queue_0();
     fn helios_x86_interrupt_network_queue_1();
@@ -377,7 +382,7 @@ impl ProcessorIdt {
                 .simd_floating_point
                 .set_handler_addr(handler_address(helios_x86_exception_simd_floating_point));
         }
-        let fixed_interrupts: [(u8, unsafe extern "C" fn()); 14] = [
+        let fixed_interrupts: [(u8, unsafe extern "C" fn()); 15] = [
             (TIMER_INTERRUPT_VECTOR, helios_x86_interrupt_timer),
             (WAKE_INTERRUPT_VECTOR, helios_x86_interrupt_wake),
             (APIC_ERROR_INTERRUPT_VECTOR, helios_x86_interrupt_apic_error),
@@ -386,6 +391,10 @@ impl ProcessorIdt {
                 helios_x86_interrupt_tlb_shootdown,
             ),
             (HV_IPI_INTERRUPT_VECTOR, helios_x86_interrupt_hv_ipi),
+            (
+                SERIALIZE_IPI_INTERRUPT_VECTOR,
+                helios_x86_interrupt_serialize_ipi,
+            ),
             (NETWORK_INTERRUPT_VECTOR, helios_x86_interrupt_network),
             (HOST_FS_INTERRUPT_VECTOR, helios_x86_interrupt_host_fs),
             (ENTROPY_INTERRUPT_VECTOR, helios_x86_interrupt_entropy),
@@ -1191,6 +1200,9 @@ pub(crate) extern "C" fn helios_x86_interrupt_dispatch(frame: &mut ExceptionFram
         }
         Ok(HV_IPI_INTERRUPT_VECTOR) => {
             smp::handle_hv_ipi_interrupt();
+        }
+        Ok(SERIALIZE_IPI_INTERRUPT_VECTOR) => {
+            smp::handle_serialize_ipi_interrupt();
         }
         Ok(SCI_INTERRUPT_VECTOR) => {
             smp::handle_sci_interrupt();

@@ -494,6 +494,10 @@ unsafe impl UserTranslation for Aarch64Tables {
             false
         }
     }
+
+    fn serialize_processors(&self, processor_mask: u64) {
+        crate::serialize_processors(processor_mask);
+    }
 }
 
 impl Aarch64Tables {

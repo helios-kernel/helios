@@ -228,11 +228,12 @@ pub use machine::{
     spawn_generation_probe,
 };
 pub use memory::{
-    AGE_BATCH_PAGES, AccessibilityPlan, AllocationTagHooks, BalloonHandle, BalloonStats,
-    BootMemoryPlan, BootRegionSplitter, COMPRESSED_PAGE_BYTES, CommittedRegion, CommittedRemoval,
-    CompressRefusal, CompressedPage, CompressedPool, CompressedPoolError, CompressedPoolStats,
-    CowImageTable, CowMapReplaced, DEFAULT_COMPRESSION_LEVEL, DEFAULT_POOL_PERCENT, Decommitted,
-    DetachedPages, ENTROPY_RESEED_INTERVAL, EntropyPool, EntropySources, FIBER_STACK_GUARD_BYTES,
+    AGE_BATCH_PAGES, AccessibilityPlan, ActiveSliceGuard, ActiveSliceTracker, AllocationTagHooks,
+    BalloonHandle, BalloonStats, BootMemoryPlan, BootRegionSplitter, COMPRESSED_PAGE_BYTES,
+    CommittedRegion, CommittedRemoval, CompressRefusal, CompressedPage, CompressedPool,
+    CompressedPoolError, CompressedPoolStats, CowImageTable, CowMapReplaced, CrossProcessorBarrier,
+    DEFAULT_COMPRESSION_LEVEL, DEFAULT_POOL_PERCENT, Decommitted, DetachedPages,
+    ENTROPY_RESEED_INTERVAL, EntropyPool, EntropySources, FIBER_STACK_GUARD_BYTES,
     FREE_PAGE_REPORT_INTERVAL, FiberStack, FiberStackArenaStats, FiberStackError,
     FiberStackVmHooks, FrameReservation, FrameShortage, HardwareEntropySource,
     HibernateReservation, IDLE_SWAP_AFTER, INCOMPRESSIBLE_BYTES, InstalledAddressSpace,
