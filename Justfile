@@ -265,6 +265,12 @@ miri-sync:
     MIRIFLAGS="-Zmiri-tree-borrows -Zmiri-strict-provenance -Zmiri-preemption-rate=0.1" \
         cargo miri test -p helios-sync --features runtime
 
+# Run `helios-sync` weak-memory-order model checks under Loom.
+loom-sync:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    RUSTFLAGS="--cfg loom" cargo nextest run -p helios-sync --features runtime --test loom
+
 test-libraries-user:
     #!/usr/bin/env bash
     set -euo pipefail
