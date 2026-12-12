@@ -5253,6 +5253,7 @@ fn linux_errno_from_udp_error(error: crate::UdpError) -> u64 {
         | crate::NetworkErrorDetail::UdpMulticastInterfaceUnavailable => {
             return syscall::EADDRNOTAVAIL;
         }
+        crate::NetworkErrorDetail::UdpInterfaceUnavailable => return syscall::ENODEV,
         crate::NetworkErrorDetail::UdpPortInUse => return syscall::EADDRINUSE,
         crate::NetworkErrorDetail::UdpDatagramTooLarge => return syscall::EMSGSIZE,
         crate::NetworkErrorDetail::UdpRemotePortUnreachable => return syscall::ECONNREFUSED,
@@ -5714,6 +5715,54 @@ where
             .map_err(linux_errno_from_udp_error)
     }
 
+    fn udp_set_recverr(
+        &self,
+        socket: Net::UdpSocket,
+        ipv6: bool,
+        enabled: bool,
+    ) -> Result<(), u64> {
+        let service = self
+            .shared
+            .runtime_state
+            .network_service()
+            .ok_or(syscall::ENETDOWN)?;
+        service
+            .udp_set_recverr(socket, ipv6, enabled)
+            .map_err(linux_errno_from_udp_error)
+    }
+
+    fn udp_set_pmtu_discover(
+        &self,
+        socket: Net::UdpSocket,
+        mode: helios_unix::PmtuDiscoverMode,
+    ) -> Result<(), u64> {
+        let service = self
+            .shared
+            .runtime_state
+            .network_service()
+            .ok_or(syscall::ENETDOWN)?;
+        let mapped = match mode {
+            helios_unix::PmtuDiscoverMode::Dont => helios_netstack::PmtuDiscover::Dont,
+            helios_unix::PmtuDiscoverMode::Want => helios_netstack::PmtuDiscover::Want,
+            helios_unix::PmtuDiscoverMode::Do => helios_netstack::PmtuDiscover::Do,
+            helios_unix::PmtuDiscoverMode::Probe => helios_netstack::PmtuDiscover::Probe,
+            helios_unix::PmtuDiscoverMode::Interface => helios_netstack::PmtuDiscover::Interface,
+            helios_unix::PmtuDiscoverMode::Omit => helios_netstack::PmtuDiscover::Omit,
+        };
+        service
+            .udp_set_pmtu_discover(socket, mapped)
+            .map_err(linux_errno_from_udp_error)
+    }
+
+    fn udp_mtu(&self, socket: Net::UdpSocket) -> Result<Option<u32>, u64> {
+        let service = self
+            .shared
+            .runtime_state
+            .network_service()
+            .ok_or(syscall::ENETDOWN)?;
+        service.udp_mtu(socket).map_err(linux_errno_from_udp_error)
+    }
+
     async fn udp_send<'a>(
         &'a self,
         socket: Net::UdpSocket,
@@ -5740,6 +5789,35 @@ where
         Ok(sent as usize)
     }
 
+    async fn udp_send_with_info<'a>(
+        &'a self,
+        socket: Net::UdpSocket,
+        remote: syscall::SocketAddr,
+        info: syscall::UdpSendInfo,
+        bytes: &'a [u8],
+        timeout_nanos: u64,
+    ) -> Result<usize, u64> {
+        self.check_udp_open()?;
+        let service = self
+            .shared
+            .runtime_state
+            .network_service()
+            .ok_or(syscall::ENETDOWN)?;
+        let sent = service
+            .udp_send_address_from(
+                socket,
+                info.source.map(linux_to_network_ip),
+                info.ifindex,
+                linux_to_network_ip(remote.ip),
+                remote.port,
+                bytes,
+                timeout_nanos,
+            )
+            .await
+            .map_err(linux_errno_from_udp_error)?;
+        Ok(sent as usize)
+    }
+
     async fn udp_receive(
         &self,
         socket: Net::UdpSocket,
@@ -5747,6 +5825,18 @@ where
         timeout_nanos: u64,
         peek: bool,
     ) -> Result<Option<(Bytes, syscall::SocketAddr, usize)>, u64> {
+        self.udp_receive_with_pktinfo(socket, max_bytes, timeout_nanos, peek)
+            .await
+            .map(|opt| opt.map(|p| (p.data, p.peer, p.original_len)))
+    }
+
+    async fn udp_receive_with_pktinfo(
+        &self,
+        socket: Net::UdpSocket,
+        max_bytes: u32,
+        timeout_nanos: u64,
+        peek: bool,
+    ) -> Result<Option<syscall::UdpRecvPacket>, u64> {
         self.check_udp_open()?;
         let service = self
             .shared
@@ -5764,15 +5854,72 @@ where
                 .await
                 .map_err(linux_errno_from_udp_error)?
         };
-        Ok(datagram.map(|d| {
-            (
-                d.bytes,
-                syscall::SocketAddr {
-                    ip: network_to_linux_ip(d.address),
-                    port: d.port,
+        Ok(datagram.map(|d| syscall::UdpRecvPacket {
+            data: d.bytes,
+            peer: syscall::SocketAddr {
+                ip: network_to_linux_ip(d.address),
+                port: d.port,
+            },
+            original_len: d.original_len,
+            pktinfo: Some(syscall::UdpPktInfo {
+                destination: network_to_linux_ip(d.destination),
+                local_address: network_to_linux_ip(d.local_address),
+                ifindex: d.ifindex,
+            }),
+        }))
+    }
+
+    async fn udp_recv_errqueue(
+        &self,
+        socket: Net::UdpSocket,
+        max_bytes: u32,
+        peek: bool,
+    ) -> Result<Option<syscall::UdpRecvError>, u64> {
+        self.check_udp_open()?;
+        let service = self
+            .shared
+            .runtime_state
+            .network_service()
+            .ok_or(syscall::ENETDOWN)?;
+        let entry = service
+            .udp_take_extended_error(socket, max_bytes, peek)
+            .await
+            .map_err(linux_errno_from_udp_error)?;
+        Ok(entry.map(|e| {
+            const EACCES: u32 = 13;
+            let errno = match e.kind {
+                helios_netstack::UdpExtendedErrorKind::NetworkUnreachable => {
+                    syscall::ENETUNREACH as u32
+                }
+                helios_netstack::UdpExtendedErrorKind::HostUnreachable => {
+                    syscall::EHOSTUNREACH as u32
+                }
+                helios_netstack::UdpExtendedErrorKind::ProtocolUnreachable => {
+                    syscall::ENOPROTOOPT as u32
+                }
+                helios_netstack::UdpExtendedErrorKind::PortUnreachable => {
+                    syscall::ECONNREFUSED as u32
+                }
+                helios_netstack::UdpExtendedErrorKind::CommunicationProhibited => EACCES,
+                helios_netstack::UdpExtendedErrorKind::MessageTooBig => syscall::EMSGSIZE as u32,
+                helios_netstack::UdpExtendedErrorKind::TimeExceeded => syscall::EHOSTUNREACH as u32,
+            };
+            syscall::UdpRecvError {
+                errno,
+                origin: e.origin as u8,
+                icmp_type: e.icmp_type,
+                icmp_code: e.icmp_code,
+                info: e.info,
+                data: 0,
+                offender: network_to_linux_ip(e.offender),
+                offender_ifindex: e.offender_ifindex,
+                peer: syscall::SocketAddr {
+                    ip: network_to_linux_ip(e.original_destination),
+                    port: e.original_destination_port,
                 },
-                d.original_len,
-            )
+                payload: e.payload,
+                original_len: e.original_len,
+            }
         }))
     }
 
