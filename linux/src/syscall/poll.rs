@@ -167,6 +167,7 @@ pub(super) fn ready_mask<R: Resources, O: Stdio + Clock + System + Drm<R>>(
                 0
             }
         }
+        FileDescriptor::NsFd(_) => POLLIN | POLLOUT | POLLRDNORM | POLLWRNORM,
         FileDescriptor::PipeRead { reader, .. } => {
             (if reader.has_buffered_data() {
                 POLLIN | POLLRDNORM
@@ -725,6 +726,7 @@ async fn poll_common<
                         | FileDescriptor::Timer(_)
                         | FileDescriptor::Signal(_)
                         | FileDescriptor::PidFd(_)
+                        | FileDescriptor::NsFd(_)
                 );
                 if armed_before {
                     arm_entry_wait::<R, O>(
@@ -1044,6 +1046,7 @@ async fn select_common<
                         | FileDescriptor::Timer(_)
                         | FileDescriptor::Signal(_)
                         | FileDescriptor::PidFd(_)
+                        | FileDescriptor::NsFd(_)
                 );
                 if armed_before {
                     arm_entry_wait::<R, O>(

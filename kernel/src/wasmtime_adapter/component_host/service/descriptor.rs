@@ -2074,7 +2074,8 @@ fn unbindable_stdio<Net: ComponentHostNetwork, VsockImpl: crate::ComponentVsockS
         Preview1Descriptor::Event(_)
         | Preview1Descriptor::Timer(_)
         | Preview1Descriptor::Signal(_)
-        | Preview1Descriptor::PidFd(_) => UnbindableStdio::Event,
+        | Preview1Descriptor::PidFd(_)
+        | Preview1Descriptor::NsFd(_) => UnbindableStdio::Event,
         Preview1Descriptor::Epoll(_) | Preview1Descriptor::Inotify(_) => UnbindableStdio::Epoll,
     }
 }
@@ -2167,6 +2168,7 @@ pub(super) fn p1_descriptor_rights<
         | Preview1Descriptor::Timer(_)
         | Preview1Descriptor::Signal(_)
         | Preview1Descriptor::PidFd(_)
+        | Preview1Descriptor::NsFd(_)
         | Preview1Descriptor::Inotify(_) => P1_RIGHT_FD_READ | P1_RIGHT_POLL_FD_READWRITE,
         Preview1Descriptor::Socket(_) => {
             P1_RIGHT_FD_READ | P1_RIGHT_FD_WRITE | P1_RIGHT_POLL_FD_READWRITE

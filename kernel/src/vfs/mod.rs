@@ -79,8 +79,8 @@ pub use node::{FsDescriptor, FsDescriptorFlags};
 #[cfg(feature = "linux")]
 pub use proc::{
     ContainerNetSnapshot, NetIfSnapshot, NetRouteSnapshot, ProcCaller, ProcFdEntry, ProcFs,
-    ProcLimitEntry, ProcMapEntry, ProcMountEntry, ProcProcessRecord, ProcRegistry,
-    ProcThreadRecord, SharedUts,
+    ProcLimitEntry, ProcMapEntry, ProcMountEntry, ProcNsIds, ProcProcessRecord, ProcRegistry,
+    ProcThreadRecord, SharedUts, UserNsProcFile,
 };
 pub use request::{
     AttachedStorage, MountRequest, MountRequestError, MountSource, request_mount, request_unmount,
