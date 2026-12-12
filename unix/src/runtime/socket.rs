@@ -31,9 +31,10 @@ use alloc::vec::Vec;
 use bytes::Bytes;
 use core::convert::Infallible;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use core::task::{Context, Poll};
 use helios_sync::{
-    BYTE_CHANNEL_CAPACITY_BYTES, ByteReader, ByteWriter, ClosedPeer, Notify, RawMutex, TryRead,
-    TryWrite, TryWriteSlice, byte_channel,
+    BYTE_CHANNEL_CAPACITY_BYTES, ByteReadWait, ByteReader, ByteWriter, ClosedPeer, Notify,
+    RawMutex, TryRead, TryWrite, TryWriteSlice, byte_channel,
 };
 use spin::Mutex;
 use thiserror::Error;
@@ -963,12 +964,17 @@ struct PairQueue<File: Clone, Net: SocketNetwork, Data: Clone, Watch: InotifyWat
     kind: PairQueueKind<File, Net, Data, Watch>,
     inflight_fds: usize,
     generation: u64,
+    /// Atomic mirror of `records.len()` for `PairQueueKind::Records` (always `0`
+    /// for `StreamMarks`), updated with `Release` under this queue's mutex so
+    /// lock-free [`PairReader::poll_readable`] observes zero-byte packet records
+    /// without re-parking in [`ByteReader::poll_readable`].
+    queued_records: Arc<AtomicUsize>,
 }
 
 impl<File: Clone, Net: SocketNetwork, Data: Clone, Watch: InotifyWatcher>
     PairQueue<File, Net, Data, Watch>
 {
-    fn new(kind: SocketKind) -> Self {
+    fn new(kind: SocketKind, queued_records: Arc<AtomicUsize>) -> Self {
         let queue_kind = if kind.is_packet_oriented() {
             PairQueueKind::Records(VecDeque::new())
         } else {
@@ -978,7 +984,28 @@ impl<File: Clone, Net: SocketNetwork, Data: Clone, Watch: InotifyWatcher>
             kind: queue_kind,
             inflight_fds: 0,
             generation: 0,
+            queued_records,
         }
+    }
+
+    fn push_record(&mut self, record: PairRecord<File, Net, Data, Watch>, new_fds: usize) {
+        if let PairQueueKind::Records(records) = &mut self.kind {
+            records.push_back(record);
+            self.inflight_fds += new_fds;
+            self.generation = self.generation.wrapping_add(1);
+            self.queued_records.store(records.len(), Ordering::Release);
+        }
+    }
+
+    fn pop_record(&mut self) -> Option<PairRecord<File, Net, Data, Watch>> {
+        let PairQueueKind::Records(records) = &mut self.kind else {
+            return None;
+        };
+        let rec = records.pop_front()?;
+        self.inflight_fds = self.inflight_fds.saturating_sub(rec.ancillary.rights.len());
+        self.generation = self.generation.wrapping_add(1);
+        self.queued_records.store(records.len(), Ordering::Release);
+        Some(rec)
     }
 
     fn len(&self) -> usize {
@@ -1033,6 +1060,7 @@ impl<File: Clone, Net: SocketNetwork, Data: Clone, Watch: InotifyWatcher>
     ) {
         self.inflight_fds = 0;
         self.generation = self.generation.wrapping_add(1);
+        self.queued_records.store(0, Ordering::Release);
         match &mut self.kind {
             PairQueueKind::Records(records) => {
                 for rec in records.drain(..) {
@@ -1070,12 +1098,91 @@ struct UnixPairEnd<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyW
     /// Per-direction receive queue strongly owned only by this end so
     /// sending one end over itself does not create a peer-queue cycle.
     read_queue: Arc<Mutex<PairQueue<File, Net, Data, Watch>>>,
+    /// Lock-free mirror of `read_queue`'s record count for [`PairReader`].
+    read_queued_records: Arc<AtomicUsize>,
     /// Weak handle to the peer end's `read_queue`; upgrades fail with
     /// `PairSendError::Closed` once the peer end drops.
     write_queue: Weak<Mutex<PairQueue<File, Net, Data, Watch>>>,
     local_passcred: Arc<AtomicBool>,
     peer_passcred: Arc<AtomicBool>,
     peer_credentials: UnixCredentials,
+}
+
+/// Non-generic readiness handle for the receive direction of a connected
+/// `AF_UNIX` pair (`socketpair` or connected named `AF_UNIX` stream/seqpacket).
+///
+/// Wraps [`ByteReader`] together with a lock-free atomic count of queued
+/// packet records so level-triggered [`PairReader::poll_readable`] observes
+/// zero-length `SOCK_SEQPACKET` / `SOCK_DGRAM` records (which store no bytes in
+/// the byte ring) without re-parking in [`ByteReader::poll_readable`].
+///
+/// # Concurrency contract (SMP)
+///
+/// - `queued_records` is stored with `Ordering::Release` under `PairQueue`'s
+///   mutex before [`ByteWriter::notify_readable`] advances the channel's
+///   readable generation (`AcqRel` + `SeqCst` fence).
+/// - [`PairReader::has_queued_record`] loads `queued_records` with
+///   `Ordering::Acquire`, synchronizing with the sender's push before
+///   [`PairReader::poll_readable`] parks on [`ByteReader::poll_changed`].
+#[derive(Clone)]
+pub struct PairReader {
+    reader: ByteReader,
+    queued_records: Arc<AtomicUsize>,
+}
+
+impl PairReader {
+    /// Arms a wait state against the underlying channel's readable generation.
+    pub fn wait_state(&self) -> ByteReadWait {
+        self.reader.wait_state()
+    }
+
+    /// True when at least one packet record (including a zero-length record) is
+    /// queued on a `Datagram` / `SeqPacket` pair.
+    pub fn has_queued_record(&self) -> bool {
+        self.queued_records.load(Ordering::Acquire) > 0
+    }
+
+    /// True when unread bytes or a queued packet record (including zero-length)
+    /// are available to read.
+    pub fn has_buffered_data(&self) -> bool {
+        self.has_queued_record() || self.reader.has_buffered_data()
+    }
+
+    /// True after the peer's write half has closed or shut down (`SHUT_WR`).
+    pub fn is_writer_closed(&self) -> bool {
+        self.reader.is_writer_closed()
+    }
+
+    /// True after this end's read half has closed or shut down (`SHUT_RD`).
+    pub fn is_reader_closed(&self) -> bool {
+        self.reader.is_reader_closed()
+    }
+
+    /// True when unread bytes, a queued packet record, or closure is present.
+    pub fn is_readable(&self) -> bool {
+        self.has_queued_record() || self.reader.is_readable()
+    }
+
+    /// Level-triggered readiness poll: resolves immediately when bytes, a
+    /// queued packet record (including a zero-byte record), or closure is
+    /// present; otherwise parks until the readable signal advances.
+    pub fn poll_readable(&self, cx: &mut Context<'_>, wait: &mut ByteReadWait) -> Poll<()> {
+        loop {
+            if self.is_readable() {
+                return Poll::Ready(());
+            }
+            match self.reader.poll_changed(cx, wait) {
+                Poll::Ready(()) => continue,
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+
+    /// Edge-triggered readiness poll: parks until the readable signal advances
+    /// past `wait`, without returning immediately on an already-readable level.
+    pub fn poll_changed(&self, cx: &mut Context<'_>, wait: &mut ByteReadWait) -> Poll<()> {
+        self.reader.poll_changed(cx, wait)
+    }
 }
 
 type UnixPairEndPair<Net, File, Data, Watch> = (
@@ -1092,8 +1199,16 @@ fn make_pair_ends<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWa
 ) -> UnixPairEndPair<Net, File, Data, Watch> {
     let (left_writer, right_reader) = byte_channel();
     let (right_writer, left_reader) = byte_channel();
-    let left_read_queue = Arc::new(Mutex::new(PairQueue::new(kind)));
-    let right_read_queue = Arc::new(Mutex::new(PairQueue::new(kind)));
+    let left_queued_records = Arc::new(AtomicUsize::new(0));
+    let right_queued_records = Arc::new(AtomicUsize::new(0));
+    let left_read_queue = Arc::new(Mutex::new(PairQueue::new(
+        kind,
+        Arc::clone(&left_queued_records),
+    )));
+    let right_read_queue = Arc::new(Mutex::new(PairQueue::new(
+        kind,
+        Arc::clone(&right_queued_records),
+    )));
     let left_passcred = Arc::new(AtomicBool::new(left_passcred_init));
     let right_passcred = Arc::new(AtomicBool::new(right_passcred_init));
     let left_write_queue = Arc::downgrade(&right_read_queue);
@@ -1104,6 +1219,7 @@ fn make_pair_ends<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWa
         carry: Mutex::new(StreamCarry::new()),
         recv_lock: RawMutex::new(),
         read_queue: left_read_queue,
+        read_queued_records: left_queued_records,
         write_queue: left_write_queue,
         local_passcred: Arc::clone(&left_passcred),
         peer_passcred: Arc::clone(&right_passcred),
@@ -1115,6 +1231,7 @@ fn make_pair_ends<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWa
         carry: Mutex::new(StreamCarry::new()),
         recv_lock: RawMutex::new(),
         read_queue: right_read_queue,
+        read_queued_records: right_queued_records,
         write_queue: right_write_queue,
         local_passcred: right_passcred,
         peer_passcred: left_passcred,
@@ -3498,17 +3615,23 @@ impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher>
         Some(end.writer.clone())
     }
 
-    /// Synchronous probe of a socket pair's reader and currently buffered
-    /// `carry` byte count (or queued packet indicator for `Datagram` /
+    /// Synchronous probe of a socket pair's [`PairReader`] and currently
+    /// buffered `carry` byte count (or queued packet indicator for `Datagram` /
     /// `SeqPacket` pairs, including zero-length messages).
-    pub fn pair_read_probe(&self) -> Option<(ByteReader, usize)> {
+    pub fn pair_read_probe(&self) -> Option<(PairReader, usize)> {
         let end = self.pair_end()?;
         let buffered = if self.shared().kind.is_packet_oriented() {
             end.read_queue.lock().front_record_probe_len()
         } else {
             end.carry.lock().bytes.len()
         };
-        Some((end.reader.clone(), buffered))
+        Some((
+            PairReader {
+                reader: end.reader.clone(),
+                queued_records: Arc::clone(&end.read_queued_records),
+            },
+            buffered,
+        ))
     }
 
     /// Peer credentials recorded when this `AF_UNIX` pair was created
@@ -3698,14 +3821,13 @@ impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher>
                         .take()
                         .expect("ancillary present once for zero-length record");
                     let inflight = InflightAncillary::from_passed(anc);
-                    if let PairQueueKind::Records(records) = &mut guard.kind {
-                        records.push_back(PairRecord {
+                    guard.push_record(
+                        PairRecord {
                             byte_len: 0,
                             ancillary: inflight,
-                        });
-                        guard.inflight_fds += new_fds;
-                        guard.generation = guard.generation.wrapping_add(1);
-                    }
+                        },
+                        new_fds,
+                    );
                     drop(guard);
                     writer.notify_readable();
                     return Ok(0);
@@ -3716,14 +3838,13 @@ impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher>
                                 .take()
                                 .expect("ancillary present once for record");
                             let inflight = InflightAncillary::from_passed(anc);
-                            if let PairQueueKind::Records(records) = &mut guard.kind {
-                                records.push_back(PairRecord {
+                            guard.push_record(
+                                PairRecord {
                                     byte_len: len,
                                     ancillary: inflight,
-                                });
-                                guard.inflight_fds += new_fds;
-                                guard.generation = guard.generation.wrapping_add(1);
-                            }
+                                },
+                                new_fds,
+                            );
                             return Ok(len);
                         }
                         TryWrite::Closed => return Err(PairSendError::Closed),
@@ -3788,15 +3909,10 @@ impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher>
                 let mut should_notify_writable = false;
                 let maybe_result = {
                     let mut guard = read_queue.lock();
-                    let PairQueue {
-                        kind,
-                        inflight_fds,
-                        generation,
-                    } = &mut *guard;
-                    let PairQueueKind::Records(records) = kind else {
-                        unreachable!("packet-oriented pair always uses Records queue");
-                    };
                     if peek {
+                        let PairQueueKind::Records(records) = &guard.kind else {
+                            unreachable!("packet-oriented pair always uses Records queue");
+                        };
                         records.front().map(|rec| {
                             let take = max_bytes.min(rec.byte_len);
                             let data = if take == 0 {
@@ -3815,10 +3931,7 @@ impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher>
                                 ancillary: rec.ancillary.clone_as_passed(),
                             }
                         })
-                    } else if let Some(rec) = records.pop_front() {
-                        let fd_count = rec.ancillary.rights.len();
-                        *inflight_fds = inflight_fds.saturating_sub(fd_count);
-                        *generation = generation.wrapping_add(1);
+                    } else if let Some(rec) = guard.pop_record() {
                         let full_data = if rec.byte_len == 0 {
                             Bytes::new()
                         } else {
@@ -3894,6 +4007,7 @@ impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher>
                 kind,
                 inflight_fds,
                 generation,
+                ..
             } = &mut *queue_guard;
             let PairQueueKind::StreamMarks(marks) = kind else {
                 unreachable!("stream pair always uses StreamMarks queue");
@@ -5449,5 +5563,87 @@ mod tests {
         assert!(dup.options().flag(SocketFlag::RecvErrV6));
         assert_eq!(dup.options().pmtu_discover(true), PmtuDiscoverMode::Probe);
         assert_eq!(dup.options().sticky_ipv6_pktinfo(), sticky);
+    }
+
+    #[test]
+    fn zero_byte_packet_pair_wakes_pair_reader_prequeued_and_concurrent() {
+        use futures::task::{ArcWake, waker};
+
+        struct CountingWaker(AtomicUsize);
+        impl ArcWake for CountingWaker {
+            fn wake_by_ref(arc_self: &Arc<Self>) {
+                arc_self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        for kind in [SocketKind::SeqPacket, SocketKind::Datagram] {
+            let (left, right) = Socket::<NoNetwork>::pair(kind);
+            let (reader, carry_len) = right.pair_read_probe().expect("pair reader");
+            assert_eq!(carry_len, 0);
+            assert!(!reader.has_queued_record());
+            assert!(!reader.has_buffered_data());
+            assert!(!reader.is_readable());
+
+            // 1. Pre-queued zero-byte packet is immediately observable by PairReader.
+            assert_eq!(
+                futures_lite::future::block_on(left.send_pair(Vec::new(), true)),
+                Ok(0)
+            );
+            let (reader_after, carry_after) = right.pair_read_probe().expect("pair reader");
+            assert_eq!(carry_after, 1);
+            assert!(reader_after.has_queued_record());
+            assert!(reader_after.has_buffered_data());
+            assert!(reader_after.is_readable());
+
+            let wakes = Arc::new(CountingWaker(AtomicUsize::new(0)));
+            let w = waker(Arc::clone(&wakes));
+            let mut cx = Context::from_waker(&w);
+            let mut wait = reader_after.wait_state();
+            assert_eq!(
+                reader_after.poll_readable(&mut cx, &mut wait),
+                Poll::Ready(())
+            );
+
+            let recv =
+                futures_lite::future::block_on(right.recv_pair_with_ancillary(16, true, false))
+                    .expect("zero-byte record");
+            assert!(recv.data.is_empty());
+            assert!(!recv.eof);
+            assert!(!reader.has_queued_record());
+            assert!(!reader.has_buffered_data());
+            assert!(!reader.is_readable());
+
+            // 2. Concurrent zero-byte packet arrival wakes a parked level-triggered
+            // PairReader without re-parking in ByteReader::poll_readable.
+            let wakes = Arc::new(CountingWaker(AtomicUsize::new(0)));
+            let w = waker(Arc::clone(&wakes));
+            let mut cx = Context::from_waker(&w);
+            let mut wait = reader.wait_state();
+            assert_eq!(reader.poll_readable(&mut cx, &mut wait), Poll::Pending);
+
+            assert_eq!(
+                futures_lite::future::block_on(left.send_pair(Vec::new(), true)),
+                Ok(0)
+            );
+            assert!(
+                wakes.0.load(Ordering::SeqCst) >= 1,
+                "zero-byte {kind:?} send must wake parked PairReader"
+            );
+            assert_eq!(
+                reader.poll_readable(&mut cx, &mut wait),
+                Poll::Ready(()),
+                "parked level-triggered PairReader must resolve on zero-byte {kind:?} record"
+            );
+
+            // Draining the zero-byte record clears readiness again.
+            let recv2 =
+                futures_lite::future::block_on(right.recv_pair_with_ancillary(16, true, false))
+                    .expect("second zero-byte record");
+            assert!(recv2.data.is_empty());
+            assert!(!recv2.eof);
+            assert!(!reader.is_readable());
+            let mut wait2 = reader.wait_state();
+            assert_eq!(reader.poll_readable(&mut cx, &mut wait2), Poll::Pending);
+        }
     }
 }
