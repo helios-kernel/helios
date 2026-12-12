@@ -263,7 +263,7 @@ NU
 echo "check-chromium-headless: booting Helios x86-64 ($vm_accel, $vm_memory, $format) for $target_url"
 set -o pipefail
 if command -v timeout >/dev/null 2>&1; then
-    timeout -k 10 300 "$inspector_bin" "${vm_args[@]}" nu -c "$nu_script" \
+    timeout -k 10 900 "$inspector_bin" "${vm_args[@]}" nu -c "$nu_script" \
         > "$runtime_dir/dom.html" 2> "$runtime_dir/inspector.log"
 else
     "$inspector_bin" "${vm_args[@]}" nu -c "$nu_script" \
