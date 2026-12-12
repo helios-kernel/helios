@@ -1,4 +1,5 @@
 #![no_std]
+#![feature(portable_simd)]
 
 extern crate alloc;
 
