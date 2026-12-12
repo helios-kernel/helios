@@ -4,11 +4,11 @@
 
 #[cfg(not(loom))]
 pub(crate) use core::sync::atomic::{
-    AtomicBool, AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering, fence,
+    AtomicBool, AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering,
 };
 #[cfg(loom)]
 pub(crate) use loom::sync::atomic::{
-    AtomicBool, AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering, fence,
+    AtomicBool, AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering,
 };
 
 #[cfg(not(loom))]
@@ -41,6 +41,18 @@ impl<T> SpinMutex<T> {
     pub(crate) fn lock(&self) -> loom::sync::MutexGuard<'_, T> {
         self.inner.lock().expect("loom SpinMutex poisoned")
     }
+}
+
+#[cfg(not(loom))]
+#[inline]
+pub(crate) fn atomic_u64_get_mut(atomic: &mut AtomicU64) -> u64 {
+    *atomic.get_mut()
+}
+
+#[cfg(loom)]
+#[inline]
+pub(crate) fn atomic_u64_get_mut(atomic: &mut AtomicU64) -> u64 {
+    atomic.with_mut(|value| *value)
 }
 
 #[cfg(not(loom))]
