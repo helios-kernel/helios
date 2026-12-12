@@ -1765,7 +1765,11 @@ fn synthetic_stat<R: Resources, T: tty::Tty>(entry: &Entry<R>, tty: &T) -> FileS
         }
         FileDescriptor::NullDevice => (NodeKind::CharacterDevice, 0o666, 0, 0),
         FileDescriptor::Socket(_) => (NodeKind::Socket, 0o777, 0, 0),
-        FileDescriptor::Event(_) | FileDescriptor::Epoll(_) => (NodeKind::File, 0o600, 0, 0),
+        FileDescriptor::Event(_)
+        | FileDescriptor::Timer(_)
+        | FileDescriptor::Signal(_)
+        | FileDescriptor::PidFd(_)
+        | FileDescriptor::Epoll(_) => (NodeKind::File, 0o600, 0, 0),
         FileDescriptor::File(_) | FileDescriptor::Preopen { .. } => (NodeKind::File, 0o644, 0, 0),
         FileDescriptor::PseudoDevice(_)
         | FileDescriptor::FifoRead(_)
@@ -3082,7 +3086,11 @@ pub(super) fn prepare_mmap_pseudo_zero<R: Resources>(
     Ok([hint, length, prot, flags | MAP_ANONYMOUS, fd_raw, offset])
 }
 
-pub(super) async fn pread64<R: Resources, M: UserMemory, O: Stdio + System + Filesystem<R>>(
+pub(super) async fn pread64<
+    R: Resources,
+    M: UserMemory,
+    O: Stdio + Clock + System + Filesystem<R>,
+>(
     process: &Process<R>,
     args: [u64; 6],
     memory: &mut M,
@@ -3201,7 +3209,7 @@ async fn read_iovecs<M: UserMemory>(
 pub(super) async fn readv_common<
     R: Resources,
     M: UserMemory,
-    O: Stdio + System + Filesystem<R> + Network<R::Network>,
+    O: Stdio + Clock + System + Filesystem<R> + Network<R::Network>,
 >(
     process: &Process<R>,
     args: [u64; 6],

@@ -44,3 +44,12 @@ pub use pty::*;
 
 mod socket;
 pub use socket::*;
+
+mod timerfd;
+pub use timerfd::*;
+
+mod signalfd;
+pub use signalfd::*;
+
+mod pidfd;
+pub use pidfd::*;

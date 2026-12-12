@@ -20,7 +20,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt::Write as _;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use bytes::Bytes;
 use helios_hal::fs::{
@@ -28,7 +28,9 @@ use helios_hal::fs::{
     Metadata, NodeId, NodeKind, OpenFlags, Opened, OwnedFsPath, PreparedWrite, RenameMode,
     WritePosition, WriteProgress,
 };
-use helios_linux::syscall::{Credentials, NGROUPS_MAX, RELEASE, ShmStat, UtsField};
+use helios_linux::syscall::{
+    CAP_SYS_RESOURCE, Credentials, NGROUPS_MAX, RELEASE, ShmStat, UtsField,
+};
 use triomphe::Arc;
 
 use super::{UnixAttributes, UnixFsError, UnixNodeMetadata, delegate_path_handles};
@@ -186,10 +188,13 @@ pub struct ProcProcessRecord {
     pub exe: String,
     pub argv: Vec<String>,
     pub env: Vec<String>,
+    pub auxv: Vec<u8>,
     pub cwd: String,
     pub root: String,
     pub state: char,
     pub umask: u32,
+    pub oom_score_adj: i32,
+    pub oom_score_adj_min: i32,
     pub credentials: Credentials,
     pub start_time_ticks: u64,
     pub utime_ticks: u64,
@@ -227,10 +232,13 @@ impl ProcProcessRecord {
             exe: exe.into(),
             argv: Vec::new(),
             env: Vec::new(),
+            auxv: Vec::new(),
             cwd: String::from("/"),
             root: String::from("/"),
             state: 'R',
             umask: 0o022,
+            oom_score_adj: 0,
+            oom_score_adj_min: 0,
             credentials: Credentials::root(),
             start_time_ticks: 0,
             utime_ticks: 0,
@@ -324,6 +332,7 @@ struct ProcRegistryInner {
     total_forks: AtomicU32,
     last_pid: AtomicU32,
     uptime_nanos: AtomicU64,
+    overcommit_memory: AtomicU8,
 }
 
 /// Container-owned live state backing [`ProcFs`] and [`super::SysFs`].
@@ -345,8 +354,21 @@ impl ProcRegistry {
                 total_forks: AtomicU32::new(0),
                 last_pid: AtomicU32::new(0),
                 uptime_nanos: AtomicU64::new(0),
+                overcommit_memory: AtomicU8::new(0),
             }),
         }
+    }
+
+    pub fn overcommit_memory(&self) -> u8 {
+        self.inner.overcommit_memory.load(Ordering::Relaxed)
+    }
+
+    pub fn set_overcommit_memory(&self, mode: u8) -> FsResult<()> {
+        if mode > 2 {
+            return Err(FsError::Invalid);
+        }
+        self.inner.overcommit_memory.store(mode, Ordering::Relaxed);
+        Ok(())
     }
 
     pub fn set_uptime_nanos(&self, nanos: u64) {
@@ -456,6 +478,7 @@ enum ProcNode {
 pub enum SysctlTarget {
     Hostname,
     Domainname,
+    OvercommitMemory,
 }
 
 fn path_ino(path: &str) -> u64 {
@@ -475,13 +498,59 @@ impl ProcFs {
         &self.registry
     }
 
-    /// Returns which writable `/proc/sys/kernel/*` node `path` targets, if any.
+    /// Returns which writable `/proc/sys/*` node `path` targets, if any.
     pub fn writable_sysctl(path: FsPath<'_>) -> Option<SysctlTarget> {
         match path.as_str() {
             "sys/kernel/hostname" => Some(SysctlTarget::Hostname),
             "sys/kernel/domainname" => Some(SysctlTarget::Domainname),
+            "sys/vm/overcommit_memory" => Some(SysctlTarget::OvercommitMemory),
             _ => None,
         }
+    }
+
+    /// Parses `/proc/<pid>/oom_score_adj` or `/proc/<pid>/task/<tid>/oom_score_adj`,
+    /// returning the target TGID (`pid`).
+    pub fn parse_oom_score_adj_path(path: FsPath<'_>) -> Option<u32> {
+        let mut parts = path.as_str().split('/');
+        let pid = parse_proc_pid(parts.next()?)?;
+        match parts.next()? {
+            "oom_score_adj" if parts.next().is_none() => Some(pid),
+            "task" => {
+                let _tid = parse_proc_pid(parts.next()?)?;
+                if parts.next()? == "oom_score_adj" && parts.next().is_none() {
+                    Some(pid)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Updates `/proc/<pid>/oom_score_adj` (`fs/proc/base.c` `oom_score_adj_write`,
+    /// Linux v6.12): range `-1000..=1000`, and lowering below `oom_score_adj_min`
+    /// requires `CAP_SYS_RESOURCE` (`EACCES` / `FsError::NotPermitted` otherwise).
+    pub fn write_oom_score_adj(&self, pid: u32, bytes: &[u8], creds: &Credentials) -> FsResult<()> {
+        let text = core::str::from_utf8(bytes)
+            .map_err(|_| FsError::Invalid)?
+            .trim();
+        if text.is_empty() {
+            return Err(FsError::Invalid);
+        }
+        let val = text.parse::<i32>().map_err(|_| FsError::Invalid)?;
+        if !(-1000..=1000).contains(&val) {
+            return Err(FsError::Invalid);
+        }
+        let mut procs = self.registry.inner.processes.lock();
+        let rec = procs.get_mut(&pid).ok_or(FsError::NoEntry)?;
+        if val < rec.oom_score_adj_min && !creds.capabilities.has_effective(CAP_SYS_RESOURCE) {
+            return Err(FsError::NotPermitted);
+        }
+        rec.oom_score_adj = val;
+        if val < rec.oom_score_adj_min {
+            rec.oom_score_adj_min = val;
+        }
+        Ok(())
     }
 
     /// Parses a magic `/proc/<pid>/fd/<n>` path inside `ProcFs`, returning
@@ -646,11 +715,34 @@ impl ProcFs {
             "sys" => {
                 return Ok(ProcNode::Dir {
                     ino: path_ino(s),
+                    entries: alloc::vec![
+                        (
+                            String::from("kernel"),
+                            NodeKind::Directory,
+                            path_ino("sys/kernel"),
+                        ),
+                        (String::from("vm"), NodeKind::Directory, path_ino("sys/vm")),
+                    ],
+                });
+            }
+            "sys/vm" => {
+                return Ok(ProcNode::Dir {
+                    ino: path_ino(s),
                     entries: alloc::vec![(
-                        String::from("kernel"),
-                        NodeKind::Directory,
-                        path_ino("sys/kernel"),
+                        String::from("overcommit_memory"),
+                        NodeKind::File,
+                        path_ino("sys/vm/overcommit_memory"),
                     )],
+                });
+            }
+            "sys/vm/overcommit_memory" => {
+                let mode = self.registry.overcommit_memory();
+                return Ok(ProcNode::File {
+                    ino: path_ino(s),
+                    mode: 0o644,
+                    uid: 0,
+                    gid: 0,
+                    content: format!("{mode}\n").into_bytes(),
                 });
             }
             "sys/kernel" => {
@@ -767,6 +859,11 @@ impl ProcFs {
         let Some(sub) = rest else {
             let mut entries = alloc::vec![
                 (
+                    String::from("auxv"),
+                    NodeKind::File,
+                    path_ino(&format!("{full_path}/auxv")),
+                ),
+                (
                     String::from("cmdline"),
                     NodeKind::File,
                     path_ino(&format!("{full_path}/cmdline")),
@@ -822,6 +919,11 @@ impl ProcFs {
                     path_ino(&format!("{full_path}/mounts")),
                 ),
                 (
+                    String::from("oom_score_adj"),
+                    NodeKind::File,
+                    path_ino(&format!("{full_path}/oom_score_adj")),
+                ),
+                (
                     String::from("root"),
                     NodeKind::Symlink,
                     path_ino(&format!("{full_path}/root")),
@@ -861,6 +963,20 @@ impl ProcFs {
         };
 
         match sub {
+            "auxv" => Ok(ProcNode::File {
+                ino: path_ino(full_path),
+                mode: 0o400,
+                uid,
+                gid,
+                content: rec.auxv.clone(),
+            }),
+            "oom_score_adj" => Ok(ProcNode::File {
+                ino: path_ino(full_path),
+                mode: 0o644,
+                uid,
+                gid,
+                content: format!("{}\n", rec.oom_score_adj).into_bytes(),
+            }),
             "stat" => Ok(ProcNode::File {
                 ino: path_ino(full_path),
                 mode: 0o444,
@@ -1515,9 +1631,9 @@ fn render_pid_limits(rec: &ProcProcessRecord) -> String {
     out
 }
 
-/// Staged write targeting a writable `/proc/sys/kernel/*` sysctl file.
+/// Staged write targeting a writable `/proc/sys/*` sysctl file.
 pub struct ProcWrite {
-    uts: Arc<spin::Mutex<SharedUts>>,
+    registry: ProcRegistry,
     target: SysctlTarget,
     len: usize,
 }
@@ -1541,11 +1657,22 @@ impl PreparedWrite for ProcWrite {
             Some(pos) => &buf[..pos],
             None => &buf[..],
         };
-        let field = UtsField::from_bytes(trimmed).map_err(|_| FsError::Invalid)?;
-        let mut uts = self.uts.lock();
         match self.target {
-            SysctlTarget::Hostname => uts.hostname = field,
-            SysctlTarget::Domainname => uts.domainname = field,
+            SysctlTarget::Hostname => {
+                let field = UtsField::from_bytes(trimmed).map_err(|_| FsError::Invalid)?;
+                self.registry.inner.uts.lock().hostname = field;
+            }
+            SysctlTarget::Domainname => {
+                let field = UtsField::from_bytes(trimmed).map_err(|_| FsError::Invalid)?;
+                self.registry.inner.uts.lock().domainname = field;
+            }
+            SysctlTarget::OvercommitMemory => {
+                let text = core::str::from_utf8(trimmed)
+                    .map_err(|_| FsError::Invalid)?
+                    .trim();
+                let mode = text.parse::<u8>().map_err(|_| FsError::Invalid)?;
+                self.registry.set_overcommit_memory(mode)?;
+            }
         }
         Ok(WriteProgress::Done(Landed {
             offset: 0,
@@ -1639,7 +1766,7 @@ impl FileSystem for ProcFs {
             return Err(FsError::NotPermitted);
         };
         Ok(ProcWrite {
-            uts: self.registry.inner.uts.clone(),
+            registry: self.registry.clone(),
             target,
             len,
         })
@@ -1652,7 +1779,7 @@ impl FileSystem for ProcFs {
         _now: u64,
         _payer: &Self::Payer,
     ) -> FsResult<()> {
-        if Self::writable_sysctl(path).is_some() {
+        if Self::writable_sysctl(path).is_some() || Self::parse_oom_score_adj_path(path).is_some() {
             Ok(())
         } else {
             Err(FsError::NotPermitted)
@@ -2041,5 +2168,121 @@ mod tests {
         assert!(tcp.contains("0100007F:1F90 00000000:0000 0A"));
         let udp = fs.render_net_udp();
         assert!(udp.contains("00000000:14E9 00000000:0000 07"));
+    }
+
+    #[test]
+    fn proc_oom_score_adj_auxv_overcommit_memory_and_anon_maps() {
+        let fs = test_proc_fs();
+        let mut rec = ProcProcessRecord::minimal(9, 1, "chrome", "/bin/chrome");
+        rec.auxv = alloc::vec![6, 0, 0, 0, 0, 0, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0];
+        rec.maps.push(ProcMapEntry {
+            start: 0x2000_0000,
+            end: 0x2001_0000,
+            readable: true,
+            writable: true,
+            executable: false,
+            shared: false,
+            offset: 0,
+            pathname: String::from("[anon:partition_alloc]"),
+        });
+        fs.registry().register_process(rec);
+
+        // /proc/<pid>/maps includes [anon:<name>].
+        let maps = match fs
+            .resolve_node(FsPath::new("9/maps").unwrap(), None)
+            .unwrap()
+        {
+            ProcNode::File { content, .. } => String::from_utf8(content).unwrap(),
+            _ => panic!("expected maps file"),
+        };
+        assert!(
+            maps.contains(
+                "20000000-20010000 rw-p 00000000 00:00 0          [anon:partition_alloc]"
+            )
+        );
+
+        // /proc/<pid>/auxv returns raw binary auxiliary vector.
+        let auxv = match fs
+            .resolve_node(FsPath::new("9/auxv").unwrap(), None)
+            .unwrap()
+        {
+            ProcNode::File { mode, content, .. } => {
+                assert_eq!(mode, 0o400);
+                content
+            }
+            _ => panic!("expected auxv file"),
+        };
+        assert_eq!(auxv.len(), 16);
+
+        // /proc/<pid>/oom_score_adj: default 0, unprivileged raise ok, lowering below
+        // oom_score_adj_min requires CAP_SYS_RESOURCE, out-of-range -> Invalid.
+        assert_eq!(
+            ProcFs::parse_oom_score_adj_path(FsPath::new("9/oom_score_adj").unwrap()),
+            Some(9)
+        );
+        assert_eq!(
+            ProcFs::parse_oom_score_adj_path(FsPath::new("9/task/9/oom_score_adj").unwrap()),
+            Some(9)
+        );
+        assert_eq!(
+            ProcFs::parse_oom_score_adj_path(FsPath::new("09/oom_score_adj").unwrap()),
+            None
+        );
+
+        let mut unpriv = Credentials::for_ids(1000, 1000, Vec::new());
+        unpriv.capabilities.effective = 0;
+        assert_eq!(
+            fs.write_oom_score_adj(9, b"-100\n", &unpriv),
+            Err(FsError::NotPermitted)
+        );
+        assert!(fs.write_oom_score_adj(9, b"300\n", &unpriv).is_ok());
+        assert!(fs.write_oom_score_adj(9, b"100\n", &unpriv).is_ok());
+        assert_eq!(
+            fs.write_oom_score_adj(9, b"1001\n", &Credentials::root()),
+            Err(FsError::Invalid)
+        );
+        assert_eq!(
+            fs.write_oom_score_adj(9, b"-1001\n", &Credentials::root()),
+            Err(FsError::Invalid)
+        );
+        assert!(
+            fs.write_oom_score_adj(9, b"-500\n", &Credentials::root())
+                .is_ok()
+        );
+        let oom_text = match fs
+            .resolve_node(FsPath::new("9/oom_score_adj").unwrap(), None)
+            .unwrap()
+        {
+            ProcNode::File { content, .. } => String::from_utf8(content).unwrap(),
+            _ => panic!("expected oom_score_adj file"),
+        };
+        assert_eq!(oom_text, "-500\n");
+
+        // /proc/sys/vm/overcommit_memory defaults to 0 and accepts 0..=2.
+        assert_eq!(
+            ProcFs::writable_sysctl(FsPath::new("sys/vm/overcommit_memory").unwrap()),
+            Some(SysctlTarget::OvercommitMemory)
+        );
+        let overcommit = match fs
+            .resolve_node(FsPath::new("sys/vm/overcommit_memory").unwrap(), None)
+            .unwrap()
+        {
+            ProcNode::File { content, .. } => String::from_utf8(content).unwrap(),
+            _ => panic!("expected overcommit_memory file"),
+        };
+        assert_eq!(overcommit, "0\n");
+        assert!(fs.registry().set_overcommit_memory(1).is_ok());
+        assert_eq!(
+            fs.registry().set_overcommit_memory(3),
+            Err(FsError::Invalid)
+        );
+        let overcommit2 = match fs
+            .resolve_node(FsPath::new("sys/vm/overcommit_memory").unwrap(), None)
+            .unwrap()
+        {
+            ProcNode::File { content, .. } => String::from_utf8(content).unwrap(),
+            _ => panic!("expected overcommit_memory file"),
+        };
+        assert_eq!(overcommit2, "1\n");
     }
 }

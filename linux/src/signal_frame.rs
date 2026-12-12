@@ -137,6 +137,9 @@ pub enum SigInfoPayload {
     /// Faulting memory or instruction address (`SIGSEGV`, `SIGBUS`, `SIGILL`,
     /// `SIGFPE`, `SIGTRAP`).
     Fault { addr: u64 },
+    /// Queued user signal (`pidfd_send_signal` / `rt_sigqueueinfo` with custom
+    /// `siginfo_t` carrying `si_pid`, `si_uid`, and `si_value`).
+    Queue { pid: u32, uid: u32, value: u64 },
     /// Kernel-originated signal with no extra fields (`SI_KERNEL`, `SI_TIMER`).
     None,
 }
@@ -275,6 +278,42 @@ impl SigInfo {
             }
             SigInfoPayload::Fault { addr } => {
                 write_u64(&mut bytes, 16, addr);
+            }
+            SigInfoPayload::Queue { pid, uid, value } => {
+                write_u32(&mut bytes, 16, pid);
+                write_u32(&mut bytes, 20, uid);
+                write_u64(&mut bytes, 24, value);
+            }
+            SigInfoPayload::None => {}
+        }
+        bytes
+    }
+
+    /// Encodes the 128-byte Linux `struct signalfd_siginfo`
+    /// (`include/uapi/linux/signalfd.h`, `fs/signalfd.c` `signalfd_copyinfo`).
+    pub fn encode_signalfd(self) -> [u8; SIGINFO_SIZE] {
+        let mut bytes = [0u8; SIGINFO_SIZE];
+        write_u32(&mut bytes, 0, u32::from(self.signo.raw()));
+        write_i32(&mut bytes, 4, self.errno);
+        write_i32(&mut bytes, 8, self.code);
+        match self.payload {
+            SigInfoPayload::Kill { pid, uid } => {
+                write_u32(&mut bytes, 12, pid);
+                write_u32(&mut bytes, 16, uid);
+            }
+            SigInfoPayload::Child { pid, uid, status } => {
+                write_u32(&mut bytes, 12, pid);
+                write_u32(&mut bytes, 16, uid);
+                write_i32(&mut bytes, 40, status);
+            }
+            SigInfoPayload::Fault { addr } => {
+                write_u64(&mut bytes, 72, addr);
+            }
+            SigInfoPayload::Queue { pid, uid, value } => {
+                write_u32(&mut bytes, 12, pid);
+                write_u32(&mut bytes, 16, uid);
+                write_i32(&mut bytes, 44, value as i32);
+                write_u64(&mut bytes, 48, value);
             }
             SigInfoPayload::None => {}
         }

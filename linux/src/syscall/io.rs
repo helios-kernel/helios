@@ -1,13 +1,14 @@
 use super::signal::{ThreadSignalSlot, WaitOutcome};
 use super::*;
-use crate::signal_frame::SigInfo;
+use crate::signal_frame::{SIGINFO_SIZE, SigInfo};
 use alloc::vec::Vec;
 use core::future::{Future, poll_fn};
+use core::task::Poll;
 use helios_sync::{TryRead, TryWrite, byte_channel};
 use helios_unix::{
     DescriptorTableError, Epoll, EventError, EventFd, FDFLAG_NONBLOCK, FDFLAG_PATH, FifoTryRead,
-    FifoTryWrite, Interest, InterestError, PseudoDeviceKind, PtyError, PtyTryRead, ReadinessSample,
-    Signal, SignalSet,
+    FifoTryWrite, Interest, InterestError, PseudoDeviceKind, PtyError, PtyTryRead, ReadinessEpoch,
+    ReadinessSample, Signal, SignalSet,
 };
 
 const ENOSPC: u64 = 28;
@@ -254,6 +255,9 @@ pub(super) async fn write_resource<R: Resources, M: UserMemory, O: Stdio + Syste
                     }
                 }
             }
+        }
+        FileDescriptor::Timer(_) | FileDescriptor::Signal(_) | FileDescriptor::PidFd(_) => {
+            SyscallOutcome::Return(errno(EINVAL))
         }
         FileDescriptor::PipeWrite { writer, .. } => {
             let mut total = 0;
@@ -543,7 +547,7 @@ async fn write_fifo_common<M: UserMemory>(
     SyscallOutcome::Return(total)
 }
 
-pub(super) async fn read_resource<R: Resources, M: UserMemory, O: Stdio + System>(
+pub(super) async fn read_resource<R: Resources, M: UserMemory, O: Stdio + Clock + System>(
     process: &Process<R>,
     entry: &Entry<R>,
     args: [u64; 6],
@@ -577,6 +581,107 @@ pub(super) async fn read_resource<R: Resources, M: UserMemory, O: Stdio + System
             }
             SyscallOutcome::Return(8)
         }
+        FileDescriptor::Timer(timer) => {
+            if args[2] < 8 {
+                return SyscallOutcome::Return(errno(EINVAL));
+            }
+            // Validate the destination before consuming expirations.
+            if memory.check_writable(args[1], 8).await.is_err() {
+                return SyscallOutcome::Return(errno(EFAULT));
+            }
+            let ticks = loop {
+                let mut wait = timer.wait_state();
+                let now_mono = io.now_nanos();
+                let now_real = io.realtime_nanos();
+                if let Some(count) = timer.try_read(now_mono, now_real) {
+                    break count;
+                }
+                if nonblock {
+                    return SyscallOutcome::Return(errno(EAGAIN));
+                }
+                let deadline = timer.next_monotonic_deadline(now_mono, now_real);
+                let sleep = async {
+                    match deadline {
+                        Some(end) => io.sleep_until(end).await,
+                        None => core::future::pending().await,
+                    }
+                };
+                let mut sleep = core::pin::pin!(sleep);
+                let wake = poll_fn(|cx| {
+                    if sleep.as_mut().poll(cx).is_ready()
+                        || timer.poll_changed(cx, &mut wait).is_ready()
+                    {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                });
+                if matches!(signals.interruptible(wake).await, WaitOutcome::Interrupted) {
+                    return SyscallOutcome::RestartSys;
+                }
+            };
+            if memory.write(args[1], &ticks.to_le_bytes()).await.is_err() {
+                return SyscallOutcome::Return(errno(EFAULT));
+            }
+            SyscallOutcome::Return(8)
+        }
+        FileDescriptor::Signal(sfd) => {
+            let max_records = args[2] / SIGINFO_SIZE as u64;
+            if max_records == 0 {
+                return SyscallOutcome::Return(errno(EINVAL));
+            }
+            // Validate the first record buffer before dequeuing any signal.
+            if memory.check_writable(args[1], SIGINFO_SIZE).await.is_err() {
+                return SyscallOutcome::Return(errno(EFAULT));
+            }
+            let first = loop {
+                let mut sfd_wait = sfd.wait_state();
+                let mut sig_wait = process.shared.signals.signalfd_waiter();
+                if let Some(info) = signals.try_dequeue_for_signalfd(sfd.mask()) {
+                    break info;
+                }
+                if nonblock {
+                    return SyscallOutcome::Return(errno(EAGAIN));
+                }
+                let wake = poll_fn(|cx| {
+                    if sfd.poll_changed(cx, &mut sfd_wait).is_ready()
+                        || process
+                            .shared
+                            .signals
+                            .poll_signalfd_changed(cx, &mut sig_wait)
+                            .is_ready()
+                    {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                });
+                if matches!(signals.interruptible(wake).await, WaitOutcome::Interrupted) {
+                    return SyscallOutcome::RestartSys;
+                }
+            };
+            let encoded = first.encode_signalfd();
+            if memory.write(args[1], &encoded).await.is_err() {
+                return SyscallOutcome::Return(errno(EFAULT));
+            }
+            let mut total = SIGINFO_SIZE as u64;
+            for _ in 1..max_records {
+                let Some(next) = signals.try_dequeue_for_signalfd(sfd.mask()) else {
+                    break;
+                };
+                let encoded = next.encode_signalfd();
+                if memory
+                    .write(args[1].wrapping_add(total), &encoded)
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                total += SIGINFO_SIZE as u64;
+            }
+            SyscallOutcome::Return(total)
+        }
+        FileDescriptor::PidFd(_) => SyscallOutcome::Return(errno(EINVAL)),
         FileDescriptor::PipeRead { reader, .. } => {
             let limit = args[2].min(MAX_RW_COUNT) as usize;
             if memory.check_writable(args[1], limit).await.is_err() {
@@ -1031,7 +1136,7 @@ fn valid_nesting<R: Resources>(
 pub(super) async fn epoll_wait<
     R: Resources,
     M: UserMemory,
-    O: Stdio + Clock + super::socket::Network<R::Network> + Drm<R>,
+    O: Stdio + Clock + System + super::socket::Network<R::Network> + Drm<R>,
 >(
     abi: Abi,
     process: &Process<R>,
@@ -1089,7 +1194,18 @@ pub(super) async fn epoll_wait<
                 .filter_map(|interest| {
                     let (_, target) =
                         guard.resolve_description(interest.fd, &interest.description)?;
-                    let epoch = target.descriptor.readiness_epoch();
+                    let epoch = match &target.descriptor {
+                        FileDescriptor::Timer(timer) => {
+                            timer.readiness_epoch_at(io.now_nanos(), io.realtime_nanos())
+                        }
+                        FileDescriptor::Signal(sfd) => ReadinessEpoch {
+                            read: sfd
+                                .mask_epoch()
+                                .wrapping_add(process.shared.signals.signalfd_epoch()),
+                            write: 0,
+                        },
+                        _ => target.descriptor.readiness_epoch(),
+                    };
                     if matches!(target.descriptor, FileDescriptor::Socket(_)) {
                         Some((interest, Some(target.clone()), 0, epoch))
                     } else {
@@ -1161,12 +1277,7 @@ pub(super) async fn epoll_wait<
             }
             return SyscallOutcome::Return(0);
         }
-        let wake_at = match (deadline, wait_set.repoll) {
-            (Some(end), true) => Some(end.min(now.saturating_add(NETWORK_REPOLL_NANOS))),
-            (Some(end), false) => Some(end),
-            (None, true) => Some(now.saturating_add(NETWORK_REPOLL_NANOS)),
-            (None, false) => None,
-        };
+        let wake_at = wait_set.wake_at(deadline, now, NETWORK_REPOLL_NANOS);
         if poll::wait_once(
             &process.signals,
             wake_at,
@@ -1251,6 +1362,32 @@ mod tests {
         }
         async fn sleep_until(&self, _: u64) {
             core::future::pending().await
+        }
+    }
+    impl super::System for TestIo {
+        fn realtime_nanos(&self) -> u64 {
+            0
+        }
+        fn set_realtime_nanos(&mut self, _: u64) -> Result<(), Denied> {
+            Err(Denied)
+        }
+        fn cpu_nanos(&self) -> u64 {
+            0
+        }
+        fn fill_random(&mut self, output: &mut [u8]) {
+            output.fill(0);
+        }
+        fn memory(&self) -> MemoryTotals {
+            MemoryTotals {
+                total_bytes: 0,
+                free_bytes: 0,
+            }
+        }
+        fn process_count(&self) -> u32 {
+            1
+        }
+        fn kernel_version(&self) -> &str {
+            "6.12.0"
         }
     }
     impl Stdio for TestIo {
