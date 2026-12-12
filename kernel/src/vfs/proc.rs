@@ -1737,15 +1737,23 @@ impl ProcFs {
     }
     fn stat_sync(&self, path: FsPath<'_>) -> FsResult<Metadata> {
         let node = self.resolve_node(path, None)?;
-        let (ino, kind, size) = match node {
-            ProcNode::Dir { ino, .. } => (ino, NodeKind::Directory, 0),
-            ProcNode::File { ino, content, .. } => (ino, NodeKind::File, content.len() as u64),
-            ProcNode::Symlink { ino, target, .. } => (ino, NodeKind::Symlink, target.len() as u64),
+        let (ino, kind, link_count, size) = match node {
+            ProcNode::Dir { ino, entries } => {
+                let subdirs = entries
+                    .iter()
+                    .filter(|(_, entry_kind, _)| *entry_kind == NodeKind::Directory)
+                    .count() as u64;
+                (ino, NodeKind::Directory, 2 + subdirs, 0)
+            }
+            ProcNode::File { ino, content, .. } => (ino, NodeKind::File, 1, content.len() as u64),
+            ProcNode::Symlink { ino, target, .. } => {
+                (ino, NodeKind::Symlink, 1, target.len() as u64)
+            }
         };
         Ok(Metadata {
             id: NodeId::new(self.device, ino),
             kind,
-            link_count: if kind == NodeKind::Directory { 2 } else { 1 },
+            link_count,
             size,
             access_nanos: 0,
             modified_nanos: 0,
@@ -2602,5 +2610,116 @@ mod tests {
             _ => panic!("expected overcommit_memory file"),
         };
         assert_eq!(overcommit2, "1\n");
+    }
+
+    #[test]
+    fn proc_dir_link_count_tracks_child_directories() {
+        let fs = test_proc_fs();
+
+        // Single-threaded process (pid 1): /proc/1/task has 1 thread subdir -> link_count == 3.
+        assert_eq!(
+            fs.stat_sync(FsPath::new("1/task").unwrap())
+                .unwrap()
+                .link_count,
+            3
+        );
+        // Async FileSystem::stat and FileSystem::open return the exact same link_count.
+        assert_eq!(
+            futures_lite::future::block_on(fs.stat(FsPath::new("1/task").unwrap()))
+                .unwrap()
+                .link_count,
+            3
+        );
+        let payer = crate::StoragePayer::for_test();
+        assert_eq!(
+            futures_lite::future::block_on(fs.open(
+                FsPath::new("1/task").unwrap(),
+                OpenFlags::DIRECTORY,
+                0,
+                &payer,
+            ))
+            .unwrap()
+            .metadata
+            .link_count,
+            3
+        );
+
+        // /proc/1 has 4 child directories (fd, fdinfo, ns, task) -> 2 + 4 = 6.
+        assert_eq!(
+            fs.stat_sync(FsPath::new("1").unwrap()).unwrap().link_count,
+            6
+        );
+        // /proc/1/task/1 has 3 child directories (fd, fdinfo, ns) -> 2 + 3 = 5.
+        assert_eq!(
+            fs.stat_sync(FsPath::new("1/task/1").unwrap())
+                .unwrap()
+                .link_count,
+            5
+        );
+        // /proc/1/fd contains only symlinks -> 2 + 0 = 2.
+        assert_eq!(
+            fs.stat_sync(FsPath::new("1/fd").unwrap())
+                .unwrap()
+                .link_count,
+            2
+        );
+        // /proc root has 3 static dirs (net, sys, sysvipc) + 1 registered pid -> 2 + 4 = 6.
+        assert_eq!(
+            fs.stat_sync(FsPath::new("").unwrap()).unwrap().link_count,
+            6
+        );
+        // Regular files and symlinks keep link_count == 1.
+        assert_eq!(
+            fs.stat_sync(FsPath::new("1/stat").unwrap())
+                .unwrap()
+                .link_count,
+            1
+        );
+        assert_eq!(
+            fs.stat_sync(FsPath::new("self").unwrap())
+                .unwrap()
+                .link_count,
+            1
+        );
+
+        // Multi-threaded process with 3 threads -> /proc/42/task link_count == 2 + 3 = 5.
+        let mut multi = ProcProcessRecord::minimal(42, 1, "chrome", "/bin/chrome");
+        multi.threads.insert(
+            43,
+            ProcThreadRecord {
+                tid: 43,
+                comm: String::from("ThreadPool1"),
+                state: 'S',
+                utime_ticks: 0,
+                stime_ticks: 0,
+            },
+        );
+        multi.threads.insert(
+            44,
+            ProcThreadRecord {
+                tid: 44,
+                comm: String::from("ThreadPool2"),
+                state: 'S',
+                utime_ticks: 0,
+                stime_ticks: 0,
+            },
+        );
+        fs.registry().register_process(multi);
+
+        assert_eq!(
+            fs.stat_sync(FsPath::new("42/task").unwrap())
+                .unwrap()
+                .link_count,
+            5
+        );
+        assert_eq!(
+            fs.stat_sync(FsPath::new("42").unwrap()).unwrap().link_count,
+            6
+        );
+        // /proc root now has 3 static dirs + 2 registered pids -> 2 + 5 = 7.
+        assert_eq!(
+            fs.stat_sync(FsPath::new("").unwrap()).unwrap().link_count,
+            7
+        );
     }
 }
