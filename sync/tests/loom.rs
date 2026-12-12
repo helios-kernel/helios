@@ -577,3 +577,88 @@ fn raw_rwlock_writer_unlock_grants_reader_immediate_drop() {
         assert!(lock.try_write().is_some());
     });
 }
+
+#[test]
+fn notify_one_coalesced_two_producers_never_loses_state_visibility() {
+    bounded_model(2, || {
+        let notify = Arc::new(Notify::new());
+        let bits = Arc::new(AtomicUsize::new(0));
+
+        let n1 = notify.clone();
+        let b1 = bits.clone();
+        let p1 = thread::spawn(move || {
+            b1.fetch_or(1, Ordering::Release);
+            n1.notify_one_coalesced();
+        });
+
+        let n2 = notify.clone();
+        let b2 = bits.clone();
+        let p2 = thread::spawn(move || {
+            b2.fetch_or(2, Ordering::Release);
+            n2.notify_one_coalesced();
+        });
+
+        block_on(async {
+            loop {
+                if bits.load(Ordering::Acquire) == 3 {
+                    break;
+                }
+                notify.notified().await;
+            }
+        });
+
+        p1.join().expect("producer 1 panicked");
+        p2.join().expect("producer 2 panicked");
+        assert_eq!(bits.load(Ordering::Acquire), 3);
+    });
+}
+
+#[test]
+fn raw_rwlock_speculative_try_read_races_writer_unlock_and_queued_writer() {
+    bounded_model(2, || {
+        let lock = Arc::new(RawRwLock::new());
+        let cell = Arc::new(UnsafeCell::new(0usize));
+        let w1_lease = lock.try_write().expect("initial write");
+
+        let l_w2 = lock.clone();
+        let c_w2 = cell.clone();
+        let w2 = thread::spawn(move || {
+            block_on(async {
+                let lease = l_w2.write().await;
+                c_w2.with_mut(|ptr| {
+                    // SAFETY: exclusive write lease held.
+                    unsafe { *ptr += 10 };
+                });
+                drop(lease);
+            });
+        });
+
+        let l_r = lock.clone();
+        let c_r = cell.clone();
+        let r = thread::spawn(move || {
+            if let Some(lease) = l_r.try_read() {
+                c_r.with(|ptr| {
+                    // SAFETY: shared read lease held; value must be a valid
+                    // published snapshot (1 or 11).
+                    let v = unsafe { *ptr };
+                    assert!(v == 1 || v == 11, "unexpected snapshot {v}");
+                });
+                drop(lease);
+            }
+        });
+
+        cell.with_mut(|ptr| {
+            // SAFETY: `w1_lease` holds exclusive write access.
+            unsafe { *ptr = 1 };
+        });
+        drop(w1_lease);
+
+        w2.join().expect("writer 2 panicked");
+        r.join().expect("reader panicked");
+        cell.with(|ptr| {
+            // SAFETY: all threads joined.
+            assert_eq!(unsafe { *ptr }, 11);
+        });
+        assert!(lock.try_write().is_some());
+    });
+}

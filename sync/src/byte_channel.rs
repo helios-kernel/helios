@@ -53,11 +53,12 @@
 //! - `queue`, `readable`, and `writable` sit on separate cache lines
 //!   (`CachePadded`) so a producer on one CPU and a consumer on another do not
 //!   false-share wake signals against ring transfers.
-//! - The close flags (`reader_closed`, `writer_closed`) and the handle
-//!   counters are plain atomics. Close is published with `Release` and
-//!   observed with `Acquire`, so a writer that sees "open" and then pushes
-//!   under the queue lock cannot race a `close_reader` that already drained
-//!   the ring: `close_reader` sets the flag *while holding* the queue lock.
+//! - The packed close flags (`closed`: `CLOSED_READER | CLOSED_WRITER`) live
+//!   inside `ByteQueue` beside `buffered` and `ring` so hot-path checks stay
+//!   on the queue's cache line. Close is published with `Release` and observed
+//!   with `Acquire`, so a writer that sees "open" and then pushes under the
+//!   queue lock cannot race a `close_reader` that already drained the ring:
+//!   `close_reader` sets `CLOSED_READER` *while holding* the queue lock.
 //! - Each direction has its own [`ByteSignal`]. A signal is a broadcast: a
 //!   generation counter plus a waker set guarded by its own `spin::Mutex`. It
 //!   stores no permit, so no wake outlives the queue state it was raised for
@@ -65,21 +66,23 @@
 //!   the entire waker set under a single lock acquisition and increments
 //!   `drain_epoch` (`Release`), letting woken waiters skip locking `wakers`
 //!   during cleanup.
-//! - Wakeup safety (no lost wakeups) rests on a Dekker-style handshake
-//!   between [`ByteSignal::poll_notified`] and the notifiers. A waiter
-//!   compares the generation with its sample, registers its waker (publishing
-//!   `waiters` with `Release`), executes a `SeqCst` fence, then compares the
-//!   generation *again* (`Acquire`) before reporting `Pending`. A notifier
-//!   advances the generation (`AcqRel`), executes a `SeqCst` fence, and only
-//!   then reads `waiters` (`Acquire`). Because the two `SeqCst` fences are
-//!   totally ordered, if the notifier's count load misses a registration, its
-//!   generation increment is ordered before the waiter's second load, and the
-//!   waiter returns `Ready` instead of parking.
+//! - Wakeup safety (no lost wakeups) rests on single-word modification order
+//!   over [`ByteSignal::state`], which packs a 63-bit broadcast generation
+//!   (bits `63..1`) together with a `HAS_WAITERS` flag (bit 0). A notifier
+//!   advances the generation with a single `fetch_add(2, AcqRel)` and returns
+//!   immediately when bit 0 was clear — no `SeqCst` fence or secondary load.
+//!   A parking waiter pushes its waker under `wakers` and executes
+//!   `fetch_or(1, AcqRel)` on the same `state` word; because both RMWs are
+//!   totally ordered in `state`'s modification order, either the notifier
+//!   observes `HAS_WAITERS` set and acquires `wakers` to wake the waiter, or
+//!   the waiter observes the advanced generation, removes its waker, and
+//!   returns `Ready`.
 
 extern crate alloc;
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::mem::MaybeUninit;
 use core::task::{Context, Poll, Waker};
 
 use bytes::Bytes;
@@ -87,7 +90,7 @@ use crossbeam_utils::CachePadded;
 use heapless::Vec as HeapVec;
 
 use crate::sync_prim::{
-    AtomicBool, AtomicU64, AtomicUsize, ChannelArc as Arc, Ordering, SpinMutex as Mutex, fence,
+    AtomicU8, AtomicU64, AtomicUsize, ChannelArc as Arc, Ordering, SpinMutex as Mutex,
 };
 
 /// Maximum bytes buffered in one channel before backpressure parks writers.
@@ -113,11 +116,49 @@ const BYTE_CHANNEL_READ_CHUNK_BYTES: usize = 64 * 1024;
 /// that a guest can drive.
 const BYTE_CHANNEL_WAKER_CAPACITY: usize = 4;
 
+const CLOSED_READER: u8 = 1 << 0;
+const CLOSED_WRITER: u8 = 1 << 1;
+
+/// Copies initialized bytes from `src` into uninitialized storage `dst`.
+#[inline]
+fn write_uninit_slice(dst: &mut [MaybeUninit<u8>], src: &[u8]) {
+    assert_eq!(dst.len(), src.len());
+    // SAFETY: `src` and `dst` are non-overlapping valid slices of equal length,
+    // and `MaybeUninit<u8>` has the same layout as `u8`.
+    unsafe {
+        core::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().cast::<u8>(), src.len());
+    }
+}
+
+/// Reinterprets a slice of initialized `MaybeUninit<u8>` as `&[u8]`.
+///
+/// # Safety
+///
+/// Every element of `slice` must have been initialized.
+#[inline]
+unsafe fn assume_init_slice(slice: &[MaybeUninit<u8>]) -> &[u8] {
+    // SAFETY: caller guarantees every element is initialized; `MaybeUninit<u8>`
+    // is `#[repr(transparent)]` over `u8`.
+    unsafe { core::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), slice.len()) }
+}
+
+/// Reinterprets a mutable slice of initialized `MaybeUninit<u8>` as `&mut [u8]`.
+///
+/// # Safety
+///
+/// Every element of `slice` must have been initialized.
+#[inline]
+unsafe fn assume_init_slice_mut(slice: &mut [MaybeUninit<u8>]) -> &mut [u8] {
+    // SAFETY: caller guarantees every element is initialized; `MaybeUninit<u8>`
+    // is `#[repr(transparent)]` over `u8`.
+    unsafe { core::slice::from_raw_parts_mut(slice.as_mut_ptr().cast::<u8>(), slice.len()) }
+}
+
 /// A single byte-stream channel, closable from both ends.
 struct ByteChannel {
-    /// Contiguous ring buffer and lock-free occupancy counter, padded away
-    /// from the wake signals so producer/consumer transfers do not false-share
-    /// signal atomics across processors.
+    /// Contiguous ring buffer, lock-free occupancy counter, and packed close
+    /// flags, padded away from the wake signals so producer/consumer transfers
+    /// do not false-share signal atomics across processors.
     queue: CachePadded<ByteQueue>,
     /// Wakes every parked consumer when new bytes or a close event are
     /// available.
@@ -125,12 +166,6 @@ struct ByteChannel {
     /// Notifies producers parked on a full ring that room appeared or that the
     /// channel closed under them.
     writable: CachePadded<ByteSignal>,
-    /// Set to `true` once every `ByteWriter` cloneable handle has been
-    /// dropped, signalling EOF to the reader.
-    writer_closed: AtomicBool,
-    /// Set to `true` when the reader has gone away, so writers can stop
-    /// producing bytes.
-    reader_closed: AtomicBool,
     writer_handles: AtomicUsize,
     reader_handles: AtomicUsize,
 }
@@ -141,22 +176,17 @@ impl ByteChannel {
             queue: CachePadded::new(ByteQueue::new()),
             readable: CachePadded::new(ByteSignal::new()),
             writable: CachePadded::new(ByteSignal::new()),
-            writer_closed: AtomicBool::new(false),
-            reader_closed: AtomicBool::new(false),
             writer_handles: AtomicUsize::new(1),
             reader_handles: AtomicUsize::new(1),
         })
     }
 
     fn push_all_bytes(&self, bytes: Bytes) -> Result<QueuePush, ClosedPeer> {
-        self.queue
-            .push_all_if_open(bytes, &self.reader_closed, &self.writer_closed)
+        self.queue.push_all_if_open(bytes)
     }
 
     fn push_slice(&self, src: &[u8]) -> TryWriteSlice {
-        let result = self
-            .queue
-            .push_slice_if_open(src, &self.reader_closed, &self.writer_closed);
+        let result = self.queue.push_slice_if_open(src);
         if matches!(result, TryWriteSlice::Written(n) if n > 0) {
             self.readable.notify_all();
         }
@@ -164,9 +194,7 @@ impl ByteChannel {
     }
 
     fn push_with(&self, max_len: usize, fill: impl FnMut(&mut [u8])) -> TryWriteSlice {
-        let result =
-            self.queue
-                .push_with_if_open(max_len, fill, &self.reader_closed, &self.writer_closed);
+        let result = self.queue.push_with_if_open(max_len, fill);
         if matches!(result, TryWriteSlice::Written(n) if n > 0) {
             self.readable.notify_all();
         }
@@ -184,20 +212,21 @@ impl ByteChannel {
     }
 
     fn close_reader(&self) {
-        self.queue.close_reader(&self.reader_closed);
+        self.queue.close_reader();
         self.readable.notify_all();
         self.writable.notify_all();
     }
 
     /// Publish that every writer is gone: EOF for every reader.
     fn close_writer(&self) {
-        self.writer_closed.store(true, Ordering::Release);
+        self.queue.close_writer();
         self.readable.notify_all();
         self.writable.notify_all();
     }
 
+    #[inline]
     fn is_closed(&self) -> bool {
-        self.reader_closed.load(Ordering::Acquire) || self.writer_closed.load(Ordering::Acquire)
+        self.queue.is_closed()
     }
 }
 
@@ -206,17 +235,24 @@ struct ByteQueue {
     /// readiness checks and empty-read fast paths need not acquire the spin
     /// lock.
     buffered: AtomicUsize,
+    /// Bitmask of `CLOSED_READER` / `CLOSED_WRITER`, co-located on `ByteQueue`'s
+    /// cache line so transfer fast paths check closure with a single load.
+    closed: AtomicU8,
     ring: Mutex<ByteRing>,
 }
 
 struct ByteRing {
-    inline: [u8; BYTE_CHANNEL_INLINE_BYTES],
-    heap: Option<Box<[u8]>>,
+    inline: [MaybeUninit<u8>; BYTE_CHANNEL_INLINE_BYTES],
+    heap: Option<Box<[MaybeUninit<u8>]>>,
     /// Read cursor (`0 <= head < cap`). Reset to `0` whenever `len == 0` so
     /// ping-pong and bursty traffic stay contiguous on the first cache lines.
     head: usize,
     /// Unread byte count (`0 <= len <= BYTE_CHANNEL_CAPACITY_BYTES`).
     len: usize,
+    /// Prefix length (`0 <= init_end <= cap`) of the active buffer whose bytes
+    /// are guaranteed initialized. Allows `write_with` to avoid zero-filling
+    /// already-initialized ring segments.
+    init_end: usize,
     /// Monotonic count of all bytes ever written into this ring.
     total_written: u64,
     /// Monotonic count of all bytes ever popped or discarded from this ring.
@@ -236,6 +272,7 @@ impl ByteQueue {
     const fn new() -> Self {
         Self {
             buffered: AtomicUsize::new(0),
+            closed: AtomicU8::new(0),
             ring: Mutex::new(ByteRing::new()),
         }
     }
@@ -244,22 +281,33 @@ impl ByteQueue {
     fn new() -> Self {
         Self {
             buffered: AtomicUsize::new(0),
+            closed: AtomicU8::new(0),
             ring: Mutex::new(ByteRing::new()),
         }
+    }
+
+    #[inline]
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire) != 0
+    }
+
+    #[inline]
+    fn is_reader_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire) & CLOSED_READER != 0
+    }
+
+    #[inline]
+    fn is_writer_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire) & CLOSED_WRITER != 0
     }
 
     fn buffered_len(&self) -> usize {
         self.buffered.load(Ordering::Acquire)
     }
 
-    fn push_all_if_open(
-        &self,
-        bytes: Bytes,
-        reader_closed: &AtomicBool,
-        writer_closed: &AtomicBool,
-    ) -> Result<QueuePush, ClosedPeer> {
+    fn push_all_if_open(&self, bytes: Bytes) -> Result<QueuePush, ClosedPeer> {
         let mut ring = self.ring.lock();
-        if reader_closed.load(Ordering::Acquire) || writer_closed.load(Ordering::Acquire) {
+        if self.is_closed() {
             return Err(ClosedPeer);
         }
         if ring.available_space() < bytes.len() {
@@ -271,15 +319,10 @@ impl ByteQueue {
         Ok(QueuePush::Pushed)
     }
 
-    fn push_slice_if_open_with_offset(
-        &self,
-        src: &[u8],
-        reader_closed: &AtomicBool,
-        writer_closed: &AtomicBool,
-    ) -> (TryWriteSlice, u64) {
+    fn push_slice_if_open_with_offset(&self, src: &[u8]) -> (TryWriteSlice, u64) {
         let mut ring = self.ring.lock();
         let start_offset = ring.total_written;
-        if reader_closed.load(Ordering::Acquire) || writer_closed.load(Ordering::Acquire) {
+        if self.is_closed() {
             return (TryWriteSlice::Closed, start_offset);
         }
         if src.is_empty() {
@@ -293,25 +336,13 @@ impl ByteQueue {
         (TryWriteSlice::Written(written), start_offset)
     }
 
-    fn push_slice_if_open(
-        &self,
-        src: &[u8],
-        reader_closed: &AtomicBool,
-        writer_closed: &AtomicBool,
-    ) -> TryWriteSlice {
-        self.push_slice_if_open_with_offset(src, reader_closed, writer_closed)
-            .0
+    fn push_slice_if_open(&self, src: &[u8]) -> TryWriteSlice {
+        self.push_slice_if_open_with_offset(src).0
     }
 
-    fn push_with_if_open(
-        &self,
-        max_len: usize,
-        fill: impl FnMut(&mut [u8]),
-        reader_closed: &AtomicBool,
-        writer_closed: &AtomicBool,
-    ) -> TryWriteSlice {
+    fn push_with_if_open(&self, max_len: usize, fill: impl FnMut(&mut [u8])) -> TryWriteSlice {
         let mut ring = self.ring.lock();
-        if reader_closed.load(Ordering::Acquire) || writer_closed.load(Ordering::Acquire) {
+        if self.is_closed() {
             return TryWriteSlice::Closed;
         }
         if max_len == 0 {
@@ -369,11 +400,15 @@ impl ByteQueue {
         self.buffered.load(Ordering::Acquire) >= BYTE_CHANNEL_CAPACITY_BYTES
     }
 
-    fn close_reader(&self, reader_closed: &AtomicBool) {
+    fn close_reader(&self) {
         let mut ring = self.ring.lock();
-        reader_closed.store(true, Ordering::Release);
+        self.closed.fetch_or(CLOSED_READER, Ordering::Release);
         ring.clear();
         self.buffered.store(0, Ordering::Release);
+    }
+
+    fn close_writer(&self) {
+        self.closed.fetch_or(CLOSED_WRITER, Ordering::Release);
     }
 
     #[cfg(test)]
@@ -390,17 +425,18 @@ impl ByteQueue {
 impl ByteRing {
     const fn new() -> Self {
         Self {
-            inline: [0u8; BYTE_CHANNEL_INLINE_BYTES],
+            inline: [const { MaybeUninit::uninit() }; BYTE_CHANNEL_INLINE_BYTES],
             heap: None,
             head: 0,
             len: 0,
+            init_end: 0,
             total_written: 0,
             total_read: 0,
         }
     }
 
     #[inline]
-    fn buf(&self) -> &[u8] {
+    fn buf(&self) -> &[MaybeUninit<u8>] {
         match self.heap.as_deref() {
             Some(heap) => heap,
             None => &self.inline,
@@ -408,11 +444,12 @@ impl ByteRing {
     }
 
     #[inline]
-    fn buf_mut(&mut self) -> &mut [u8] {
-        match self.heap.as_deref_mut() {
+    fn buf_mut_and_init(&mut self) -> (&mut [MaybeUninit<u8>], &mut usize) {
+        let buf = match self.heap.as_deref_mut() {
             Some(heap) => heap,
             None => &mut self.inline,
-        }
+        };
+        (buf, &mut self.init_end)
     }
 
     #[inline]
@@ -430,6 +467,27 @@ impl ByteRing {
         self.len >= BYTE_CHANNEL_CAPACITY_BYTES
     }
 
+    /// Ensures `buf[start..end]` is initialized and returns it as `&mut [u8]`,
+    /// advancing `init_end` whenever the segment extends the initialized prefix.
+    #[inline]
+    fn ensure_init_segment<'a>(
+        buf: &'a mut [MaybeUninit<u8>],
+        init_end: &mut usize,
+        start: usize,
+        end: usize,
+    ) -> &'a mut [u8] {
+        if end > *init_end {
+            let zero_start = start.max(*init_end);
+            buf[zero_start..end].fill(MaybeUninit::new(0));
+            if start <= *init_end {
+                *init_end = end;
+            }
+        }
+        // SAFETY: `buf[start..zero_start]` lies within `0..*init_end` (already
+        // initialized) and `buf[zero_start..end]` was just filled with zero.
+        unsafe { assume_init_slice_mut(&mut buf[start..end]) }
+    }
+
     fn grow_for(&mut self, incoming: usize) {
         let needed = self.len + incoming;
         debug_assert!(needed <= BYTE_CHANNEL_CAPACITY_BYTES);
@@ -439,7 +497,7 @@ impl ByteRing {
         debug_assert!(new_cap.is_power_of_two());
         debug_assert!(new_cap >= needed);
 
-        let mut next = alloc::vec![0u8; new_cap].into_boxed_slice();
+        let mut next = Box::<[u8]>::new_uninit_slice(new_cap);
         if self.len > 0 {
             let old = self.buf();
             let first = (old.len() - self.head).min(self.len);
@@ -451,6 +509,7 @@ impl ByteRing {
         }
         self.heap = Some(next);
         self.head = 0;
+        self.init_end = self.len;
     }
 
     fn write_slice(&mut self, src: &[u8]) -> usize {
@@ -467,11 +526,15 @@ impl ByteRing {
         let cap = self.cap();
         let tail = (self.head + self.len) & (cap - 1);
         let first = (cap - tail).min(take);
-        let buf = self.buf_mut();
-        buf[tail..tail + first].copy_from_slice(&src[..first]);
+        let (buf, init_end) = self.buf_mut_and_init();
+        write_uninit_slice(&mut buf[tail..tail + first], &src[..first]);
+        if tail <= *init_end {
+            *init_end = (*init_end).max(tail + first);
+        }
         let second = take - first;
         if second > 0 {
-            buf[..second].copy_from_slice(&src[first..take]);
+            write_uninit_slice(&mut buf[..second], &src[first..take]);
+            *init_end = (*init_end).max(second);
         }
         self.len += take;
         self.total_written = self.total_written.wrapping_add(take as u64);
@@ -493,11 +556,11 @@ impl ByteRing {
         let cap = self.cap();
         let tail = (self.head + self.len) & (cap - 1);
         let first = (cap - tail).min(take);
-        let buf = self.buf_mut();
-        fill(&mut buf[tail..tail + first]);
+        let (buf, init_end) = self.buf_mut_and_init();
+        fill(Self::ensure_init_segment(buf, init_end, tail, tail + first));
         let second = take - first;
         if second > 0 {
-            fill(&mut buf[..second]);
+            fill(Self::ensure_init_segment(buf, init_end, 0, second));
         }
         self.len += take;
         self.total_written = self.total_written.wrapping_add(take as u64);
@@ -513,10 +576,16 @@ impl ByteRing {
         let cap = self.cap();
         let first = (cap - self.head).min(take);
         let buf = self.buf();
-        dst[..first].copy_from_slice(&buf[self.head..self.head + first]);
+        // SAFETY: `self.head..self.head + first` is part of the `self.len`
+        // unread bytes written by `write_slice` or `write_with`.
+        let first_slice = unsafe { assume_init_slice(&buf[self.head..self.head + first]) };
+        dst[..first].copy_from_slice(first_slice);
         let second = take - first;
         if second > 0 {
-            dst[first..take].copy_from_slice(&buf[..second]);
+            // SAFETY: `0..second` is the wrapped tail of the `self.len` unread
+            // bytes written by `write_slice` or `write_with`.
+            let second_slice = unsafe { assume_init_slice(&buf[..second]) };
+            dst[first..take].copy_from_slice(second_slice);
         }
         self.len -= take;
         self.total_read = self.total_read.wrapping_add(take as u64);
@@ -538,9 +607,13 @@ impl ByteRing {
         let second = take - first;
         let mut out = Vec::with_capacity(take);
         let buf = self.buf();
-        out.extend_from_slice(&buf[self.head..self.head + first]);
+        // SAFETY: `self.head..self.head + first` is part of the `self.len`
+        // unread bytes written by `write_slice` or `write_with`.
+        out.extend_from_slice(unsafe { assume_init_slice(&buf[self.head..self.head + first]) });
         if second > 0 {
-            out.extend_from_slice(&buf[..second]);
+            // SAFETY: `0..second` is the wrapped tail of the `self.len` unread
+            // bytes written by `write_slice` or `write_with`.
+            out.extend_from_slice(unsafe { assume_init_slice(&buf[..second]) });
         }
         self.len -= take;
         self.total_read = self.total_read.wrapping_add(take as u64);
@@ -562,9 +635,13 @@ impl ByteRing {
         let second = take - first;
         let mut out = Vec::with_capacity(take);
         let buf = self.buf();
-        out.extend_from_slice(&buf[self.head..self.head + first]);
+        // SAFETY: `self.head..self.head + first` is part of the `self.len`
+        // unread bytes written by `write_slice` or `write_with`.
+        out.extend_from_slice(unsafe { assume_init_slice(&buf[self.head..self.head + first]) });
         if second > 0 {
-            out.extend_from_slice(&buf[..second]);
+            // SAFETY: `0..second` is the wrapped tail of the `self.len` unread
+            // bytes written by `write_slice` or `write_with`.
+            out.extend_from_slice(unsafe { assume_init_slice(&buf[..second]) });
         }
         Some(Bytes::from(out))
     }
@@ -574,6 +651,7 @@ impl ByteRing {
         self.head = 0;
         self.len = 0;
         self.heap = None;
+        self.init_end = 0;
     }
 }
 
@@ -665,18 +743,20 @@ impl WakerSet {
     }
 }
 
+const BYTE_SIGNAL_HAS_WAITERS: u64 = 1;
+const BYTE_SIGNAL_GEN_SHIFT: u32 = 1;
+const BYTE_SIGNAL_GEN_STEP: u64 = 1 << BYTE_SIGNAL_GEN_SHIFT;
+
 /// Broadcast wake-up for one direction of one channel.
 ///
 /// Every waiter re-reads the queue and the close flags for itself, so a
 /// signal only says "the state may have moved": it releases every wait
 /// armed before it and stores nothing for a wait armed after it.
 struct ByteSignal {
-    /// Advanced once per [`Self::notify_all`]. A wait completes when the
-    /// generation moves past the value it was armed at.
-    generation: AtomicU64,
-    /// Number of wakers currently parked in `wakers`. Mutated only under
-    /// the `wakers` lock, read without it on the notify fast path.
-    waiters: AtomicUsize,
+    /// Bit 0 (`BYTE_SIGNAL_HAS_WAITERS`) is set whenever at least one waker is
+    /// parked in `wakers`. Bits `63..1` store the monotonic broadcast
+    /// generation incremented once per [`Self::notify_all`].
+    state: AtomicU64,
     /// Incremented under `wakers` whenever [`Self::notify_all`] drains the
     /// entire waker set. A waiter whose registration epoch differs from
     /// `drain_epoch` knows its waker was already removed without locking.
@@ -688,8 +768,7 @@ impl ByteSignal {
     #[cfg(not(loom))]
     const fn new() -> Self {
         Self {
-            generation: AtomicU64::new(0),
-            waiters: AtomicUsize::new(0),
+            state: AtomicU64::new(0),
             drain_epoch: AtomicU64::new(0),
             wakers: Mutex::new(WakerSet::new()),
         }
@@ -698,8 +777,7 @@ impl ByteSignal {
     #[cfg(loom)]
     fn new() -> Self {
         Self {
-            generation: AtomicU64::new(0),
-            waiters: AtomicUsize::new(0),
+            state: AtomicU64::new(0),
             drain_epoch: AtomicU64::new(0),
             wakers: Mutex::new(WakerSet::new()),
         }
@@ -707,7 +785,7 @@ impl ByteSignal {
 
     /// Samples the generation a new wait is armed at.
     fn arm(&self) -> u64 {
-        self.generation.load(Ordering::Acquire)
+        self.state.load(Ordering::Acquire) >> BYTE_SIGNAL_GEN_SHIFT
     }
 
     /// Release every wait armed before this call and wake every parked
@@ -720,6 +798,8 @@ impl ByteSignal {
         let local_overflow: Option<Vec<WakerEntry>>;
         {
             let mut wakers = self.wakers.lock();
+            self.state
+                .fetch_and(!BYTE_SIGNAL_HAS_WAITERS, Ordering::Release);
             if wakers.len == 0 {
                 return;
             }
@@ -728,7 +808,6 @@ impl ByteSignal {
             }
             local_overflow = wakers.overflow.take();
             wakers.len = 0;
-            self.waiters.store(0, Ordering::Release);
             self.drain_epoch.fetch_add(1, Ordering::Release);
         }
         for waker in local_inline {
@@ -743,22 +822,57 @@ impl ByteSignal {
 
     /// Advance the generation and report whether anyone is parked.
     ///
-    /// The `SeqCst` fence is load-bearing: see the module's wakeup-safety
-    /// note. Without it, the generation update and the `waiters` load could
-    /// be reordered across the Dekker handshake and lose a wakeup.
+    /// Both `advance` and `poll_notified` perform `AcqRel` RMWs on `self.state`,
+    /// establishing a total modification order with no `SeqCst` fence.
+    #[inline]
     fn advance(&self) -> bool {
-        self.generation.fetch_add(1, Ordering::AcqRel);
-        fence(Ordering::SeqCst);
-        self.waiters.load(Ordering::Acquire) != 0
+        let prev = self.state.fetch_add(BYTE_SIGNAL_GEN_STEP, Ordering::AcqRel);
+        prev & BYTE_SIGNAL_HAS_WAITERS != 0
     }
 
     fn poll_notified(&self, cx: &mut Context<'_>, wait: &mut SignalWait) -> Poll<()> {
         if self.complete_if_advanced(wait) {
             return Poll::Ready(());
         }
-        self.register_waker(wait, cx.waker());
-        fence(Ordering::SeqCst);
-        if self.complete_if_advanced(wait) {
+        let advanced = {
+            let mut wakers = self.wakers.lock();
+            let epoch = self.drain_epoch.load(Ordering::Relaxed);
+            let mut existing_id = None;
+            if let Some((id, registered_epoch)) = wait.registered
+                && registered_epoch == epoch
+                && wakers.replace(id, cx.waker())
+            {
+                existing_id = Some(id);
+            }
+            let (id, cur) = if let Some(id) = existing_id {
+                (id, self.state.load(Ordering::Acquire))
+            } else {
+                let id = wakers.alloc_id();
+                wakers.push(WakerEntry {
+                    id,
+                    waker: cx.waker().clone(),
+                });
+                wait.registered = Some((id, epoch));
+                let cur = self
+                    .state
+                    .fetch_or(BYTE_SIGNAL_HAS_WAITERS, Ordering::AcqRel);
+                (id, cur)
+            };
+            let generation = cur >> BYTE_SIGNAL_GEN_SHIFT;
+            if generation != wait.observed {
+                wait.observed = generation;
+                wait.registered = None;
+                wakers.remove(id);
+                if wakers.len == 0 {
+                    self.state
+                        .fetch_and(!BYTE_SIGNAL_HAS_WAITERS, Ordering::Release);
+                }
+                true
+            } else {
+                false
+            }
+        };
+        if advanced {
             Poll::Ready(())
         } else {
             Poll::Pending
@@ -769,31 +883,13 @@ impl ByteSignal {
     /// re-arming it at the current generation so the caller's next test
     /// of the channel is covered by the next broadcast.
     fn complete_if_advanced(&self, wait: &mut SignalWait) -> bool {
-        let generation = self.generation.load(Ordering::Acquire);
+        let generation = self.state.load(Ordering::Acquire) >> BYTE_SIGNAL_GEN_SHIFT;
         if generation == wait.observed {
             return false;
         }
         wait.observed = generation;
         self.remove_registered_waker(wait);
         true
-    }
-
-    fn register_waker(&self, wait: &mut SignalWait, waker: &Waker) {
-        let mut wakers = self.wakers.lock();
-        let epoch = self.drain_epoch.load(Ordering::Relaxed);
-        if let Some((id, registered_epoch)) = wait.registered
-            && registered_epoch == epoch
-            && wakers.replace(id, waker)
-        {
-            return;
-        }
-        let id = wakers.alloc_id();
-        wakers.push(WakerEntry {
-            id,
-            waker: waker.clone(),
-        });
-        self.waiters.store(wakers.len, Ordering::Release);
-        wait.registered = Some((id, epoch));
     }
 
     fn remove_registered_waker(&self, wait: &mut SignalWait) {
@@ -808,7 +904,10 @@ impl ByteSignal {
             return;
         }
         wakers.remove(id);
-        self.waiters.store(wakers.len, Ordering::Release);
+        if wakers.len == 0 {
+            self.state
+                .fetch_and(!BYTE_SIGNAL_HAS_WAITERS, Ordering::Release);
+        }
     }
 }
 
@@ -1060,11 +1159,7 @@ impl ByteWriter {
     /// offset of the first byte written (captured atomically under the ring
     /// lock so out-of-band ancillary records align with the exact byte stream).
     pub fn try_write_slice_with_offset(&self, src: &[u8]) -> (TryWriteSlice, u64) {
-        let (result, offset) = self.channel.queue.push_slice_if_open_with_offset(
-            src,
-            &self.channel.reader_closed,
-            &self.channel.writer_closed,
-        );
+        let (result, offset) = self.channel.queue.push_slice_if_open_with_offset(src);
         if matches!(result, TryWriteSlice::Written(n) if n > 0) {
             self.channel.readable.notify_all();
         }
@@ -1081,11 +1176,12 @@ impl ByteWriter {
     /// Non-blocking direct slice write. Copies as many bytes from `src` as fit
     /// in the ring buffer right now without allocating.
     pub fn try_write_slice(&self, src: &[u8]) -> TryWriteSlice {
-        if self.channel.is_closed() {
-            return TryWriteSlice::Closed;
-        }
         if src.is_empty() {
-            return TryWriteSlice::Written(0);
+            return if self.channel.is_closed() {
+                TryWriteSlice::Closed
+            } else {
+                TryWriteSlice::Written(0)
+            };
         }
         self.channel.push_slice(src)
     }
@@ -1097,11 +1193,12 @@ impl ByteWriter {
     /// slices whose total length is at most `max_len` and at least `1` when
     /// [`TryWriteSlice::Written`] is returned for a non-zero `max_len`.
     pub fn try_write_with(&self, max_len: usize, fill: impl FnMut(&mut [u8])) -> TryWriteSlice {
-        if self.channel.is_closed() {
-            return TryWriteSlice::Closed;
-        }
         if max_len == 0 {
-            return TryWriteSlice::Written(0);
+            return if self.channel.is_closed() {
+                TryWriteSlice::Closed
+            } else {
+                TryWriteSlice::Written(0)
+            };
         }
         self.channel.push_with(max_len, fill)
     }
@@ -1227,7 +1324,7 @@ impl ByteWriter {
 
     /// Returns true once the reader has been dropped.
     pub fn is_reader_closed(&self) -> bool {
-        self.channel.reader_closed.load(Ordering::Acquire)
+        self.channel.queue.is_reader_closed()
     }
 
     /// Resolves once the reader half is gone.
@@ -1305,18 +1402,16 @@ impl ByteReader {
 
     /// True after the final writer closes, including while buffered data remains.
     pub fn is_writer_closed(&self) -> bool {
-        self.channel.writer_closed.load(Ordering::Acquire)
+        self.channel.queue.is_writer_closed()
     }
 
     /// True after the reader side closes.
     pub fn is_reader_closed(&self) -> bool {
-        self.channel.reader_closed.load(Ordering::Acquire)
+        self.channel.queue.is_reader_closed()
     }
 
     pub fn is_readable(&self) -> bool {
-        !self.channel.queue.is_empty()
-            || self.channel.writer_closed.load(Ordering::Acquire)
-            || self.channel.reader_closed.load(Ordering::Acquire)
+        !self.channel.queue.is_empty() || self.channel.is_closed()
     }
 
     pub fn poll_readable(
@@ -1789,6 +1884,42 @@ mod tests {
         assert_eq!(reader.try_read_into(&mut out), TryReadInto::Ready(22));
         assert_eq!(&out[..2], &[0u8; 2]);
         assert_eq!(&out[2..], payload);
+    }
+
+    #[test]
+    fn try_write_with_initializes_uninit_inline_and_heap_segments() {
+        let (writer, reader) = byte_channel();
+        // Exercise `try_write_with` on a fresh uninitialized inline ring where
+        // the callback reads every byte of `dst` before overwriting it.
+        let mut observed_inline = 0usize;
+        assert_eq!(
+            writer.try_write_with(64, |dst| {
+                for byte in dst.iter_mut() {
+                    observed_inline += usize::from(*byte);
+                    *byte = 0xAB;
+                }
+            }),
+            TryWriteSlice::Written(64)
+        );
+        assert_eq!(observed_inline, 0);
+
+        // Spill onto a fresh uninitialized heap ring and read `dst` inside `fill`.
+        let mut observed_heap = 0usize;
+        assert_eq!(
+            writer.try_write_with(1024, |dst| {
+                for byte in dst.iter_mut() {
+                    observed_heap += usize::from(*byte);
+                    *byte = 0xCD;
+                }
+            }),
+            TryWriteSlice::Written(1024)
+        );
+        assert_eq!(observed_heap, 0);
+
+        let mut out = alloc::vec![0u8; 1088];
+        assert_eq!(reader.try_read_into(&mut out), TryReadInto::Ready(1088));
+        assert!(out[..64].iter().all(|&b| b == 0xAB));
+        assert!(out[64..].iter().all(|&b| b == 0xCD));
     }
 
     #[test]

@@ -12,7 +12,7 @@ use core::task::{Context, Poll, Waker};
 
 use crate::sync_prim::{
     AtomicBool, AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering, SpinMutex,
-    atomic_ptr_get_mut, atomic_usize_get_mut, fence,
+    atomic_ptr_get_mut, atomic_u64_get_mut, atomic_usize_get_mut,
 };
 
 use crate::wait_list::{
@@ -20,15 +20,38 @@ use crate::wait_list::{
     STATE_WOKEN_BROADCAST, STATE_WOKEN_PERMIT, WAKE_BATCH, WaitList, WaitNode,
 };
 
+const PROGRESS_HAS_WAITERS: u64 = 1;
+const PROGRESS_GEN_SHIFT: u32 = 1;
+const PROGRESS_GEN_STEP: u64 = 1 << PROGRESS_GEN_SHIFT;
+
+const NOTIFY_HAS_INLINE_GEN: u64 = 1 << 0;
+const NOTIFY_HAS_DETACHED_GEN: u64 = 1 << 1;
+const NOTIFY_GEN_WAITERS_MASK: u64 = NOTIFY_HAS_INLINE_GEN | NOTIFY_HAS_DETACHED_GEN;
+const NOTIFY_GEN_SHIFT: u32 = 2;
+const NOTIFY_GEN_STEP: u64 = 1 << NOTIFY_GEN_SHIFT;
+
+const NOTIFY_HAS_INLINE_PERMIT: usize = 1 << (usize::BITS - 1);
+const NOTIFY_HAS_DETACHED_PERMIT: usize = 1 << (usize::BITS - 2);
+const NOTIFY_PERMIT_WAITERS_MASK: usize = NOTIFY_HAS_INLINE_PERMIT | NOTIFY_HAS_DETACHED_PERMIT;
+const NOTIFY_PERMIT_COUNT_MASK: usize = !NOTIFY_PERMIT_WAITERS_MASK;
+/// Saturation ceiling leaving half the count range as headroom so
+/// `notify_one`'s single-instruction `fetch_add(1)` can never carry into
+/// `NOTIFY_PERMIT_WAITERS_MASK` before rolling back.
+const NOTIFY_PERMIT_SATURATE: usize = NOTIFY_PERMIT_COUNT_MASK >> 1;
+
 const MUTEX_LOCKED: u8 = 1 << 0;
 const MUTEX_HAS_WAITERS: u8 = 1 << 1;
 
 const RW_WRITER_ACTIVE: usize = 1 << (usize::BITS - 1);
 const RW_HAS_WAITERS: usize = 1 << (usize::BITS - 2);
 const RW_READER_MASK: usize = !(RW_WRITER_ACTIVE | RW_HAS_WAITERS);
+/// Ceiling leaving half the reader-count range as headroom so optimistic
+/// `fetch_add(1)` in `RawRwLock::try_read_raw` can never carry into
+/// `RW_HAS_WAITERS` before rolling back.
+const RW_MAX_READERS: usize = RW_READER_MASK >> 1;
 
-const RW_TAG_READER: u64 = 0;
-const RW_TAG_WRITER: u64 = 1;
+const RW_TAG_READER: u8 = 0;
+const RW_TAG_WRITER: u8 = 1;
 
 /// Shared waiter queue for detached [`NotifyWaiter`] registrations.
 ///
@@ -37,15 +60,13 @@ const RW_TAG_WRITER: u64 = 1;
 /// never allocates. Reference-counted so a [`NotifyWaiter`] that outlives its
 /// [`Notify`] can still unlink cleanly on drop without touching freed memory.
 struct DetachedQueue {
-    waiter_count: AtomicUsize,
     notify_dropped: AtomicBool,
-    waiters: IrqSafeMutex<WaitList>,
+    waiters: IrqSafeMutex<WaitList<u64>>,
 }
 
 impl DetachedQueue {
     fn new() -> Self {
         Self {
-            waiter_count: AtomicUsize::new(0),
             notify_dropped: AtomicBool::new(false),
             waiters: IrqSafeMutex::new(WaitList::new()),
         }
@@ -55,8 +76,8 @@ impl DetachedQueue {
         self.notify_dropped.store(true, Ordering::Release);
     }
 
-    fn wake_permits(&self, mut count: usize) -> usize {
-        if count == 0 || self.waiter_count.load(Ordering::Acquire) == 0 {
+    fn wake_permits(&self, mut count: usize, notify: &Notify) -> usize {
+        if count == 0 {
             return 0;
         }
         let mut woken_total = 0;
@@ -74,8 +95,8 @@ impl DetachedQueue {
                     batch[popped] = Some(waker);
                     popped += 1;
                 }
-                if popped > 0 {
-                    self.waiter_count.store(list.len(), Ordering::Release);
+                if list.is_empty() {
+                    notify.clear_detached_waiter_flags();
                 }
                 popped
             });
@@ -93,10 +114,7 @@ impl DetachedQueue {
         woken_total
     }
 
-    fn wake_broadcast(&self, new_gen: u64) {
-        if self.waiter_count.load(Ordering::Acquire) == 0 {
-            return;
-        }
+    fn wake_broadcast(&self, new_gen: u64, notify: &Notify) {
         let mut batch: [Option<Waker>; WAKE_BATCH] = [const { None }; WAKE_BATCH];
         loop {
             let taken = self.waiters.with(|list| {
@@ -115,8 +133,8 @@ impl DetachedQueue {
                     batch[popped] = waker;
                     popped += 1;
                 }
-                if popped > 0 {
-                    self.waiter_count.store(list.len(), Ordering::Release);
+                if list.is_empty() {
+                    notify.clear_detached_waiter_flags();
                 }
                 popped
             });
@@ -134,7 +152,7 @@ impl DetachedQueue {
 
 struct DetachedSlot {
     queue: Arc<DetachedQueue>,
-    node: WaitNode,
+    node: WaitNode<u64>,
 }
 
 impl Drop for DetachedSlot {
@@ -152,7 +170,6 @@ impl Drop for DetachedSlot {
                 // SAFETY: `self.node` is pinned inside `Pin<Box<DetachedSlot>>`
                 // and is currently linked in `list`.
                 drop_waker = unsafe { list.unlink(node_ptr) };
-                self.queue.waiter_count.store(list.len(), Ordering::Release);
             } else if current == STATE_WOKEN_PERMIT
                 && !self.queue.notify_dropped.load(Ordering::Acquire)
             {
@@ -160,9 +177,6 @@ impl Drop for DetachedSlot {
                 // forward the wake to another parked detached waiter if present.
                 // SAFETY: every linked node in `list` is alive until unlinked.
                 forward_waker = unsafe { list.pop_front(STATE_WOKEN_PERMIT) };
-                if forward_waker.is_some() {
-                    self.queue.waiter_count.store(list.len(), Ordering::Release);
-                }
             }
         });
         drop(drop_waker);
@@ -224,11 +238,12 @@ impl Drop for DetachedSlot {
 ///
 /// - Every notify entry point is allocation-free and safe to call from
 ///   interrupt context on any processor, and never takes the machine-wide
-///   critical section. When no waiter is parked, a notify is lock-free: an
-///   atomic state update plus atomic empty-queue checks. When waiters are
-///   parked, it takes only this `Notify`'s per-object IRQ-safe spin lock
-///   (masking local interrupts only), pops wakers into a stack batch,
-///   releases the lock, and wakes them outside the lock.
+///   critical section. Waiter-presence bits are packed into `permits` and
+///   `generation`, so when no waiter is parked a notify completes in a single
+///   atomic RMW with no `SeqCst` fence or secondary queue-pointer loads. When
+///   waiters are parked, it takes only this `Notify`'s per-object IRQ-safe
+///   spin lock (masking local interrupts only), pops wakers into a stack
+///   batch, releases the lock, and wakes them outside the lock.
 /// - [`Notify::notified`] embeds an intrusive waiter node directly inside
 ///   [`Notified`], so creating, polling, waking, and dropping [`Notified`]
 ///   never allocate and take only the per-object IRQ-safe spin lock.
@@ -237,15 +252,16 @@ impl Drop for DetachedSlot {
 ///   subsequent polls, wakes, and drops without allocating again.
 /// - Waiting never spins.
 pub struct Notify {
+    /// Low bits hold the saturating permit count (`NOTIFY_PERMIT_COUNT_MASK`);
+    /// top two bits carry `NOTIFY_HAS_INLINE_PERMIT` and
+    /// `NOTIFY_HAS_DETACHED_PERMIT`, mutated under the corresponding waiter
+    /// queue lock.
     permits: AtomicUsize,
-    /// Bumped once per [`Notify::notify_all`]. A wait completes when the
-    /// generation moves past the value it was armed at, which is how one
-    /// broadcast releases every waiter without handing out permits.
+    /// Bits `63..2` hold the monotonic broadcast generation bumped once per
+    /// [`Notify::notify_all`]; bits `0..=1` carry `NOTIFY_HAS_INLINE_GEN` and
+    /// `NOTIFY_HAS_DETACHED_GEN`.
     generation: AtomicU64,
-    /// Number of [`Notified`] futures currently linked in `waiters`.
-    /// Mutated only under `waiters`, read with `SeqCst` on the notify fast path.
-    waiter_count: AtomicUsize,
-    waiters: IrqSafeMutex<WaitList>,
+    waiters: IrqSafeMutex<WaitList<u64>>,
     /// Optional refcounted queue for detached [`NotifyWaiter`]s; null until a
     /// [`NotifyWaiter`] first parks on this `Notify`.
     detached: AtomicPtr<DetachedQueue>,
@@ -256,7 +272,7 @@ pub struct Notify {
 pub struct Notified<'a> {
     notify: &'a Notify,
     observed: u64,
-    node: WaitNode,
+    node: WaitNode<u64>,
 }
 
 /// Reusable state for polling a [`Notify`] across `poll_fn` loops or inside
@@ -280,25 +296,27 @@ pub struct NotifyWaiter {
 /// it inspects the state it is waiting on, then parks on
 /// [`ProgressSignal::changed`]. Every waiter observes every signal,
 /// including one raised between the inspection and the park, and a
-/// signal with no waiters costs a single atomic increment plus an atomic
-/// load.
+/// signal with no waiters costs a single atomic increment with no `SeqCst`
+/// fence or secondary load.
 ///
 /// # SMP contract
 ///
 /// - [`ProgressSignal::signal`] is allocation-free, safe to call from
 ///   interrupt context on any processor, and never takes the machine-wide
-///   critical section. When no waiter is parked it is lock-free; otherwise
-///   it takes only this signal's per-object IRQ-safe spin lock, pops
-///   waiters in stack batches, releases the lock, and wakes them outside
-///   the lock.
+///   critical section. Bit 0 of `state` packs `HAS_WAITERS` alongside the
+///   63-bit generation, so when no waiter is parked `signal` is a single
+///   lock-free `fetch_add`; otherwise it takes only this signal's per-object
+///   IRQ-safe spin lock, pops waiters in stack batches, releases the lock,
+///   and wakes them outside the lock.
 /// - [`ProgressSignal::mark`] is a plain acquire load.
 /// - [`ProgressSignal::changed`] embeds its intrusive waiter node in
 ///   [`ProgressChanged`], so listening and dropping never allocate and
 ///   never spin.
 pub struct ProgressSignal {
-    generation: AtomicU64,
-    waiter_count: AtomicUsize,
-    waiters: IrqSafeMutex<WaitList>,
+    /// Bit 0 (`PROGRESS_HAS_WAITERS`) is set whenever at least one waiter is
+    /// linked in `waiters`. Bits `63..1` store the monotonic generation.
+    state: AtomicU64,
+    waiters: IrqSafeMutex<WaitList<u64>>,
 }
 
 /// A [`ProgressSignal`] generation sampled by a waiter.
@@ -323,7 +341,7 @@ impl ProgressMark {
 pub struct ProgressChanged<'a> {
     signal: &'a ProgressSignal,
     mark: ProgressMark,
-    node: WaitNode,
+    node: WaitNode<u64>,
 }
 
 /// Raw async mutex state without protected payload storage.
@@ -344,7 +362,7 @@ pub struct ProgressChanged<'a> {
 ///   to the next waiter, keeping cancellation deadlock-free.
 pub struct RawMutex {
     state: AtomicU8,
-    waiters: SpinMutex<WaitList>,
+    waiters: SpinMutex<WaitList<()>>,
 }
 
 /// Borrowed raw mutex lease.
@@ -386,7 +404,7 @@ pub struct MutexGuard<'a, T> {
 ///   behind it).
 pub struct RawRwLock {
     state: AtomicUsize,
-    waiters: SpinMutex<WaitList>,
+    waiters: SpinMutex<WaitList<u8>>,
 }
 
 /// Borrowed shared raw rwlock lease.
@@ -433,7 +451,6 @@ impl Notify {
         Self {
             permits: AtomicUsize::new(0),
             generation: AtomicU64::new(0),
-            waiter_count: AtomicUsize::new(0),
             waiters: IrqSafeMutex::new(WaitList::new()),
             detached: AtomicPtr::new(core::ptr::null_mut()),
         }
@@ -444,10 +461,25 @@ impl Notify {
         Self {
             permits: AtomicUsize::new(0),
             generation: AtomicU64::new(0),
-            waiter_count: AtomicUsize::new(0),
             waiters: IrqSafeMutex::new(WaitList::new()),
             detached: AtomicPtr::new(core::ptr::null_mut()),
         }
+    }
+
+    #[inline]
+    fn clear_inline_waiter_flags(&self) {
+        self.generation
+            .fetch_and(!NOTIFY_HAS_INLINE_GEN, Ordering::Release);
+        self.permits
+            .fetch_and(!NOTIFY_HAS_INLINE_PERMIT, Ordering::Release);
+    }
+
+    #[inline]
+    fn clear_detached_waiter_flags(&self) {
+        self.generation
+            .fetch_and(!NOTIFY_HAS_DETACHED_GEN, Ordering::Release);
+        self.permits
+            .fetch_and(!NOTIFY_HAS_DETACHED_PERMIT, Ordering::Release);
     }
 
     /// Returns a future that resolves on the next notification.
@@ -459,33 +491,33 @@ impl Notify {
     pub fn notified(&self) -> Notified<'_> {
         Notified {
             notify: self,
-            observed: self.generation.load(Ordering::Acquire),
-            node: WaitNode::new(),
+            observed: self.generation.load(Ordering::Acquire) >> NOTIFY_GEN_SHIFT,
+            node: WaitNode::new(0),
         }
     }
 
     /// Arms a reusable wait, as [`Self::notified`] does for a future.
     pub fn waiter(&self) -> NotifyWaiter {
         NotifyWaiter {
-            observed: self.generation.load(Ordering::Acquire),
+            observed: self.generation.load(Ordering::Acquire) >> NOTIFY_GEN_SHIFT,
             slot: None,
         }
     }
 
     pub fn poll_notified(&self, cx: &mut Context<'_>, waiter: &mut NotifyWaiter) -> Poll<()> {
-        let generation = self.generation.load(Ordering::Acquire);
+        let generation = self.generation.load(Ordering::Acquire) >> NOTIFY_GEN_SHIFT;
         if generation != waiter.observed {
             // A broadcast landed after this wait was armed. It is not
             // a permit, so nothing is claimed here.
-            let was_woken_by_permit = waiter.unlink_and_rearm(generation);
-            if was_woken_by_permit && self.permits.load(Ordering::Acquire) > 0 {
-                self.wake_permits(1);
+            let was_woken_by_permit = waiter.unlink_and_rearm(generation, self);
+            if was_woken_by_permit {
+                self.forward_permit_wake_if_needed();
             }
             return Poll::Ready(());
         }
 
-        if self.try_claim_permit(Ordering::AcqRel) {
-            waiter.unlink_and_rearm(generation);
+        if self.try_claim_permit() {
+            waiter.unlink_and_rearm(generation, self);
             return Poll::Ready(());
         }
 
@@ -493,7 +525,7 @@ impl Notify {
         let slot = waiter.slot.get_or_insert_with(|| {
             Box::pin(DetachedSlot {
                 queue: queue.clone(),
-                node: WaitNode::new(),
+                node: WaitNode::new(0),
             })
         });
         assert!(
@@ -515,34 +547,46 @@ impl Notify {
                 was_woken_by_permit = true;
             }
 
-            if state == STATE_PARKED {
+            let current_gen = if state == STATE_PARKED {
                 // SAFETY: `slot.node` is pinned in `Pin<Box<DetachedSlot>>` and
                 // currently linked in `list`.
                 old_waker = unsafe { list.update_waker(node_ptr, cx.waker()) };
+                self.generation.load(Ordering::Acquire) >> NOTIFY_GEN_SHIFT
             } else {
                 // SAFETY: `slot.node` is pinned in `Pin<Box<DetachedSlot>>` and
                 // not currently linked in `list`.
                 old_waker =
                     unsafe { list.push_back(node_ptr, cx.waker().clone(), waiter.observed) };
-                // Dekker handshake: publish non-zero waiter count, issue a
-                // `SeqCst` fence, and re-read generation and permits.
-                queue.waiter_count.store(list.len(), Ordering::Release);
-            }
+                // Single-word modification-order handshake on `generation`.
+                self.generation
+                    .fetch_or(NOTIFY_HAS_DETACHED_GEN, Ordering::AcqRel)
+                    >> NOTIFY_GEN_SHIFT
+            };
 
-            fence(Ordering::SeqCst);
-            let current_gen = self.generation.load(Ordering::Acquire);
             if current_gen != waiter.observed {
                 latest_gen = current_gen;
                 ready_by_broadcast = true;
                 // SAFETY: `slot.node` is currently linked in `list`.
                 unlinked_waker = unsafe { list.unlink(node_ptr) };
-                queue.waiter_count.store(list.len(), Ordering::Release);
-            } else if self.try_claim_permit(Ordering::AcqRel) {
-                latest_gen = current_gen;
-                ready_by_permit = true;
-                // SAFETY: `slot.node` is currently linked in `list`.
-                unlinked_waker = unsafe { list.unlink(node_ptr) };
-                queue.waiter_count.store(list.len(), Ordering::Release);
+                if list.is_empty() {
+                    self.clear_detached_waiter_flags();
+                }
+            } else {
+                let claimed = if state == STATE_PARKED {
+                    self.try_claim_permit()
+                } else {
+                    // Single-word modification-order handshake on `permits`.
+                    self.try_claim_permit_or_mark_waiter(NOTIFY_HAS_DETACHED_PERMIT)
+                };
+                if claimed {
+                    latest_gen = current_gen;
+                    ready_by_permit = true;
+                    // SAFETY: `slot.node` is currently linked in `list`.
+                    unlinked_waker = unsafe { list.unlink(node_ptr) };
+                    if list.is_empty() {
+                        self.clear_detached_waiter_flags();
+                    }
+                }
             }
         });
 
@@ -551,8 +595,8 @@ impl Notify {
 
         if ready_by_broadcast {
             waiter.observed = latest_gen;
-            if was_woken_by_permit && self.permits.load(Ordering::Acquire) > 0 {
-                self.wake_permits(1);
+            if was_woken_by_permit {
+                self.forward_permit_wake_if_needed();
             }
             return Poll::Ready(());
         }
@@ -566,7 +610,7 @@ impl Notify {
     /// Current broadcast generation counter, incremented by each
     /// [`Notify::notify_all`].
     pub fn generation(&self) -> u64 {
-        self.generation.load(Ordering::SeqCst)
+        self.generation.load(Ordering::Acquire) >> NOTIFY_GEN_SHIFT
     }
 
     /// Stores one permit, claimed by exactly one wait.
@@ -577,7 +621,14 @@ impl Notify {
     /// This operation is non-blocking, allocation-free, and suitable for
     /// interrupt context.
     pub fn notify_one(&self) {
-        self.notify_count(1);
+        let prev = self.permits.fetch_add(1, Ordering::AcqRel);
+        if (prev & NOTIFY_PERMIT_COUNT_MASK) >= NOTIFY_PERMIT_SATURATE {
+            self.permits.fetch_sub(1, Ordering::Relaxed);
+        }
+        let waiter_flags = prev & NOTIFY_PERMIT_WAITERS_MASK;
+        if waiter_flags != 0 {
+            self.wake_permits_masked(1, waiter_flags);
+        }
     }
 
     /// Signals one waiter only when no notification is already pending.
@@ -585,12 +636,30 @@ impl Notify {
     /// Use this for level-triggered progress signals where one wake is enough
     /// to make the waiter observe the latest state.
     pub fn notify_one_coalesced(&self) {
-        if self
-            .permits
-            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            self.wake_permits(1);
+        let mut current = self.permits.load(Ordering::Relaxed);
+        loop {
+            let count = current & NOTIFY_PERMIT_COUNT_MASK;
+            let next = if count == 0 { current | 1 } else { current };
+            // Perform a succeeding AcqRel RMW even when `count > 0` so the
+            // consumer that later claims that permit synchronizes-with writes
+            // published before this coalesced signal on weak memory models.
+            match self.permits.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(prev) => {
+                    if count == 0 {
+                        let waiter_flags = prev & NOTIFY_PERMIT_WAITERS_MASK;
+                        if waiter_flags != 0 {
+                            self.wake_permits_masked(1, waiter_flags);
+                        }
+                    }
+                    return;
+                }
+                Err(observed) => current = observed,
+            }
         }
     }
 
@@ -608,8 +677,15 @@ impl Notify {
         if count == 0 {
             return;
         }
-        self.add_permits(count);
-        self.wake_permits(count);
+        if count == 1 {
+            self.notify_one();
+            return;
+        }
+        let prev = self.add_permits(count);
+        let waiter_flags = prev & NOTIFY_PERMIT_WAITERS_MASK;
+        if waiter_flags != 0 {
+            self.wake_permits_masked(count, waiter_flags);
+        }
     }
 
     /// Releases every wait that exists right now, storing no permit.
@@ -623,66 +699,106 @@ impl Notify {
     /// This operation is non-blocking, allocation-free, and suitable for
     /// interrupt context.
     pub fn notify_all(&self) {
-        let new_gen = self
-            .generation
-            .fetch_add(1, Ordering::AcqRel)
-            .wrapping_add(1);
-        self.wake_broadcast(new_gen);
+        let prev = self.generation.fetch_add(NOTIFY_GEN_STEP, Ordering::AcqRel);
+        let waiter_flags = prev & NOTIFY_GEN_WAITERS_MASK;
+        if waiter_flags == 0 {
+            return;
+        }
+        let new_gen = (prev >> NOTIFY_GEN_SHIFT).wrapping_add(1);
+        self.wake_broadcast_masked(new_gen, waiter_flags);
     }
 
-    fn add_permits(&self, permits: usize) {
+    fn add_permits(&self, permits: usize) -> usize {
+        let mut current = self.permits.load(Ordering::Relaxed);
+
+        loop {
+            let flags = current & NOTIFY_PERMIT_WAITERS_MASK;
+            let count = current & NOTIFY_PERMIT_COUNT_MASK;
+            let next_count = count.saturating_add(permits).min(NOTIFY_PERMIT_SATURATE);
+            let next = flags | next_count;
+            match self.permits.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(prev) => return prev,
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
+    fn try_claim_permit(&self) -> bool {
         let mut current = self.permits.load(Ordering::Acquire);
 
         loop {
-            let next = current.saturating_add(permits);
+            let count = current & NOTIFY_PERMIT_COUNT_MASK;
+            if count == 0 {
+                return false;
+            }
+            let next = (current & NOTIFY_PERMIT_WAITERS_MASK) | (count - 1);
             match self.permits.compare_exchange_weak(
                 current,
                 next,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return,
+                Ok(_) => return true,
                 Err(observed) => current = observed,
             }
         }
     }
 
-    fn try_claim_permit(&self, success: Ordering) -> bool {
-        let load_order = if matches!(success, Ordering::SeqCst) {
-            Ordering::SeqCst
-        } else {
-            Ordering::Acquire
-        };
-        let mut permits = self.permits.load(load_order);
+    /// Atomically either claims one banked permit (returning `true`) or sets
+    /// `waiter_flag` on `self.permits` while observing zero permits (returning
+    /// `false`). Both branches execute a succeeding `AcqRel` RMW on
+    /// `self.permits`, ordering against concurrent permit producers without a
+    /// `SeqCst` fence.
+    fn try_claim_permit_or_mark_waiter(&self, waiter_flag: usize) -> bool {
+        let mut current = self.permits.load(Ordering::Acquire);
 
         loop {
-            if permits == 0 {
-                return false;
-            }
-
-            match self.permits.compare_exchange_weak(
-                permits,
-                permits - 1,
-                success,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return true,
-                Err(next) => permits = next,
+            let count = current & NOTIFY_PERMIT_COUNT_MASK;
+            if count > 0 {
+                let next = (current & NOTIFY_PERMIT_WAITERS_MASK) | (count - 1);
+                match self.permits.compare_exchange_weak(
+                    current,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return true,
+                    Err(observed) => current = observed,
+                }
+            } else {
+                let next = current | waiter_flag;
+                match self.permits.compare_exchange_weak(
+                    current,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return false,
+                    Err(observed) => current = observed,
+                }
             }
         }
     }
 
-    fn wake_permits(&self, mut count: usize) {
+    fn forward_permit_wake_if_needed(&self) {
+        let current = self.permits.load(Ordering::Acquire);
+        let waiter_flags = current & NOTIFY_PERMIT_WAITERS_MASK;
+        if (current & NOTIFY_PERMIT_COUNT_MASK) > 0 && waiter_flags != 0 {
+            self.wake_permits_masked(1, waiter_flags);
+        }
+    }
+
+    fn wake_permits_masked(&self, mut count: usize, waiter_flags: usize) {
         if count == 0 {
             return;
         }
 
-        // Dekker handshake: pair with waiter's `waiter_count.store(Release) +
-        // fence(SeqCst) + permits.load(Acquire)` so a wake cannot miss a
-        // concurrently parking waiter.
-        fence(Ordering::SeqCst);
-
-        if self.waiter_count.load(Ordering::Acquire) != 0 {
+        if waiter_flags & NOTIFY_HAS_INLINE_PERMIT != 0 {
             let mut batch: [Option<Waker>; WAKE_BATCH] = [const { None }; WAKE_BATCH];
             while count > 0 {
                 let take = count.min(WAKE_BATCH);
@@ -697,8 +813,8 @@ impl Notify {
                         batch[popped] = Some(waker);
                         popped += 1;
                     }
-                    if popped > 0 {
-                        self.waiter_count.store(list.len(), Ordering::Release);
+                    if list.is_empty() {
+                        self.clear_inline_waiter_flags();
                     }
                     popped
                 });
@@ -714,24 +830,19 @@ impl Notify {
             }
         }
 
-        if count > 0 {
+        if count > 0 && waiter_flags & NOTIFY_HAS_DETACHED_PERMIT != 0 {
             let ptr = self.detached.load(Ordering::Acquire);
             if !ptr.is_null() {
                 // SAFETY: `self` holds one strong reference to `DetachedQueue`
                 // until `Notify::drop`, which cannot run while `&self` is live.
                 let queue = unsafe { &*ptr };
-                let _ = queue.wake_permits(count);
+                let _ = queue.wake_permits(count, self);
             }
         }
     }
 
-    fn wake_broadcast(&self, new_gen: u64) {
-        // Dekker handshake: pair with waiter's `waiter_count.store(Release) +
-        // fence(SeqCst) + generation.load(Acquire)` so a broadcast cannot miss
-        // a concurrently parking waiter.
-        fence(Ordering::SeqCst);
-
-        if self.waiter_count.load(Ordering::Acquire) != 0 {
+    fn wake_broadcast_masked(&self, new_gen: u64, waiter_flags: u64) {
+        if waiter_flags & NOTIFY_HAS_INLINE_GEN != 0 {
             let mut batch: [Option<Waker>; WAKE_BATCH] = [const { None }; WAKE_BATCH];
             loop {
                 let taken = self.waiters.with(|list| {
@@ -750,8 +861,8 @@ impl Notify {
                         batch[popped] = waker;
                         popped += 1;
                     }
-                    if popped > 0 {
-                        self.waiter_count.store(list.len(), Ordering::Release);
+                    if list.is_empty() {
+                        self.clear_inline_waiter_flags();
                     }
                     popped
                 });
@@ -766,13 +877,20 @@ impl Notify {
             }
         }
 
-        let ptr = self.detached.load(Ordering::Acquire);
-        if !ptr.is_null() {
-            // SAFETY: `self` holds one strong reference to `DetachedQueue`
-            // until `Notify::drop`, which cannot run while `&self` is live.
-            let queue = unsafe { &*ptr };
-            queue.wake_broadcast(new_gen);
+        if waiter_flags & NOTIFY_HAS_DETACHED_GEN != 0 {
+            let ptr = self.detached.load(Ordering::Acquire);
+            if !ptr.is_null() {
+                // SAFETY: `self` holds one strong reference to `DetachedQueue`
+                // until `Notify::drop`, which cannot run while `&self` is live.
+                let queue = unsafe { &*ptr };
+                queue.wake_broadcast(new_gen, self);
+            }
         }
+    }
+
+    #[cfg(test)]
+    fn permit_count(&self) -> usize {
+        self.permits.load(Ordering::Acquire) & NOTIFY_PERMIT_COUNT_MASK
     }
 
     fn detached_queue(&self) -> Arc<DetachedQueue> {
@@ -816,7 +934,12 @@ impl Default for Notify {
 impl Drop for Notify {
     fn drop(&mut self) {
         debug_assert_eq!(
-            atomic_usize_get_mut(&mut self.waiter_count),
+            atomic_u64_get_mut(&mut self.generation) & NOTIFY_HAS_INLINE_GEN,
+            0,
+            "Notify dropped with inline Notified futures still linked"
+        );
+        debug_assert_eq!(
+            atomic_usize_get_mut(&mut self.permits) & NOTIFY_HAS_INLINE_PERMIT,
             0,
             "Notify dropped with inline Notified futures still linked"
         );
@@ -836,7 +959,7 @@ impl NotifyWaiter {
     /// Returns `true` if this waiter had been popped by a permit notification
     /// (and therefore did not yet consume that permit if completing via a
     /// broadcast).
-    fn unlink_and_rearm(&mut self, generation: u64) -> bool {
+    fn unlink_and_rearm(&mut self, generation: u64, notify: &Notify) -> bool {
         self.observed = generation;
         let Some(slot) = self.slot.as_ref() else {
             return false;
@@ -862,7 +985,9 @@ impl NotifyWaiter {
                 // SAFETY: `slot.node` is pinned in `Pin<Box<DetachedSlot>>` and
                 // linked in `list`.
                 drop_waker = unsafe { list.unlink(node_ptr) };
-                slot.queue.waiter_count.store(list.len(), Ordering::Release);
+                if list.is_empty() {
+                    notify.clear_detached_waiter_flags();
+                }
             } else {
                 was_woken_by_permit = current == STATE_WOKEN_PERMIT;
                 slot.node.state.store(STATE_IDLE, Ordering::Release);
@@ -897,9 +1022,9 @@ impl Notified<'_> {
                 let node_ptr = self.node.ptr();
                 // SAFETY: `self.node` is pinned while linked in `list`.
                 drop_waker = unsafe { list.unlink(node_ptr) };
-                self.notify
-                    .waiter_count
-                    .store(list.len(), Ordering::Release);
+                if list.is_empty() {
+                    self.notify.clear_inline_waiter_flags();
+                }
             } else {
                 was_woken_by_permit = current == STATE_WOKEN_PERMIT;
                 self.node.state.store(STATE_IDLE, Ordering::Release);
@@ -918,16 +1043,16 @@ impl Future for Notified<'_> {
         // pointers stored in `self.notify.waiters`.
         let this = self.into_ref().get_ref();
 
-        let generation = this.notify.generation.load(Ordering::Acquire);
+        let generation = this.notify.generation.load(Ordering::Acquire) >> NOTIFY_GEN_SHIFT;
         if generation != this.observed {
             let was_woken_by_permit = this.unlink_if_needed();
-            if was_woken_by_permit && this.notify.permits.load(Ordering::Acquire) > 0 {
-                this.notify.wake_permits(1);
+            if was_woken_by_permit {
+                this.notify.forward_permit_wake_if_needed();
             }
             return Poll::Ready(());
         }
 
-        if this.notify.try_claim_permit(Ordering::AcqRel) {
+        if this.notify.try_claim_permit() {
             let _ = this.unlink_if_needed();
             return Poll::Ready(());
         }
@@ -945,38 +1070,46 @@ impl Future for Notified<'_> {
                 was_woken_by_permit = true;
             }
 
-            if state == STATE_PARKED {
+            let current_gen = if state == STATE_PARKED {
                 // SAFETY: `this.node` is pinned for the lifetime of this future
                 // and is currently linked in `list`.
                 old_waker = unsafe { list.update_waker(node_ptr, cx.waker()) };
+                this.notify.generation.load(Ordering::Acquire) >> NOTIFY_GEN_SHIFT
             } else {
                 // SAFETY: `this.node` is pinned (`Notified` is `!Unpin` and
                 // `self` is `Pin`) and `Notified::drop` unlinks before memory
                 // reuse.
                 old_waker = unsafe { list.push_back(node_ptr, cx.waker().clone(), this.observed) };
-                // Dekker handshake: publish non-zero waiter count, issue a
-                // `SeqCst` fence, and re-read generation and permits.
+                // Single-word modification-order handshake on `generation`.
                 this.notify
-                    .waiter_count
-                    .store(list.len(), Ordering::Release);
-            }
+                    .generation
+                    .fetch_or(NOTIFY_HAS_INLINE_GEN, Ordering::AcqRel)
+                    >> NOTIFY_GEN_SHIFT
+            };
 
-            fence(Ordering::SeqCst);
-            let current_gen = this.notify.generation.load(Ordering::Acquire);
             if current_gen != this.observed {
                 ready_by_broadcast = true;
                 // SAFETY: `this.node` is currently linked in `list`.
                 unlinked_waker = unsafe { list.unlink(node_ptr) };
-                this.notify
-                    .waiter_count
-                    .store(list.len(), Ordering::Release);
-            } else if this.notify.try_claim_permit(Ordering::AcqRel) {
-                ready_by_permit = true;
-                // SAFETY: `this.node` is currently linked in `list`.
-                unlinked_waker = unsafe { list.unlink(node_ptr) };
-                this.notify
-                    .waiter_count
-                    .store(list.len(), Ordering::Release);
+                if list.is_empty() {
+                    this.notify.clear_inline_waiter_flags();
+                }
+            } else {
+                let claimed = if state == STATE_PARKED {
+                    this.notify.try_claim_permit()
+                } else {
+                    // Single-word modification-order handshake on `permits`.
+                    this.notify
+                        .try_claim_permit_or_mark_waiter(NOTIFY_HAS_INLINE_PERMIT)
+                };
+                if claimed {
+                    ready_by_permit = true;
+                    // SAFETY: `this.node` is currently linked in `list`.
+                    unlinked_waker = unsafe { list.unlink(node_ptr) };
+                    if list.is_empty() {
+                        this.notify.clear_inline_waiter_flags();
+                    }
+                }
             }
         });
 
@@ -984,8 +1117,8 @@ impl Future for Notified<'_> {
         drop(unlinked_waker);
 
         if ready_by_broadcast {
-            if was_woken_by_permit && this.notify.permits.load(Ordering::Acquire) > 0 {
-                this.notify.wake_permits(1);
+            if was_woken_by_permit {
+                this.notify.forward_permit_wake_if_needed();
             }
             return Poll::Ready(());
         }
@@ -999,8 +1132,8 @@ impl Future for Notified<'_> {
 impl Drop for Notified<'_> {
     fn drop(&mut self) {
         let was_woken_by_permit = self.unlink_if_needed();
-        if was_woken_by_permit && self.notify.permits.load(Ordering::Acquire) > 0 {
-            self.notify.wake_permits(1);
+        if was_woken_by_permit {
+            self.notify.forward_permit_wake_if_needed();
         }
     }
 }
@@ -1009,8 +1142,7 @@ impl ProgressSignal {
     #[cfg(not(loom))]
     pub const fn new() -> Self {
         Self {
-            generation: AtomicU64::new(0),
-            waiter_count: AtomicUsize::new(0),
+            state: AtomicU64::new(0),
             waiters: IrqSafeMutex::new(WaitList::new()),
         }
     }
@@ -1018,8 +1150,7 @@ impl ProgressSignal {
     #[cfg(loom)]
     pub fn new() -> Self {
         Self {
-            generation: AtomicU64::new(0),
-            waiter_count: AtomicUsize::new(0),
+            state: AtomicU64::new(0),
             waiters: IrqSafeMutex::new(WaitList::new()),
         }
     }
@@ -1032,7 +1163,7 @@ impl ProgressSignal {
     /// completes immediately instead of parking on a wake that already
     /// happened.
     pub fn mark(&self) -> ProgressMark {
-        ProgressMark(self.generation.load(Ordering::Acquire))
+        ProgressMark(self.state.load(Ordering::Acquire) >> PROGRESS_GEN_SHIFT)
     }
 
     /// Waits until the signal is raised at least once after `mark`.
@@ -1040,7 +1171,7 @@ impl ProgressSignal {
         ProgressChanged {
             signal: self,
             mark,
-            node: WaitNode::new(),
+            node: WaitNode::new(0),
         }
     }
 
@@ -1049,14 +1180,11 @@ impl ProgressSignal {
     /// Non-blocking, allocation-free, and safe from interrupt context on any
     /// processor.
     pub fn signal(&self) {
-        let new_gen = self
-            .generation
-            .fetch_add(1, Ordering::AcqRel)
-            .wrapping_add(1);
-        fence(Ordering::SeqCst);
-        if self.waiter_count.load(Ordering::Acquire) == 0 {
+        let prev = self.state.fetch_add(PROGRESS_GEN_STEP, Ordering::AcqRel);
+        if prev & PROGRESS_HAS_WAITERS == 0 {
             return;
         }
+        let new_gen = (prev >> PROGRESS_GEN_SHIFT).wrapping_add(1);
         let mut batch: [Option<Waker>; WAKE_BATCH] = [const { None }; WAKE_BATCH];
         loop {
             let taken = self.waiters.with(|list| {
@@ -1075,8 +1203,9 @@ impl ProgressSignal {
                     batch[popped] = waker;
                     popped += 1;
                 }
-                if popped > 0 {
-                    self.waiter_count.store(list.len(), Ordering::Release);
+                if list.is_empty() {
+                    self.state
+                        .fetch_and(!PROGRESS_HAS_WAITERS, Ordering::Release);
                 }
                 popped
             });
@@ -1114,9 +1243,11 @@ impl ProgressChanged<'_> {
                 let node_ptr = self.node.ptr();
                 // SAFETY: `self.node` is pinned while linked in `list`.
                 drop_waker = unsafe { list.unlink(node_ptr) };
-                self.signal
-                    .waiter_count
-                    .store(list.len(), Ordering::Release);
+                if list.is_empty() {
+                    self.signal
+                        .state
+                        .fetch_and(!PROGRESS_HAS_WAITERS, Ordering::Release);
+                }
             } else {
                 self.node.state.store(STATE_IDLE, Ordering::Release);
             }
@@ -1131,7 +1262,7 @@ impl Future for ProgressChanged<'_> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.into_ref().get_ref();
 
-        if this.signal.generation.load(Ordering::Acquire) != this.mark.0 {
+        if (this.signal.state.load(Ordering::Acquire) >> PROGRESS_GEN_SHIFT) != this.mark.0 {
             this.unlink_if_needed();
             return Poll::Ready(());
         }
@@ -1142,28 +1273,30 @@ impl Future for ProgressChanged<'_> {
 
         this.signal.waiters.with(|list| {
             let node_ptr = this.node.ptr();
-            if this.node.state.load(Ordering::Relaxed) == STATE_PARKED {
+            let current_gen = if this.node.state.load(Ordering::Relaxed) == STATE_PARKED {
                 // SAFETY: `this.node` is pinned and currently linked in `list`.
                 old_waker = unsafe { list.update_waker(node_ptr, cx.waker()) };
+                this.signal.state.load(Ordering::Acquire) >> PROGRESS_GEN_SHIFT
             } else {
                 // SAFETY: `this.node` is pinned (`ProgressChanged` is `!Unpin`
                 // and `self` is `Pin`) and `Drop` unlinks before memory reuse.
                 old_waker = unsafe { list.push_back(node_ptr, cx.waker().clone(), this.mark.0) };
-                // Dekker handshake: publish non-zero waiter count, issue a
-                // `SeqCst` fence, and re-read generation.
+                // Single-word modification-order handshake on `state`.
                 this.signal
-                    .waiter_count
-                    .store(list.len(), Ordering::Release);
-            }
+                    .state
+                    .fetch_or(PROGRESS_HAS_WAITERS, Ordering::AcqRel)
+                    >> PROGRESS_GEN_SHIFT
+            };
 
-            fence(Ordering::SeqCst);
-            if this.signal.generation.load(Ordering::Acquire) != this.mark.0 {
+            if current_gen != this.mark.0 {
                 ready = true;
                 // SAFETY: `this.node` is currently linked in `list`.
                 unlinked_waker = unsafe { list.unlink(node_ptr) };
-                this.signal
-                    .waiter_count
-                    .store(list.len(), Ordering::Release);
+                if list.is_empty() {
+                    this.signal
+                        .state
+                        .fetch_and(!PROGRESS_HAS_WAITERS, Ordering::Release);
+                }
             }
         });
 
@@ -1186,11 +1319,11 @@ impl Drop for ProgressChanged<'_> {
 
 struct RawMutexLockFuture<'a> {
     mutex: &'a RawMutex,
-    node: WaitNode,
+    node: WaitNode<()>,
 }
 
-impl Future for RawMutexLockFuture<'_> {
-    type Output = ();
+impl<'a> Future for RawMutexLockFuture<'a> {
+    type Output = RawMutexLease<'a>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.into_ref().get_ref();
@@ -1198,13 +1331,13 @@ impl Future for RawMutexLockFuture<'_> {
         match this.node.state.load(Ordering::Acquire) {
             STATE_GRANTED => {
                 this.node.state.store(STATE_DONE, Ordering::Release);
-                return Poll::Ready(());
+                return Poll::Ready(RawMutexLease { mutex: this.mutex });
             }
-            STATE_DONE => return Poll::Ready(()),
+            STATE_DONE => panic!("RawMutexLockFuture polled after completion"),
             STATE_IDLE => {
                 if this.mutex.try_lock_raw() {
                     this.node.state.store(STATE_DONE, Ordering::Release);
-                    return Poll::Ready(());
+                    return Poll::Ready(RawMutexLease { mutex: this.mutex });
                 }
             }
             STATE_PARKED => {}
@@ -1260,7 +1393,7 @@ impl Future for RawMutexLockFuture<'_> {
                             // SAFETY: `this.node` is pinned (`RawMutexLockFuture`
                             // is `!Unpin` and `self` is `Pin`) and `Drop` unlinks
                             // or releases ownership before memory reuse.
-                            old_waker = unsafe { list.push_back(node_ptr, cx.waker().clone(), 0) };
+                            old_waker = unsafe { list.push_back(node_ptr, cx.waker().clone(), ()) };
                             break false;
                         }
                     }
@@ -1272,7 +1405,7 @@ impl Future for RawMutexLockFuture<'_> {
         drop(old_waker);
 
         if acquired {
-            Poll::Ready(())
+            Poll::Ready(RawMutexLease { mutex: this.mutex })
         } else {
             Poll::Pending
         }
@@ -1384,16 +1517,11 @@ impl RawMutex {
         self.try_lock_raw().then(|| RawMutexLease { mutex: self })
     }
 
-    pub async fn lock(&self) -> RawMutexLease<'_> {
-        if let Some(lease) = self.try_lock() {
-            return lease;
-        }
+    pub fn lock(&self) -> impl Future<Output = RawMutexLease<'_>> + '_ {
         RawMutexLockFuture {
             mutex: self,
-            node: WaitNode::new(),
+            node: WaitNode::new(()),
         }
-        .await;
-        RawMutexLease { mutex: self }
     }
 
     pub fn try_lock_owned(self: &Arc<Self>) -> Option<OwnedRawMutexLease> {
@@ -1406,11 +1534,8 @@ impl RawMutex {
         if let Some(lease) = self.try_lock_owned() {
             return lease;
         }
-        RawMutexLockFuture {
-            mutex: self,
-            node: WaitNode::new(),
-        }
-        .await;
+        let lease = self.lock().await;
+        core::mem::forget(lease);
         OwnedRawMutexLease {
             mutex: Arc::clone(self),
         }
@@ -1500,11 +1625,11 @@ impl<T> DerefMut for MutexGuard<'_, T> {
 
 struct RawRwLockReadFuture<'a> {
     lock: &'a RawRwLock,
-    node: WaitNode,
+    node: WaitNode<u8>,
 }
 
-impl Future for RawRwLockReadFuture<'_> {
-    type Output = ();
+impl<'a> Future for RawRwLockReadFuture<'a> {
+    type Output = RawRwLockReadLease<'a>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.into_ref().get_ref();
@@ -1512,13 +1637,13 @@ impl Future for RawRwLockReadFuture<'_> {
         match this.node.state.load(Ordering::Acquire) {
             STATE_GRANTED => {
                 this.node.state.store(STATE_DONE, Ordering::Release);
-                return Poll::Ready(());
+                return Poll::Ready(RawRwLockReadLease { lock: this.lock });
             }
-            STATE_DONE => return Poll::Ready(()),
+            STATE_DONE => panic!("RawRwLockReadFuture polled after completion"),
             STATE_IDLE => {
                 if this.lock.try_read_raw() {
                     this.node.state.store(STATE_DONE, Ordering::Release);
-                    return Poll::Ready(());
+                    return Poll::Ready(RawRwLockReadLease { lock: this.lock });
                 }
             }
             STATE_PARKED => {}
@@ -1546,7 +1671,7 @@ impl Future for RawRwLockReadFuture<'_> {
                             let readers = state & RW_READER_MASK;
                             let next_readers = readers
                                 .checked_add(1)
-                                .filter(|&n| n <= RW_READER_MASK)
+                                .filter(|&n| n <= RW_MAX_READERS)
                                 .expect("rwlock reader count overflowed");
                             match this.lock.state.compare_exchange_weak(
                                 state,
@@ -1593,7 +1718,7 @@ impl Future for RawRwLockReadFuture<'_> {
         drop(old_waker);
 
         if acquired {
-            Poll::Ready(())
+            Poll::Ready(RawRwLockReadLease { lock: this.lock })
         } else {
             Poll::Pending
         }
@@ -1638,11 +1763,11 @@ impl Drop for RawRwLockReadFuture<'_> {
 
 struct RawRwLockWriteFuture<'a> {
     lock: &'a RawRwLock,
-    node: WaitNode,
+    node: WaitNode<u8>,
 }
 
-impl Future for RawRwLockWriteFuture<'_> {
-    type Output = ();
+impl<'a> Future for RawRwLockWriteFuture<'a> {
+    type Output = RawRwLockWriteLease<'a>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.into_ref().get_ref();
@@ -1650,13 +1775,13 @@ impl Future for RawRwLockWriteFuture<'_> {
         match this.node.state.load(Ordering::Acquire) {
             STATE_GRANTED => {
                 this.node.state.store(STATE_DONE, Ordering::Release);
-                return Poll::Ready(());
+                return Poll::Ready(RawRwLockWriteLease { lock: this.lock });
             }
-            STATE_DONE => return Poll::Ready(()),
+            STATE_DONE => panic!("RawRwLockWriteFuture polled after completion"),
             STATE_IDLE => {
                 if this.lock.try_write_raw() {
                     this.node.state.store(STATE_DONE, Ordering::Release);
-                    return Poll::Ready(());
+                    return Poll::Ready(RawRwLockWriteLease { lock: this.lock });
                 }
             }
             STATE_PARKED => {}
@@ -1726,7 +1851,7 @@ impl Future for RawRwLockWriteFuture<'_> {
         drop(old_waker);
 
         if acquired {
-            Poll::Ready(())
+            Poll::Ready(RawRwLockWriteLease { lock: this.lock })
         } else {
             Poll::Pending
         }
@@ -1794,25 +1919,29 @@ impl RawRwLock {
         }
     }
 
+    #[inline]
     fn try_read_raw(&self) -> bool {
-        let mut state = self.state.load(Ordering::Acquire);
-        loop {
-            if state & (RW_WRITER_ACTIVE | RW_HAS_WAITERS) != 0 {
-                return false;
+        let prev = self.state.fetch_add(1, Ordering::Acquire);
+        if prev & (RW_WRITER_ACTIVE | RW_HAS_WAITERS) == 0 {
+            if prev >= RW_MAX_READERS {
+                self.rollback_speculative_read();
+                panic!("rwlock reader count overflowed");
             }
-            let next = state
-                .checked_add(1)
-                .filter(|&n| n <= RW_READER_MASK)
-                .expect("rwlock reader count overflowed");
-            match self.state.compare_exchange_weak(
-                state,
-                next,
-                Ordering::Acquire,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return true,
-                Err(observed) => state = observed,
-            }
+            return true;
+        }
+        self.rollback_speculative_read();
+        false
+    }
+
+    #[cold]
+    fn rollback_speculative_read(&self) {
+        let prev = self.state.fetch_sub(1, Ordering::Release);
+        debug_assert!(
+            prev & RW_READER_MASK != 0,
+            "rwlock speculative read rollback underflow"
+        );
+        if prev == (1 | RW_HAS_WAITERS) {
+            self.dispatch_waiters(false);
         }
     }
 
@@ -1865,31 +1994,52 @@ impl RawRwLock {
                 match head_tag {
                     None => {
                         if releasing_writer {
-                            self.state.store(0, Ordering::Release);
+                            // Clear writer + waiters bits without clobbering any
+                            // concurrent speculative reader increment in
+                            // `RW_READER_MASK`.
+                            self.state
+                                .fetch_and(!(RW_WRITER_ACTIVE | RW_HAS_WAITERS), Ordering::Release);
                         } else if cur & RW_HAS_WAITERS != 0 {
                             self.state.fetch_and(!RW_HAS_WAITERS, Ordering::Release);
                         }
                         break;
                     }
                     Some(RW_TAG_WRITER) => {
-                        if !releasing_writer && cur & RW_READER_MASK != 0 {
+                        let next_flags =
+                            RW_WRITER_ACTIVE | if list.len() == 1 { 0 } else { RW_HAS_WAITERS };
+                        if releasing_writer {
+                            // `RW_WRITER_ACTIVE` stays set across direct writer
+                            // handoff; only clear `RW_HAS_WAITERS` if this is
+                            // the last waiter so any speculative reader
+                            // increment is preserved.
+                            if list.len() == 1 {
+                                self.state.fetch_and(!RW_HAS_WAITERS, Ordering::Release);
+                            }
+                        } else if self
+                            .state
+                            .compare_exchange(
+                                RW_HAS_WAITERS,
+                                next_flags,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            )
+                            .is_err()
+                        {
+                            // A real or speculative reader currently holds a
+                            // count; its unlock or rollback will observe
+                            // `1 | RW_HAS_WAITERS` and re-enter dispatch.
                             break;
                         }
                         // SAFETY: `peek_front_tag` confirmed a live head writer;
                         // `commit` runs before `list` is unlocked below.
                         let deferred = unsafe { list.pop_front_deferred() }
                             .expect("peek_front_tag confirmed a head writer");
-                        let next_state =
-                            RW_WRITER_ACTIVE | if list.is_empty() { 0 } else { RW_HAS_WAITERS };
-                        // Publish exclusive ownership before granting the writer
-                        // so an immediate poll + unlock observes `RW_WRITER_ACTIVE`.
-                        self.state.store(next_state, Ordering::Release);
                         // SAFETY: `list` is still locked so the popped node is alive.
                         batch[0] = unsafe { deferred.commit(STATE_GRANTED) };
                         count = 1;
                     }
                     Some(_) => {
-                        let mut deferred_batch: [Option<DeferredWake>; WAKE_BATCH] =
+                        let mut deferred_batch: [Option<DeferredWake<u8>>; WAKE_BATCH] =
                             [const { None }; WAKE_BATCH];
                         while count < WAKE_BATCH {
                             // SAFETY: every linked node in `list` is alive.
@@ -1906,28 +2056,23 @@ impl RawRwLock {
                         continue_readers = unsafe { list.peek_front_tag() } == Some(RW_TAG_READER);
                         let waiters_bit = if more_waiters { RW_HAS_WAITERS } else { 0 };
                         // Account all newly granted readers in `self.state`
-                        // BEFORE setting `STATE_GRANTED` on their nodes;
-                        // otherwise a reader that polls and drops immediately
-                        // would underflow the reader count.
-                        if releasing_writer {
-                            self.state.store(count | waiters_bit, Ordering::Release);
-                        } else {
-                            let mut state = self.state.load(Ordering::Acquire);
-                            loop {
-                                let readers = state & RW_READER_MASK;
-                                let next_readers = readers
-                                    .checked_add(count)
-                                    .filter(|&n| n <= RW_READER_MASK)
-                                    .expect("rwlock reader count overflowed");
-                                match self.state.compare_exchange_weak(
-                                    state,
-                                    next_readers | waiters_bit,
-                                    Ordering::AcqRel,
-                                    Ordering::Acquire,
-                                ) {
-                                    Ok(_) => break,
-                                    Err(observed) => state = observed,
-                                }
+                        // BEFORE setting `STATE_GRANTED` on their nodes while
+                        // preserving any concurrent speculative reader count.
+                        let mut state = self.state.load(Ordering::Acquire);
+                        loop {
+                            let readers = state & RW_READER_MASK;
+                            let next_readers = readers
+                                .checked_add(count)
+                                .filter(|&n| n <= RW_MAX_READERS)
+                                .expect("rwlock reader count overflowed");
+                            match self.state.compare_exchange_weak(
+                                state,
+                                next_readers | waiters_bit,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            ) {
+                                Ok(_) => break,
+                                Err(observed) => state = observed,
                             }
                         }
                         for i in 0..count {
@@ -1959,16 +2104,11 @@ impl RawRwLock {
             .then(|| RawRwLockReadLease { lock: self })
     }
 
-    pub async fn read(&self) -> RawRwLockReadLease<'_> {
-        if let Some(lease) = self.try_read() {
-            return lease;
-        }
+    pub fn read(&self) -> impl Future<Output = RawRwLockReadLease<'_>> + '_ {
         RawRwLockReadFuture {
             lock: self,
-            node: WaitNode::new(),
+            node: WaitNode::new(RW_TAG_READER),
         }
-        .await;
-        RawRwLockReadLease { lock: self }
     }
 
     pub fn try_read_owned(self: &Arc<Self>) -> Option<OwnedRawRwLockReadLease> {
@@ -1981,11 +2121,8 @@ impl RawRwLock {
         if let Some(lease) = self.try_read_owned() {
             return lease;
         }
-        RawRwLockReadFuture {
-            lock: self,
-            node: WaitNode::new(),
-        }
-        .await;
+        let lease = self.read().await;
+        core::mem::forget(lease);
         OwnedRawRwLockReadLease {
             lock: Arc::clone(self),
         }
@@ -1996,16 +2133,11 @@ impl RawRwLock {
             .then(|| RawRwLockWriteLease { lock: self })
     }
 
-    pub async fn write(&self) -> RawRwLockWriteLease<'_> {
-        if let Some(lease) = self.try_write() {
-            return lease;
-        }
+    pub fn write(&self) -> impl Future<Output = RawRwLockWriteLease<'_>> + '_ {
         RawRwLockWriteFuture {
             lock: self,
-            node: WaitNode::new(),
+            node: WaitNode::new(RW_TAG_WRITER),
         }
-        .await;
-        RawRwLockWriteLease { lock: self }
     }
 
     pub fn try_write_owned(self: &Arc<Self>) -> Option<OwnedRawRwLockWriteLease> {
@@ -2018,11 +2150,8 @@ impl RawRwLock {
         if let Some(lease) = self.try_write_owned() {
             return lease;
         }
-        RawRwLockWriteFuture {
-            lock: self,
-            node: WaitNode::new(),
-        }
-        .await;
+        let lease = self.write().await;
+        core::mem::forget(lease);
         OwnedRawRwLockWriteLease {
             lock: Arc::clone(self),
         }
@@ -2355,7 +2484,7 @@ mod tests {
 
         assert!(poll_pinned_with(first.as_mut(), &waker1));
         assert!(poll_pinned_with(second.as_mut(), &waker2));
-        assert_eq!(notify.permits.load(Ordering::Acquire), 0);
+        assert_eq!(notify.permit_count(), 0);
     }
 
     /// Same regression for `NotifyWaiter` (`poll_notified`) and mixed
@@ -2385,7 +2514,7 @@ mod tests {
             let mut cx = Context::from_waker(waker);
             assert!(notify.poll_notified(&mut cx, waiter).is_ready());
         }
-        assert_eq!(notify.permits.load(Ordering::Acquire), 0);
+        assert_eq!(notify.permit_count(), 0);
     }
 
     /// If a woken waiter is dropped before claiming its permit, the wake must
@@ -2416,7 +2545,7 @@ mod tests {
             "dropping the woken waiter must forward the wake to the remaining parked waiter"
         );
         assert!(poll_pinned_with(second.as_mut(), &waker2));
-        assert_eq!(notify.permits.load(Ordering::Acquire), 0);
+        assert_eq!(notify.permit_count(), 0);
     }
 
     /// Dropping parked futures unlinks them cleanly without leaving dead nodes
@@ -2434,14 +2563,30 @@ mod tests {
             assert!(!poll_pinned(dropped_a.as_mut()));
             assert!(!poll_pinned_with(live.as_mut(), &live_waker));
             assert!(!poll_pinned(dropped_b.as_mut()));
-            assert_eq!(notify.waiter_count.load(Ordering::Acquire), 3);
+            assert_eq!(notify.waiters.with(|list| list.len()), 3);
+            assert_ne!(
+                notify.permits.load(Ordering::Acquire) & super::NOTIFY_HAS_INLINE_PERMIT,
+                0
+            );
+            assert_ne!(
+                notify.generation.load(Ordering::Acquire) & super::NOTIFY_HAS_INLINE_GEN,
+                0
+            );
         }
 
-        assert_eq!(notify.waiter_count.load(Ordering::Acquire), 1);
+        assert_eq!(notify.waiters.with(|list| list.len()), 1);
         notify.notify_one();
         assert_eq!(live_counter.count(), 1);
         assert!(poll_pinned_with(live.as_mut(), &live_waker));
-        assert_eq!(notify.waiter_count.load(Ordering::Acquire), 0);
+        assert_eq!(notify.waiters.with(|list| list.len()), 0);
+        assert_eq!(
+            notify.permits.load(Ordering::Acquire) & super::NOTIFY_HAS_INLINE_PERMIT,
+            0
+        );
+        assert_eq!(
+            notify.generation.load(Ordering::Acquire) & super::NOTIFY_HAS_INLINE_GEN,
+            0
+        );
     }
 
     /// A `NotifyWaiter` that outlives its `Notify` drops cleanly without
@@ -2543,7 +2688,7 @@ mod tests {
 
         let mut waiter = pin!(notify.notified());
         assert!(!poll_pinned(waiter.as_mut()));
-        assert_eq!(notify.permits.load(Ordering::Acquire), 0);
+        assert_eq!(notify.permit_count(), 0);
 
         // And the same holds for every wait after that one.
         notify.notify_all();
@@ -2571,7 +2716,7 @@ mod tests {
         notify.notify_one();
 
         assert!(poll_pinned(pin!(notify.notified())));
-        assert_eq!(notify.permits.load(Ordering::Acquire), 0);
+        assert_eq!(notify.permit_count(), 0);
         assert!(!poll_pinned(pin!(notify.notified())));
 
         // A broadcast releases the armed wait without spending the
@@ -2580,9 +2725,9 @@ mod tests {
         let mut armed = pin!(notify.notified());
         notify.notify_all();
         assert!(poll_pinned(armed.as_mut()));
-        assert_eq!(notify.permits.load(Ordering::Acquire), 1);
+        assert_eq!(notify.permit_count(), 1);
         assert!(poll_pinned(pin!(notify.notified())));
-        assert_eq!(notify.permits.load(Ordering::Acquire), 0);
+        assert_eq!(notify.permit_count(), 0);
     }
 
     /// One broadcast has to release waiters parked on other processors,
@@ -2627,7 +2772,7 @@ mod tests {
         }
 
         assert_eq!(woken.load(Ordering::Acquire), WAITERS);
-        assert_eq!(notify.permits.load(Ordering::Acquire), 0);
+        assert_eq!(notify.permit_count(), 0);
     }
 
     /// Concurrent multi-threaded permit delivery: `N` threads each await one
@@ -2664,7 +2809,7 @@ mod tests {
             }
 
             assert_eq!(completed.load(Ordering::Acquire), WAITERS);
-            assert_eq!(notify.permits.load(Ordering::Acquire), 0);
+            assert_eq!(notify.permit_count(), 0);
         }
     }
 
@@ -2673,10 +2818,10 @@ mod tests {
         let notify = Notify::new();
         notify.notify_one_coalesced();
         notify.notify_one_coalesced();
-        assert_eq!(notify.permits.load(Ordering::Acquire), 1);
+        assert_eq!(notify.permit_count(), 1);
 
         block_on(notify.notified());
-        assert_eq!(notify.permits.load(Ordering::Acquire), 0);
+        assert_eq!(notify.permit_count(), 0);
     }
 
     #[test]
@@ -2695,7 +2840,7 @@ mod tests {
         notify.notify_one_coalesced();
         notify.notify_one_coalesced();
 
-        assert_eq!(notify.permits.load(Ordering::Acquire), 1);
+        assert_eq!(notify.permit_count(), 1);
         assert_eq!(w1.count(), 1);
         assert_eq!(w2.count(), 0);
         assert!(poll_pinned_with(first.as_mut(), &waker1));
@@ -2936,7 +3081,7 @@ mod tests {
         assert!(!poll_pinned_with(wait.as_mut(), &waker));
 
         notify.notify_count(0);
-        assert_eq!(notify.permits.load(Ordering::Acquire), 0);
+        assert_eq!(notify.permit_count(), 0);
         assert_eq!(counter.count(), 0);
         assert!(!poll_pinned_with(wait.as_mut(), &waker));
     }
@@ -2968,7 +3113,7 @@ mod tests {
             let mut cx2 = Context::from_waker(&waker2);
             assert!(notify.poll_notified(&mut cx2, &mut detached).is_ready());
         }
-        assert_eq!(notify.permits.load(Ordering::Acquire), 0);
+        assert_eq!(notify.permit_count(), 0);
 
         // Reuse `detached` across a second cycle with `notify_all`.
         let mut inline2 = pin!(notify.notified());
@@ -3509,5 +3654,34 @@ mod tests {
             t.join().expect("rwlock cancel thread panicked");
             assert!(rw.try_write().is_some());
         }
+    }
+
+    #[cfg(all(target_pointer_width = "64", not(loom)))]
+    #[test]
+    fn wait_node_and_future_sizes_fit_compact_footprints() {
+        use core::mem::{size_of, size_of_val};
+
+        use super::{
+            Notified, ProgressChanged, RawMutexLockFuture, RawRwLockReadFuture,
+            RawRwLockWriteFuture,
+        };
+        use crate::wait_list::WaitNode;
+
+        // `()` and `u8` tags pack into `AtomicU8`'s trailing alignment padding.
+        assert_eq!(size_of::<WaitNode<()>>(), 40);
+        assert_eq!(size_of::<WaitNode<u8>>(), 40);
+        assert_eq!(size_of::<WaitNode<u64>>(), 48);
+
+        assert_eq!(size_of::<RawMutexLockFuture<'_>>(), 48);
+        assert_eq!(size_of::<RawRwLockReadFuture<'_>>(), 48);
+        assert_eq!(size_of::<RawRwLockWriteFuture<'_>>(), 48);
+        assert_eq!(size_of::<Notified<'_>>(), 64);
+        assert_eq!(size_of::<ProgressChanged<'_>>(), 64);
+
+        let mutex = RawMutex::new();
+        let rw = RawRwLock::new();
+        assert_eq!(size_of_val(&mutex.lock()), 48);
+        assert_eq!(size_of_val(&rw.read()), 48);
+        assert_eq!(size_of_val(&rw.write()), 48);
     }
 }
