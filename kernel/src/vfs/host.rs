@@ -42,15 +42,24 @@ const HOST_DIRECTORY_LIMIT: HostDirLimit = HostDirLimit {
 #[derive(Clone)]
 pub struct HostShare<H> {
     client: H,
+    watch: super::FsWatchHub,
 }
 
 impl<H> HostShare<H> {
     pub fn new(client: H) -> Self {
-        Self { client }
+        Self {
+            client,
+            watch: super::FsWatchHub::new(),
+        }
     }
 
     pub fn client(&self) -> &H {
         &self.client
+    }
+
+    /// Filesystem watch hub for this host share.
+    pub fn watch_hub(&self) -> &super::FsWatchHub {
+        &self.watch
     }
 }
 

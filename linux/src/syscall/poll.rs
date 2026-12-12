@@ -8,8 +8,8 @@ use core::future::{Future, poll_fn};
 use core::task::{Context, Poll};
 use helios_sync::{ByteReadWait, ByteReader, ByteWriteWait, ByteWriter, NotifyWaiter};
 use helios_unix::{
-    Epoll, EventFd, FifoReadWrite, FifoReader, FifoWriter, PidFd, PseudoDeviceKind, PtyMaster,
-    PtySlave, SignalFd, SignalSet, TimerFd,
+    Epoll, EventFd, FifoReadWrite, FifoReader, FifoWriter, InotifyWatcher, PidFd, PseudoDeviceKind,
+    PtyMaster, PtySlave, SignalFd, SignalSet, TimerFd,
 };
 
 // Linux UAPI `include/uapi/asm-generic/poll.h` and `eventpoll.h`.
@@ -58,6 +58,9 @@ impl Wait {
             FileDescriptor::Event(event) => Some(Self::Event(event.clone(), event.wait_state())),
             FileDescriptor::Timer(timer) => Some(Self::Timer(timer.clone(), timer.wait_state())),
             FileDescriptor::PidFd(pidfd) => Some(Self::PidFd(pidfd.clone(), pidfd.wait_state())),
+            FileDescriptor::Inotify(watch) => {
+                Some(Self::Notify(watch.notify(), watch.wait_state()))
+            }
             FileDescriptor::PipeRead { reader, .. } if events & (POLLIN | POLLRDNORM) != 0 => {
                 if edge_triggered {
                     Some(Self::ReadChanged(reader.clone(), reader.wait_state()))
@@ -324,6 +327,13 @@ pub(super) fn ready_mask<R: Resources, O: Stdio + Clock + System + Drm<R>>(
             }
         }
         FileDescriptor::Socket(_) => 0,
+        FileDescriptor::Inotify(watch) => {
+            if watch.is_readable() {
+                POLLIN | POLLRDNORM
+            } else {
+                0
+            }
+        }
     }
 }
 

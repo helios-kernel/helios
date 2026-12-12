@@ -133,6 +133,7 @@ impl Resources for DummyRes {
     type File = ();
     type Network = NoNetwork;
     type Data = u64;
+    type Inotify = helios_unix::NoInotify;
 }
 
 struct DummyThread;

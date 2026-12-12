@@ -237,6 +237,7 @@ impl Resources for MockResources {
     type File = core::convert::Infallible;
     type Network = MockNet;
     type Data = u64;
+    type Inotify = helios_unix::NoInotify;
 }
 
 struct Platform {

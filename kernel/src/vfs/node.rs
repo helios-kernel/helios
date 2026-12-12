@@ -11,7 +11,7 @@ use alloc::string::String;
 
 use bitflags::bitflags;
 
-use crate::{ComponentFsNodeKind, MountHold, MountedOpenHandle, ObjectIdentity};
+use crate::{CloseWatchGuard, ComponentFsNodeKind, MountHold, MountedOpenHandle, ObjectIdentity};
 
 bitflags! {
     /// The rights a node handle was opened with, and the synchronisation it
@@ -78,4 +78,14 @@ pub struct FsDescriptor {
         expect(dead_code, reason = "only read when the linux feature is enabled")
     )]
     pub(crate) drm: DrmAttachment,
+    /// Optional RAII watch guard emitting `CLOSE_WRITE` / `CLOSE_NOWRITE` when
+    /// the last clone of this open descriptor drops.
+    #[cfg_attr(
+        not(feature = "linux"),
+        expect(
+            dead_code,
+            reason = "held for its drop effect when linux is disabled; also read for ACCESS events under linux"
+        )
+    )]
+    pub(crate) close_watch: Option<CloseWatchGuard>,
 }

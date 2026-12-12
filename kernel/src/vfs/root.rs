@@ -57,7 +57,7 @@ use helios_hal::fs::{
 
 use super::memory::{CopyUpContents, UpperView};
 use super::{
-    FileContents, MemoryFs, MemoryWrite, UnixAttributes, UnixFsError, UnixNodeMetadata,
+    FileContents, FsWatchHub, MemoryFs, MemoryWrite, UnixAttributes, UnixFsError, UnixNodeMetadata,
     XattrSetMode, read_all,
 };
 use crate::{BootFs, BootfsBytes};
@@ -299,6 +299,11 @@ impl<L: OverlayLower> RootFs<L> {
 
     pub fn lower(&self) -> &L {
         &self.lower
+    }
+
+    /// Filesystem watch hub shared with this overlay's writable upper layer.
+    pub fn watch_hub(&self) -> &FsWatchHub {
+        self.upper.watch_hub()
     }
 
     /// The Unix attributes of the object at `path`, from whichever layer
@@ -601,6 +606,11 @@ impl<L: OverlayLower> RootFs<L> {
                     &found.metadata,
                     None,
                 )?;
+                if let Ok(upper_meta) = self.upper.stat(prefix).await {
+                    self.upper
+                        .watch_hub()
+                        .rebind_node(found.metadata.id, upper_meta.id);
+                }
             }
         }
         Ok(())
@@ -696,7 +706,11 @@ impl<L: OverlayLower> RootFs<L> {
             &found.metadata,
             Some(payer),
         )?;
-        self.find(path).await
+        let upper_found = self.find(path).await?;
+        self.upper
+            .watch_hub()
+            .rebind_node(found.metadata.id, upper_found.metadata.id);
+        Ok(upper_found)
     }
 
     /// Checks that `path` names nothing and readies its directory in the
@@ -976,7 +990,7 @@ impl<L: OverlayLower> FileSystem for RootFs<L> {
         _payer: &crate::StoragePayer,
     ) -> FsResult<()> {
         alloc::boxed::Box::pin(async move {
-            let Some((parent, _)) = path.split_last() else {
+            let Some((parent, name)) = path.split_last() else {
                 return Err(FsError::NotPermitted);
             };
             let found = self.find(path).await?;
@@ -996,7 +1010,14 @@ impl<L: OverlayLower> FileSystem for RootFs<L> {
             if whiteout {
                 self.copy_up_directories(parent).await?;
             }
-            self.upper.remove(path, true, whiteout, now)
+            let removed_upper = self.upper.remove(path, true, whiteout, now)?;
+            if !removed_upper {
+                let parent_id = self.upper.stat(parent).await?.id;
+                self.upper
+                    .watch_hub()
+                    .notify_delete(parent_id, name, found.metadata.id, true, 0);
+            }
+            Ok(())
         })
         .await
     }
@@ -1008,7 +1029,7 @@ impl<L: OverlayLower> FileSystem for RootFs<L> {
         _payer: &crate::StoragePayer,
     ) -> FsResult<()> {
         alloc::boxed::Box::pin(async move {
-            let Some((parent, _)) = path.split_last() else {
+            let Some((parent, name)) = path.split_last() else {
                 return Err(FsError::IsDirectory);
             };
             let found = self.find(path).await?;
@@ -1019,7 +1040,14 @@ impl<L: OverlayLower> FileSystem for RootFs<L> {
             if whiteout {
                 self.copy_up_directories(parent).await?;
             }
-            self.upper.remove(path, false, whiteout, now)
+            let removed_upper = self.upper.remove(path, false, whiteout, now)?;
+            if !removed_upper {
+                let parent_id = self.upper.stat(parent).await?.id;
+                self.upper
+                    .watch_hub()
+                    .notify_delete(parent_id, name, found.metadata.id, false, 0);
+            }
+            Ok(())
         })
         .await
     }
@@ -1062,6 +1090,7 @@ impl<L: OverlayLower> FileSystem for RootFs<L> {
             {
                 return Err(FsError::CrossDevice);
             }
+            let mut lower_replaced: Option<(helios_hal::fs::NodeId, bool)> = None;
             if mode == RenameMode::NoReplace {
                 self.creatable(destination).await?;
             } else {
@@ -1086,6 +1115,12 @@ impl<L: OverlayLower> FileSystem for RootFs<L> {
                             }
                             _ => {}
                         }
+                        if dest_found.layer == Layer::Lower {
+                            lower_replaced = Some((
+                                dest_found.metadata.id,
+                                dest_found.metadata.kind == NodeKind::Directory,
+                            ));
+                        }
                         self.copy_up_directories(parent).await?;
                     }
                     Err(FsError::NoEntry) => {
@@ -1097,7 +1132,13 @@ impl<L: OverlayLower> FileSystem for RootFs<L> {
             let found = self.copy_up(source, false, payer).await?;
             let whiteout = self.lower_beneath(source, &found).await;
             self.upper
-                .rename_over(source, destination, mode, now, whiteout)
+                .rename_over(source, destination, mode, now, whiteout)?;
+            if let Some((replaced_id, replaced_is_dir)) = lower_replaced {
+                self.upper
+                    .watch_hub()
+                    .notify_node_deleted(replaced_id, replaced_is_dir, 0);
+            }
+            Ok(())
         })
         .await
     }

@@ -4525,6 +4525,7 @@ mod tests {
             mount: None,
             open: None,
             drm: crate::vfs::DrmAttachment::NONE,
+            close_watch: None,
         };
         let work = FsDescriptor {
             path: "/work".into(),
@@ -4534,6 +4535,7 @@ mod tests {
             mount: None,
             open: None,
             drm: crate::vfs::DrmAttachment::NONE,
+            close_watch: None,
         };
 
         assert_eq!(
@@ -4584,6 +4586,7 @@ mod tests {
             mount: None,
             open: None,
             drm: crate::vfs::DrmAttachment::NONE,
+            close_watch: None,
         }));
         let mut table: TestDescriptorTable = Preview1DescriptorTable::from_entries(vec![
             Some(Preview1DescriptorEntry::new(
@@ -4796,6 +4799,7 @@ mod tests {
                 mount: None,
                 open: None,
                 drm: crate::vfs::DrmAttachment::NONE,
+                close_watch: None,
             },
             7,
         );
@@ -4807,6 +4811,7 @@ mod tests {
             mount: None,
             open: None,
             drm: crate::vfs::DrmAttachment::NONE,
+            close_watch: None,
         });
         let stderr_open = OpenFile::new(FsDescriptor {
             path: "/err".into(),
@@ -4816,6 +4821,7 @@ mod tests {
             mount: None,
             open: None,
             drm: crate::vfs::DrmAttachment::NONE,
+            close_watch: None,
         });
 
         assert_eq!(table.close(0), p1::errno::SUCCESS);
@@ -4903,6 +4909,7 @@ mod tests {
                 mount: None,
                 open: None,
                 drm: crate::vfs::DrmAttachment::NONE,
+                close_watch: None,
             },
         };
         assert_eq!(
@@ -4938,6 +4945,7 @@ mod tests {
             mount: None,
             open: None,
             drm: crate::vfs::DrmAttachment::NONE,
+            close_watch: None,
         }));
         assert_eq!(
             table.insert_entry_at(0, Preview1DescriptorEntry::new(opened_dir, false)),
@@ -5191,6 +5199,7 @@ mod tests {
             mount: None,
             open: None,
             drm: crate::vfs::DrmAttachment::NONE,
+            close_watch: None,
         }));
         let mut table: TestDescriptorTable = Preview1DescriptorTable::from_entries(vec![
             Some(Preview1DescriptorEntry::new(
@@ -5230,6 +5239,7 @@ mod tests {
             mount: None,
             open: None,
             drm: crate::vfs::DrmAttachment::NONE,
+            close_watch: None,
         }));
         let entry = Preview1DescriptorEntry::new(file, false);
         entry.set_fdflags(P1_FDFLAG_NONBLOCK);
@@ -5326,6 +5336,7 @@ mod tests {
                 mount: None,
                 open: None,
                 drm: crate::vfs::DrmAttachment::NONE,
+                close_watch: None,
             },
         };
 
@@ -5493,6 +5504,7 @@ mod tests {
             mount: None,
             open: None,
             drm: crate::vfs::DrmAttachment::NONE,
+            close_watch: None,
         }));
         let retained = Preview1Descriptor::File(OpenFile::new(FsDescriptor {
             path: "/retained".into(),
@@ -5502,6 +5514,7 @@ mod tests {
             mount: None,
             open: None,
             drm: crate::vfs::DrmAttachment::NONE,
+            close_watch: None,
         }));
         let table: TestDescriptorTable = Preview1DescriptorTable::from_entries(vec![
             Some(Preview1DescriptorEntry::new(
@@ -5540,6 +5553,7 @@ mod tests {
                             mount: None,
                             open: None,
                             drm: crate::vfs::DrmAttachment::NONE,
+                            close_watch: None,
                         },
                     },
                     false,
@@ -5571,6 +5585,7 @@ mod tests {
                 mount: None,
                 open: None,
                 drm: crate::vfs::DrmAttachment::NONE,
+                close_watch: None,
             },
         };
         let mut authority = ProcessAuthority::empty();
@@ -5616,6 +5631,7 @@ mod tests {
                             mount: None,
                             open: None,
                             drm: crate::vfs::DrmAttachment::NONE,
+                            close_watch: None,
                         },
                     },
                     false,
@@ -5632,6 +5648,7 @@ mod tests {
                     mount: None,
                     open: None,
                     drm: crate::vfs::DrmAttachment::NONE,
+                    close_watch: None,
                 },
             }),
         };
@@ -5658,6 +5675,7 @@ mod tests {
                             mount: None,
                             open: None,
                             drm: crate::vfs::DrmAttachment::NONE,
+                            close_watch: None,
                         },
                     },
                     false,

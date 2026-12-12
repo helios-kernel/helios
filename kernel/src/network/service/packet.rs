@@ -441,6 +441,7 @@ mod tests {
             type File = core::convert::Infallible;
             type Network = crate::UnixNetwork<TestService>;
             type Data = u64;
+            type Inotify = helios_unix::NoInotify;
         }
 
         struct KernelTestPlatform {

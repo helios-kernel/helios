@@ -48,7 +48,9 @@ use helios_hal::fs_management::{
 use helios_hal::io::{IoError, IoResult};
 use triomphe::Arc;
 
-use super::{DeviceIdAllocator, UnixAttributes, UnixFsError, UnixNodeMetadata, XattrSetMode};
+use super::{
+    DeviceIdAllocator, FsWatchHub, UnixAttributes, UnixFsError, UnixNodeMetadata, XattrSetMode,
+};
 use crate::{
     BlockCacheError, BlockPages, CACHE_BLOCK_BYTES, CachedDisk, ProgressSignal, RootEntropyHandle,
 };
@@ -331,6 +333,7 @@ struct Inner<Device: BlockDevice<Buffer = BlockPages>> {
     serial: BlockSerial,
     writes: prepared::Leases,
     write_round: usize,
+    watch: FsWatchHub,
 }
 
 impl<Device: BlockDevice<Buffer = BlockPages>> Clone for BtrfsFs<Device> {
@@ -377,6 +380,7 @@ impl<Device: BlockDevice<Buffer = BlockPages>> BtrfsFs<Device> {
                 serial,
                 writes: Arc::new(spin::Mutex::new(BTreeMap::new())),
                 write_round: CACHE_BLOCK_BYTES,
+                watch: FsWatchHub::new(),
             }),
         })
     }
@@ -498,6 +502,7 @@ impl<Device: BlockDevice<Buffer = BlockPages>> BtrfsFs<Device> {
                     serial,
                     writes: Arc::new(spin::Mutex::new(BTreeMap::new())),
                     write_round: CACHE_BLOCK_BYTES.saturating_mul(concurrency.get()),
+                    watch: FsWatchHub::new(),
                 }),
             },
             service,
@@ -507,6 +512,32 @@ impl<Device: BlockDevice<Buffer = BlockPages>> BtrfsFs<Device> {
     /// Returns the registered block device serial for `devid`, if known.
     pub fn device_serial(&self, devid: u64) -> Option<BlockSerial> {
         self.inner.block_serials.lock().get(&devid).copied()
+    }
+
+    /// Filesystem watch hub for this btrfs mount.
+    pub fn watch_hub(&self) -> &FsWatchHub {
+        &self.inner.watch
+    }
+
+    pub(super) fn node_id_for(&self, tree: u64, number: u64) -> Option<NodeId> {
+        self.inner
+            .devices
+            .lock()
+            .get(&tree)
+            .map(|(device, _)| NodeId::new(*device, number))
+    }
+
+    pub(super) async fn lookup_node_id(&self, path: FsPath<'_>) -> Option<(NodeId, NodeKind, u64)> {
+        let inode = self.inode(&self.snapshot(), path).await.ok()?;
+        let id = self.node_id_for(inode.tree(), inode.number())?;
+        let kind = node_kind(inode.kind()).ok()?;
+        Some((id, kind, u64::from(inode.metadata().nlink)))
+    }
+
+    pub(super) async fn lookup_parent_id(&self, path: FsPath<'_>) -> Option<(NodeId, String)> {
+        let (parent, name) = path.split_last()?;
+        let (parent_id, _, _) = self.lookup_node_id(parent).await?;
+        Some((parent_id, String::from(name)))
     }
 
     /// The commit policy of a writable mount; `None` for a read-only one.
@@ -830,6 +861,13 @@ impl<Device: BlockDevice<Buffer = BlockPages> + 'static> BtrfsFs<Device> {
         now: u64,
     ) -> FsResult<Opened<BtrfsOpenHandle>> {
         if let Some(writer) = &self.inner.writer {
+            let watch = self.inner.watch.has_watches();
+            let existed_before =
+                if watch && flags.intersects(OpenFlags::CREATE | OpenFlags::TRUNCATE) {
+                    self.lookup_node_id(path).await.is_some()
+                } else {
+                    true
+                };
             return match writer
                 .execute(
                     path.as_str(),
@@ -843,6 +881,19 @@ impl<Device: BlockDevice<Buffer = BlockPages> + 'static> BtrfsFs<Device> {
             {
                 Response::Opened { handle, metadata } => {
                     let metadata = self.inode_metadata(handle.tree(), handle.number(), metadata)?;
+                    if watch {
+                        let parent = self.lookup_parent_id(path).await;
+                        if !existed_before
+                            && flags.contains(OpenFlags::CREATE)
+                            && let Some((pid, ref name)) = parent
+                        {
+                            self.inner.watch.notify_create(pid, name, false);
+                        }
+                        if existed_before && flags.contains(OpenFlags::TRUNCATE) {
+                            let p = parent.as_ref().map(|(pid, n)| (*pid, n.as_str()));
+                            self.inner.watch.notify_modify(p, metadata.id);
+                        }
+                    }
                     Ok(Opened { metadata, handle })
                 }
                 Response::Done | Response::Written(_) => {
@@ -1020,7 +1071,15 @@ impl<Device: BlockDevice<Buffer = BlockPages> + 'static> FileSystem for BtrfsFs<
         now: u64,
         _payer: &crate::StoragePayer,
     ) -> FsResult<()> {
-        self.mutate(path, now, Operation::Truncate { size }).await
+        self.mutate(path, now, Operation::Truncate { size }).await?;
+        if self.inner.watch.has_watches()
+            && let Some((node_id, _, _)) = self.lookup_node_id(path).await
+        {
+            let parent = self.lookup_parent_id(path).await;
+            let p = parent.as_ref().map(|(pid, n)| (*pid, n.as_str()));
+            self.inner.watch.notify_modify(p, node_id);
+        }
+        Ok(())
     }
     async fn set_size_handle(
         &self,
@@ -1030,7 +1089,13 @@ impl<Device: BlockDevice<Buffer = BlockPages> + 'static> FileSystem for BtrfsFs<
         _payer: &crate::StoragePayer,
     ) -> FsResult<()> {
         self.mutate_handle(handle, now, Operation::Truncate { size })
-            .await
+            .await?;
+        if self.inner.watch.has_watches()
+            && let Some(node_id) = self.node_id_for(handle.tree(), handle.number())
+        {
+            self.inner.watch.notify_modify(None, node_id);
+        }
+        Ok(())
     }
     async fn set_times(
         &self,
@@ -1041,7 +1106,18 @@ impl<Device: BlockDevice<Buffer = BlockPages> + 'static> FileSystem for BtrfsFs<
         _payer: &crate::StoragePayer,
     ) -> FsResult<()> {
         self.mutate(path, now, Operation::Times { access, modified })
-            .await
+            .await?;
+        if (access.is_some() || modified.is_some())
+            && self.inner.watch.has_watches()
+            && let Some((node_id, kind, _)) = self.lookup_node_id(path).await
+        {
+            let parent = self.lookup_parent_id(path).await;
+            let p = parent.as_ref().map(|(pid, n)| (*pid, n.as_str()));
+            self.inner
+                .watch
+                .notify_attrib(p, node_id, kind == NodeKind::Directory);
+        }
+        Ok(())
     }
     async fn set_times_handle(
         &self,
@@ -1052,7 +1128,18 @@ impl<Device: BlockDevice<Buffer = BlockPages> + 'static> FileSystem for BtrfsFs<
         _payer: &crate::StoragePayer,
     ) -> FsResult<()> {
         self.mutate_handle(handle, now, Operation::Times { access, modified })
-            .await
+            .await?;
+        if (access.is_some() || modified.is_some())
+            && self.inner.watch.has_watches()
+            && let Some(node_id) = self.node_id_for(handle.tree(), handle.number())
+        {
+            let is_dir = self
+                .inode_by_id(&self.snapshot(), handle.tree(), handle.number())
+                .await
+                .is_ok_and(|inode| inode.kind() == FileKind::Directory);
+            self.inner.watch.notify_attrib(None, node_id, is_dir);
+        }
+        Ok(())
     }
     async fn create_directory(
         &self,
@@ -1061,7 +1148,13 @@ impl<Device: BlockDevice<Buffer = BlockPages> + 'static> FileSystem for BtrfsFs<
         _payer: &crate::StoragePayer,
     ) -> FsResult<()> {
         self.mutate(path, now, Operation::CreateDirectory { attributes: None })
-            .await
+            .await?;
+        if self.inner.watch.has_watches()
+            && let Some((pid, name)) = self.lookup_parent_id(path).await
+        {
+            self.inner.watch.notify_create(pid, &name, true);
+        }
+        Ok(())
     }
     async fn remove_directory(
         &self,
@@ -1069,8 +1162,25 @@ impl<Device: BlockDevice<Buffer = BlockPages> + 'static> FileSystem for BtrfsFs<
         now: u64,
         _payer: &crate::StoragePayer,
     ) -> FsResult<()> {
+        let pre = if self.inner.watch.has_watches() {
+            let target = self.lookup_node_id(path).await;
+            let parent = self.lookup_parent_id(path).await;
+            target.zip(parent)
+        } else {
+            None
+        };
         self.mutate(path, now, Operation::Remove { directory: true })
-            .await
+            .await?;
+        if let Some(((target_id, _, nlink), (parent_id, name))) = pre {
+            self.inner.watch.notify_delete(
+                parent_id,
+                &name,
+                target_id,
+                true,
+                nlink.saturating_sub(1),
+            );
+        }
+        Ok(())
     }
     async fn unlink(
         &self,
@@ -1078,8 +1188,25 @@ impl<Device: BlockDevice<Buffer = BlockPages> + 'static> FileSystem for BtrfsFs<
         now: u64,
         _payer: &crate::StoragePayer,
     ) -> FsResult<()> {
+        let pre = if self.inner.watch.has_watches() {
+            let target = self.lookup_node_id(path).await;
+            let parent = self.lookup_parent_id(path).await;
+            target.zip(parent)
+        } else {
+            None
+        };
         self.mutate(path, now, Operation::Remove { directory: false })
-            .await
+            .await?;
+        if let Some(((target_id, _, nlink), (parent_id, name))) = pre {
+            self.inner.watch.notify_delete(
+                parent_id,
+                &name,
+                target_id,
+                false,
+                nlink.saturating_sub(1),
+            );
+        }
+        Ok(())
     }
     async fn rename(
         &self,
@@ -1089,6 +1216,15 @@ impl<Device: BlockDevice<Buffer = BlockPages> + 'static> FileSystem for BtrfsFs<
         now: u64,
         _payer: &crate::StoragePayer,
     ) -> FsResult<()> {
+        let pre = if self.inner.watch.has_watches() && source != destination {
+            let src = self.lookup_node_id(source).await;
+            let src_parent = self.lookup_parent_id(source).await;
+            let dst_parent = self.lookup_parent_id(destination).await;
+            let dst = self.lookup_node_id(destination).await;
+            Some((src, src_parent, dst_parent, dst))
+        } else {
+            None
+        };
         self.mutate(
             source,
             now,
@@ -1097,7 +1233,47 @@ impl<Device: BlockDevice<Buffer = BlockPages> + 'static> FileSystem for BtrfsFs<
                 mode,
             },
         )
-        .await
+        .await?;
+        if let Some((Some((src_id, src_kind, _)), Some((op, on)), Some((np, nn)), dst)) = pre {
+            if mode == RenameMode::Exchange {
+                if let Some((dst_id, dst_kind, _)) = dst
+                    && src_id != dst_id
+                {
+                    self.inner.watch.notify_rename(
+                        op,
+                        &on,
+                        np,
+                        &nn,
+                        src_id,
+                        src_kind == NodeKind::Directory,
+                        None,
+                    );
+                    self.inner.watch.notify_rename(
+                        np,
+                        &nn,
+                        op,
+                        &on,
+                        dst_id,
+                        dst_kind == NodeKind::Directory,
+                        None,
+                    );
+                }
+            } else if dst.map(|(id, _, _)| id) != Some(src_id) {
+                let replaced = dst.map(|(id, kind, nlink)| {
+                    (id, kind == NodeKind::Directory, nlink.saturating_sub(1))
+                });
+                self.inner.watch.notify_rename(
+                    op,
+                    &on,
+                    np,
+                    &nn,
+                    src_id,
+                    src_kind == NodeKind::Directory,
+                    replaced,
+                );
+            }
+        }
+        Ok(())
     }
     async fn link(
         &self,
@@ -1113,7 +1289,16 @@ impl<Device: BlockDevice<Buffer = BlockPages> + 'static> FileSystem for BtrfsFs<
                 destination: String::from(destination.as_str()),
             },
         )
-        .await
+        .await?;
+        if self.inner.watch.has_watches() {
+            if let Some((pid, name)) = self.lookup_parent_id(destination).await {
+                self.inner.watch.notify_create(pid, &name, false);
+            }
+            if let Some((node_id, _, _)) = self.lookup_node_id(source).await {
+                self.inner.watch.notify_attrib(None, node_id, false);
+            }
+        }
+        Ok(())
     }
     async fn link_handle(
         &self,
@@ -1129,7 +1314,16 @@ impl<Device: BlockDevice<Buffer = BlockPages> + 'static> FileSystem for BtrfsFs<
                 destination: String::from(destination.as_str()),
             },
         )
-        .await
+        .await?;
+        if self.inner.watch.has_watches() {
+            if let Some((pid, name)) = self.lookup_parent_id(destination).await {
+                self.inner.watch.notify_create(pid, &name, false);
+            }
+            if let Some(node_id) = self.node_id_for(handle.tree(), handle.number()) {
+                self.inner.watch.notify_attrib(None, node_id, false);
+            }
+        }
+        Ok(())
     }
     async fn symlink(
         &self,
@@ -1146,7 +1340,13 @@ impl<Device: BlockDevice<Buffer = BlockPages> + 'static> FileSystem for BtrfsFs<
                 attributes: None,
             },
         )
-        .await
+        .await?;
+        if self.inner.watch.has_watches()
+            && let Some((pid, name)) = self.lookup_parent_id(path).await
+        {
+            self.inner.watch.notify_create(pid, &name, false);
+        }
+        Ok(())
     }
     async fn sync(&self, path: FsPath<'_>) -> FsResult<()> {
         if self.inner.writer.is_some() {
@@ -1318,6 +1518,13 @@ impl<Device: BlockDevice<Buffer = BlockPages> + 'static> BtrfsFs<Device> {
         now: u64,
     ) -> Result<Opened<BtrfsOpenHandle>, UnixFsError> {
         if let Some(writer) = &self.inner.writer {
+            let watch = self.inner.watch.has_watches();
+            let existed_before =
+                if watch && flags.intersects(OpenFlags::CREATE | OpenFlags::TRUNCATE) {
+                    self.lookup_node_id(path).await.is_some()
+                } else {
+                    true
+                };
             return match writer
                 .execute_unix(
                     path.as_str(),
@@ -1331,6 +1538,19 @@ impl<Device: BlockDevice<Buffer = BlockPages> + 'static> BtrfsFs<Device> {
             {
                 Response::Opened { handle, metadata } => {
                     let metadata = self.inode_metadata(handle.tree(), handle.number(), metadata)?;
+                    if watch {
+                        let parent = self.lookup_parent_id(path).await;
+                        if !existed_before
+                            && flags.contains(OpenFlags::CREATE)
+                            && let Some((pid, ref name)) = parent
+                        {
+                            self.inner.watch.notify_create(pid, name, false);
+                        }
+                        if existed_before && flags.contains(OpenFlags::TRUNCATE) {
+                            let p = parent.as_ref().map(|(pid, n)| (*pid, n.as_str()));
+                            self.inner.watch.notify_modify(p, metadata.id);
+                        }
+                    }
                     Ok(Opened { metadata, handle })
                 }
                 Response::Done | Response::Written(_) => {
@@ -1356,7 +1576,13 @@ impl<Device: BlockDevice<Buffer = BlockPages> + 'static> BtrfsFs<Device> {
                 attributes: Some(attributes),
             },
         )
-        .await
+        .await?;
+        if self.inner.watch.has_watches()
+            && let Some((pid, name)) = self.lookup_parent_id(path).await
+        {
+            self.inner.watch.notify_create(pid, &name, true);
+        }
+        Ok(())
     }
 
     pub async fn symlink_unix(
@@ -1374,7 +1600,13 @@ impl<Device: BlockDevice<Buffer = BlockPages> + 'static> BtrfsFs<Device> {
                 attributes: Some(attributes),
             },
         )
-        .await
+        .await?;
+        if self.inner.watch.has_watches()
+            && let Some((pid, name)) = self.lookup_parent_id(path).await
+        {
+            self.inner.watch.notify_create(pid, &name, false);
+        }
+        Ok(())
     }
 
     pub async fn create_special(
@@ -1392,7 +1624,13 @@ impl<Device: BlockDevice<Buffer = BlockPages> + 'static> BtrfsFs<Device> {
                 attributes,
             },
         )
-        .await
+        .await?;
+        if self.inner.watch.has_watches()
+            && let Some((pid, name)) = self.lookup_parent_id(path).await
+        {
+            self.inner.watch.notify_create(pid, &name, false);
+        }
+        Ok(())
     }
 
     pub async fn set_permissions(
@@ -1402,7 +1640,17 @@ impl<Device: BlockDevice<Buffer = BlockPages> + 'static> BtrfsFs<Device> {
         now: u64,
     ) -> Result<(), UnixFsError> {
         self.mutate_unix(path, now, Operation::SetPermissions { permissions })
-            .await
+            .await?;
+        if self.inner.watch.has_watches()
+            && let Some((node_id, kind, _)) = self.lookup_node_id(path).await
+        {
+            let parent = self.lookup_parent_id(path).await;
+            let p = parent.as_ref().map(|(pid, n)| (*pid, n.as_str()));
+            self.inner
+                .watch
+                .notify_attrib(p, node_id, kind == NodeKind::Directory);
+        }
+        Ok(())
     }
 
     pub async fn set_permissions_handle(
@@ -1412,7 +1660,17 @@ impl<Device: BlockDevice<Buffer = BlockPages> + 'static> BtrfsFs<Device> {
         now: u64,
     ) -> Result<(), UnixFsError> {
         self.mutate_handle_unix(handle, now, Operation::SetPermissions { permissions })
-            .await
+            .await?;
+        if self.inner.watch.has_watches()
+            && let Some(node_id) = self.node_id_for(handle.tree(), handle.number())
+        {
+            let is_dir = self
+                .inode_by_id(&self.snapshot(), handle.tree(), handle.number())
+                .await
+                .is_ok_and(|inode| inode.kind() == FileKind::Directory);
+            self.inner.watch.notify_attrib(None, node_id, is_dir);
+        }
+        Ok(())
     }
 
     pub async fn set_owner(
@@ -1423,7 +1681,17 @@ impl<Device: BlockDevice<Buffer = BlockPages> + 'static> BtrfsFs<Device> {
         now: u64,
     ) -> Result<(), UnixFsError> {
         self.mutate_unix(path, now, Operation::SetOwner { uid, gid })
-            .await
+            .await?;
+        if self.inner.watch.has_watches()
+            && let Some((node_id, kind, _)) = self.lookup_node_id(path).await
+        {
+            let parent = self.lookup_parent_id(path).await;
+            let p = parent.as_ref().map(|(pid, n)| (*pid, n.as_str()));
+            self.inner
+                .watch
+                .notify_attrib(p, node_id, kind == NodeKind::Directory);
+        }
+        Ok(())
     }
 
     pub async fn set_owner_handle(
@@ -1434,7 +1702,17 @@ impl<Device: BlockDevice<Buffer = BlockPages> + 'static> BtrfsFs<Device> {
         now: u64,
     ) -> Result<(), UnixFsError> {
         self.mutate_handle_unix(handle, now, Operation::SetOwner { uid, gid })
-            .await
+            .await?;
+        if self.inner.watch.has_watches()
+            && let Some(node_id) = self.node_id_for(handle.tree(), handle.number())
+        {
+            let is_dir = self
+                .inode_by_id(&self.snapshot(), handle.tree(), handle.number())
+                .await
+                .is_ok_and(|inode| inode.kind() == FileKind::Directory);
+            self.inner.watch.notify_attrib(None, node_id, is_dir);
+        }
+        Ok(())
     }
 
     pub async fn set_xattr(
@@ -1459,7 +1737,17 @@ impl<Device: BlockDevice<Buffer = BlockPages> + 'static> BtrfsFs<Device> {
                 mode,
             },
         )
-        .await
+        .await?;
+        if self.inner.watch.has_watches()
+            && let Some((node_id, kind, _)) = self.lookup_node_id(path).await
+        {
+            let parent = self.lookup_parent_id(path).await;
+            let p = parent.as_ref().map(|(pid, n)| (*pid, n.as_str()));
+            self.inner
+                .watch
+                .notify_attrib(p, node_id, kind == NodeKind::Directory);
+        }
+        Ok(())
     }
 
     pub async fn set_xattr_handle(
@@ -1484,7 +1772,17 @@ impl<Device: BlockDevice<Buffer = BlockPages> + 'static> BtrfsFs<Device> {
                 mode,
             },
         )
-        .await
+        .await?;
+        if self.inner.watch.has_watches()
+            && let Some(node_id) = self.node_id_for(handle.tree(), handle.number())
+        {
+            let is_dir = self
+                .inode_by_id(&self.snapshot(), handle.tree(), handle.number())
+                .await
+                .is_ok_and(|inode| inode.kind() == FileKind::Directory);
+            self.inner.watch.notify_attrib(None, node_id, is_dir);
+        }
+        Ok(())
     }
 
     pub async fn remove_xattr(
@@ -1500,7 +1798,17 @@ impl<Device: BlockDevice<Buffer = BlockPages> + 'static> BtrfsFs<Device> {
                 name: String::from(name),
             },
         )
-        .await
+        .await?;
+        if self.inner.watch.has_watches()
+            && let Some((node_id, kind, _)) = self.lookup_node_id(path).await
+        {
+            let parent = self.lookup_parent_id(path).await;
+            let p = parent.as_ref().map(|(pid, n)| (*pid, n.as_str()));
+            self.inner
+                .watch
+                .notify_attrib(p, node_id, kind == NodeKind::Directory);
+        }
+        Ok(())
     }
 
     pub async fn remove_xattr_handle(
@@ -1516,7 +1824,17 @@ impl<Device: BlockDevice<Buffer = BlockPages> + 'static> BtrfsFs<Device> {
                 name: String::from(name),
             },
         )
-        .await
+        .await?;
+        if self.inner.watch.has_watches()
+            && let Some(node_id) = self.node_id_for(handle.tree(), handle.number())
+        {
+            let is_dir = self
+                .inode_by_id(&self.snapshot(), handle.tree(), handle.number())
+                .await
+                .is_ok_and(|inode| inode.kind() == FileKind::Directory);
+            self.inner.watch.notify_attrib(None, node_id, is_dir);
+        }
+        Ok(())
     }
 
     async fn manage(

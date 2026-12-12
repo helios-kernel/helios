@@ -54,6 +54,7 @@ mod storage;
 #[cfg(feature = "linux")]
 mod sys;
 mod unix;
+mod watch;
 
 use btrfs::WritableMount;
 pub use btrfs::{
@@ -91,6 +92,11 @@ pub use sys::SysFs;
 pub use unix::{
     MountFlags, MountGrant, MountSharing, SharedOwner, UnixAttributes, UnixFsError,
     UnixNodeMetadata,
+};
+pub use watch::{
+    CloseWatchGuard, DEFAULT_MAX_INSTANCES, DEFAULT_MAX_QUEUED_EVENTS, DEFAULT_MAX_WATCHES,
+    FsEvent, FsEventMask, FsWatchHub, FsWatchService, FsWatcher, WatchError, WatchHandle, WatchId,
+    WatchLimits, WatchOptions,
 };
 
 use alloc::borrow::{Cow, ToOwned};
@@ -2716,9 +2722,30 @@ impl<S: Storage> MountedFs<S> {
         }
     }
 
-    /// Ends the filesystem as it leaves the mount table: a writable btrfs
-    /// mount commits and lets its device go first.
+    /// Filesystem watch hub owned by this mounted filesystem.
+    pub fn watch_hub(&self) -> &FsWatchHub {
+        match self {
+            Self::Root(fs) => fs.watch_hub(),
+            Self::Overlay(fs) => fs.watch_hub(),
+            Self::Boot(fs) => fs.watch_hub(),
+            Self::Memory(fs) => fs.watch_hub(),
+            Self::Host(fs) => fs.watch_hub(),
+            Self::Erofs(fs) => fs.watch_hub(),
+            Self::Btrfs(fs) => fs.watch_hub(),
+            #[cfg(feature = "linux")]
+            Self::Dev(fs) => fs.watch_hub(),
+            #[cfg(feature = "linux")]
+            Self::Proc(fs) => fs.watch_hub(),
+            #[cfg(feature = "linux")]
+            Self::Sys(fs) => fs.watch_hub(),
+        }
+    }
+
+    /// Ends the filesystem as it leaves the mount table: tears down active
+    /// watches with `UNMOUNT`/`IGNORED`, and a writable btrfs mount commits
+    /// and lets its device go first.
     async fn unmount(&self) {
+        self.watch_hub().notify_unmount();
         if let Self::Btrfs(btrfs) = self {
             btrfs.unmount().await;
         }

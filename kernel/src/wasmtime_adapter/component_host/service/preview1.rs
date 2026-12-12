@@ -880,6 +880,7 @@ where
                 mount: None,
                 open: None,
                 drm: crate::vfs::DrmAttachment::NONE,
+                close_watch: None,
             },
         })
     }
@@ -2636,7 +2637,8 @@ where
             | Preview1Descriptor::Timer(_)
             | Preview1Descriptor::Signal(_)
             | Preview1Descriptor::PidFd(_)
-            | Preview1Descriptor::Epoll(_) => 2,
+            | Preview1Descriptor::Epoll(_)
+            | Preview1Descriptor::Inotify(_) => 2,
             Preview1Descriptor::Preopen { .. } => 3,
             Preview1Descriptor::File(file) => p1_filetype(file.node().kind),
             Preview1Descriptor::NullDevice
@@ -6145,6 +6147,7 @@ mod tests {
             mount: None,
             open: None,
             drm: crate::vfs::DrmAttachment::NONE,
+            close_watch: None,
         }))
     }
 
@@ -6170,6 +6173,7 @@ mod tests {
             mount: None,
             open: None,
             drm: crate::vfs::DrmAttachment::NONE,
+            close_watch: None,
         };
         let payer = crate::StoragePayer::for_test();
         let file = block_on(wasi_fs::open_at(
@@ -6230,6 +6234,7 @@ mod tests {
             mount: None,
             open: None,
             drm: crate::vfs::DrmAttachment::NONE,
+            close_watch: None,
         };
         let broad_rdonly = P1_RIGHT_FD_READ
             | P1_RIGHT_FD_READDIR
@@ -6273,6 +6278,7 @@ mod tests {
             mount: None,
             open: None,
             drm: crate::vfs::DrmAttachment::NONE,
+            close_watch: None,
         };
         let payer = crate::StoragePayer::for_test();
         block_on(wasi_fs::open_at(
@@ -6306,6 +6312,7 @@ mod tests {
             mount: None,
             open: None,
             drm: crate::vfs::DrmAttachment::NONE,
+            close_watch: None,
         };
         let mut table =
             Preview1DescriptorTable::<crate::test_support::TestNetworkService>::from_entries(
@@ -6450,6 +6457,7 @@ mod tests {
             mount: None,
             open: None,
             drm: crate::vfs::DrmAttachment::NONE,
+            close_watch: None,
         };
 
         let reader = base(P1_RIGHT_FD_READDIR);
@@ -7999,6 +8007,7 @@ mod tests {
             mount: None,
             open: None,
             drm: crate::vfs::DrmAttachment::NONE,
+            close_watch: None,
         };
         let payer = crate::StoragePayer::for_test();
         block_on(wasi_fs::create_directory_at(
@@ -8276,6 +8285,7 @@ mod open_file_offset_tests {
             mount: None,
             open: None,
             drm: crate::vfs::DrmAttachment::NONE,
+            close_watch: None,
         };
         let payer = crate::StoragePayer::for_test();
         let opened = block_on(wasi_fs::open_at(

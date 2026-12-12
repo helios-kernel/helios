@@ -10,11 +10,12 @@
 //! allowing writes to other inodes and snapshot reads to proceed concurrently.
 
 use alloc::collections::BTreeMap;
+use alloc::string::String;
 use alloc::sync::Arc as MutexArc;
 use bytes::BytesMut;
 use helios_btrfs::FileKind;
 use helios_hal::fs::{
-    BlockDevice, FilledWrite, FsError, FsPath, FsResult, Landed, OpenFlags, PreparedWrite,
+    BlockDevice, FilledWrite, FsError, FsPath, FsResult, Landed, NodeId, OpenFlags, PreparedWrite,
     WritePosition, WriteProgress,
 };
 use triomphe::Arc;
@@ -47,6 +48,7 @@ impl Drop for Lease {
 pub struct BtrfsWrite<Device: BlockDevice<Buffer = BlockPages>> {
     fs: BtrfsFs<Device>,
     handle: BtrfsOpenHandle,
+    parent_hint: Option<(NodeId, String)>,
     position: WritePosition,
     start: Option<u64>,
     completed: usize,
@@ -56,7 +58,7 @@ pub struct BtrfsWrite<Device: BlockDevice<Buffer = BlockPages>> {
     _lease: Lease,
 }
 
-pub(super) async fn prepare<Device: BlockDevice<Buffer = BlockPages>>(
+pub(super) async fn prepare<Device: BlockDevice<Buffer = BlockPages> + 'static>(
     fs: &BtrfsFs<Device>,
     path: FsPath<'_>,
     position: WritePosition,
@@ -82,7 +84,12 @@ pub(super) async fn prepare<Device: BlockDevice<Buffer = BlockPages>>(
         FileKind::Directory => return Err(FsError::IsDirectory),
         _ => return Err(FsError::Invalid),
     }
-    stage(fs, handle, position, len, now)
+    let parent_hint = if fs.inner.watch.has_watches() {
+        fs.lookup_parent_id(path).await
+    } else {
+        None
+    };
+    stage(fs, handle, parent_hint, position, len, now)
 }
 
 pub(super) async fn prepare_handle<Device: BlockDevice<Buffer = BlockPages>>(
@@ -104,12 +111,13 @@ pub(super) async fn prepare_handle<Device: BlockDevice<Buffer = BlockPages>>(
         FileKind::Directory => return Err(FsError::IsDirectory),
         _ => return Err(FsError::Invalid),
     }
-    stage(fs, handle.clone(), position, len, now)
+    stage(fs, handle.clone(), None, position, len, now)
 }
 
 fn stage<Device: BlockDevice<Buffer = BlockPages>>(
     fs: &BtrfsFs<Device>,
     handle: BtrfsOpenHandle,
+    parent_hint: Option<(NodeId, String)>,
     position: WritePosition,
     len: usize,
     now: u64,
@@ -131,6 +139,7 @@ fn stage<Device: BlockDevice<Buffer = BlockPages>>(
     Ok(BtrfsWrite {
         fs: fs.clone(),
         handle,
+        parent_hint,
         position,
         start: None,
         completed: 0,
@@ -198,6 +207,14 @@ impl<Device: BlockDevice<Buffer = BlockPages>> FilledWrite for BtrfsFilled<Devic
             // next round whole; the rounds before it are stored.
             Err(FsError::NoSpace) if this.completed > 0 => {
                 let offset = this.start.expect("a round landed before this one");
+                if this.fs.inner.watch.has_watches()
+                    && let Some(node_id) = this
+                        .fs
+                        .node_id_for(this.handle.tree(), this.handle.number())
+                {
+                    let parent = this.parent_hint.as_ref().map(|(pid, n)| (*pid, n.as_str()));
+                    this.fs.inner.watch.notify_modify(parent, node_id);
+                }
                 return Ok(WriteProgress::Done(Landed {
                     offset,
                     len: this.completed,
@@ -213,11 +230,30 @@ impl<Device: BlockDevice<Buffer = BlockPages>> FilledWrite for BtrfsFilled<Devic
         if landed.len < length {
             return match this.completed {
                 0 => Err(FsError::NoSpace),
-                len => Ok(WriteProgress::Done(Landed { offset: start, len })),
+                len => {
+                    if this.fs.inner.watch.has_watches()
+                        && let Some(node_id) = this
+                            .fs
+                            .node_id_for(this.handle.tree(), this.handle.number())
+                    {
+                        let parent = this.parent_hint.as_ref().map(|(pid, n)| (*pid, n.as_str()));
+                        this.fs.inner.watch.notify_modify(parent, node_id);
+                    }
+                    Ok(WriteProgress::Done(Landed { offset: start, len }))
+                }
             };
         }
         this.remaining -= length;
         if this.remaining == 0 {
+            if this.completed > 0
+                && this.fs.inner.watch.has_watches()
+                && let Some(node_id) = this
+                    .fs
+                    .node_id_for(this.handle.tree(), this.handle.number())
+            {
+                let parent = this.parent_hint.as_ref().map(|(pid, n)| (*pid, n.as_str()));
+                this.fs.inner.watch.notify_modify(parent, node_id);
+            }
             return Ok(WriteProgress::Done(Landed {
                 offset: start,
                 len: this.completed,

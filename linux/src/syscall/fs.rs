@@ -116,6 +116,8 @@ pub enum FsOpError {
     ArgTooBig,
     #[error("no such device or address")]
     NoDevice,
+    #[error("too many open files or watcher instances")]
+    TooManyFiles,
 }
 
 /// Creation/replacement mode for `setxattr` (`include/uapi/linux/xattr.h`).
@@ -943,6 +945,28 @@ pub trait Filesystem<R: Resources> {
     /// opened, duplicated, or closed descriptors immediately.
     fn sync_process_fds(&self, _pid: u32) {}
 
+    /// Creates a new container-scoped `inotify` watcher instance (`inotify_init` / `inotify_init1`).
+    fn inotify_init(&mut self) -> Result<R::Inotify, FsOpError> {
+        Err(FsOpError::Fs(FsError::Unsupported))
+    }
+
+    /// Registers or updates a watch for `path` on `watcher` (`inotify_add_watch`).
+    fn inotify_add_watch(
+        &mut self,
+        _watcher: &R::Inotify,
+        _cwd: &str,
+        _path: &str,
+        _mask: u32,
+        _creds: &Credentials,
+    ) -> impl Future<Output = Result<i32, FsOpError>> + Send {
+        async { Err(FsOpError::Fs(FsError::Unsupported)) }
+    }
+
+    /// Removes watch descriptor `wd` from `watcher` (`inotify_rm_watch`).
+    fn inotify_rm_watch(&mut self, _watcher: &R::Inotify, _wd: i32) -> Result<(), FsOpError> {
+        Err(FsOpError::Fs(FsError::Unsupported))
+    }
+
     /// Synchronizes `pid`'s working directory in `/proc/<pid>/cwd` immediately
     /// after `chdir(2)` / `fchdir(2)` so cross-process inspection (`pwdx`)
     /// observes the new path without waiting for the target to touch `/proc`.
@@ -1037,6 +1061,7 @@ pub(super) fn fs_errno(error: FsOpError) -> u64 {
         FsOpError::Range => ERANGE,
         FsOpError::ArgTooBig => E2BIG,
         FsOpError::NoDevice => ENXIO,
+        FsOpError::TooManyFiles => 24, // EMFILE
         FsOpError::Fs(fs_err) => match fs_err {
             FsError::Access | FsError::NotPermitted => EACCES,
             FsError::Already => EALREADY,
@@ -1769,7 +1794,8 @@ fn synthetic_stat<R: Resources, T: tty::Tty>(entry: &Entry<R>, tty: &T) -> FileS
         | FileDescriptor::Timer(_)
         | FileDescriptor::Signal(_)
         | FileDescriptor::PidFd(_)
-        | FileDescriptor::Epoll(_) => (NodeKind::File, 0o600, 0, 0),
+        | FileDescriptor::Epoll(_)
+        | FileDescriptor::Inotify(_) => (NodeKind::File, 0o600, 0, 0),
         FileDescriptor::File(_) | FileDescriptor::Preopen { .. } => (NodeKind::File, 0o644, 0, 0),
         FileDescriptor::PseudoDevice(_)
         | FileDescriptor::FifoRead(_)

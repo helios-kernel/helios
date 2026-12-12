@@ -7,8 +7,8 @@ use core::task::Poll;
 use helios_sync::{TryRead, TryWrite, byte_channel};
 use helios_unix::{
     DescriptorTableError, Epoll, EventError, EventFd, FDFLAG_NONBLOCK, FDFLAG_PATH, FifoTryRead,
-    FifoTryWrite, Interest, InterestError, PseudoDeviceKind, PtyError, PtyTryRead, ReadinessEpoch,
-    ReadinessSample, Signal, SignalSet,
+    FifoTryWrite, InotifyReadError, InotifyWatcher, Interest, InterestError, PseudoDeviceKind,
+    PtyError, PtyTryRead, ReadinessEpoch, ReadinessSample, Signal, SignalSet,
 };
 
 const ENOSPC: u64 = 28;
@@ -157,6 +157,7 @@ pub(super) fn duplicate<R: Resources, F: fs::Filesystem<R>>(
                     }
                     FileDescriptor::PipeRead { .. }
                     | FileDescriptor::FifoRead(_)
+                    | FileDescriptor::Inotify(_)
                     | FileDescriptor::Stdin { .. } => fs::O_RDONLY,
                     FileDescriptor::PipeWrite { .. }
                     | FileDescriptor::FifoWrite(_)
@@ -682,6 +683,52 @@ pub(super) async fn read_resource<R: Resources, M: UserMemory, O: Stdio + Clock 
             SyscallOutcome::Return(total)
         }
         FileDescriptor::PidFd(_) => SyscallOutcome::Return(errno(EINVAL)),
+        FileDescriptor::Inotify(watch) => {
+            let count = args[2].min(MAX_RW_COUNT) as usize;
+            if count == 0 {
+                return SyscallOutcome::Return(0);
+            }
+            let notify = watch.notify();
+            let buf_len = loop {
+                let mut wait = watch.wait_state();
+                if let Some(first_len) = watch.next_event_len() {
+                    if count < first_len {
+                        return SyscallOutcome::Return(errno(EINVAL));
+                    }
+                    let available = watch.readable_bytes().max(first_len);
+                    break count.min(available).min(64 * 1024);
+                }
+                if nonblock {
+                    return SyscallOutcome::Return(errno(EAGAIN));
+                }
+                if matches!(
+                    signals
+                        .interruptible(poll_fn(|cx| notify.poll_notified(cx, &mut wait)))
+                        .await,
+                    WaitOutcome::Interrupted
+                ) {
+                    return SyscallOutcome::RestartSys;
+                }
+            };
+            // Validate user destination writability before consuming queued events.
+            if memory.check_writable(args[1], buf_len).await.is_err() {
+                return SyscallOutcome::Return(errno(EFAULT));
+            }
+            let mut scratch = alloc::vec![0u8; buf_len];
+            let written = match watch.try_read_events(&mut scratch) {
+                Ok(n) => n,
+                Err(InotifyReadError::BufferTooSmall) => {
+                    return SyscallOutcome::Return(errno(EINVAL));
+                }
+                Err(InotifyReadError::WouldBlock) => {
+                    return SyscallOutcome::Return(errno(EAGAIN));
+                }
+            };
+            if memory.write(args[1], &scratch[..written]).await.is_err() {
+                return SyscallOutcome::Return(errno(EFAULT));
+            }
+            SyscallOutcome::Return(written as u64)
+        }
         FileDescriptor::PipeRead { reader, .. } => {
             let limit = args[2].min(MAX_RW_COUNT) as usize;
             if memory.check_writable(args[1], limit).await.is_err() {

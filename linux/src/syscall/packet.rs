@@ -1,7 +1,7 @@
 //! Linux `AF_PACKET` (`SOCK_RAW` / `SOCK_DGRAM`) raw link-layer sockets.
 
 use alloc::vec::Vec;
-use helios_unix::{Socket, SocketKind, SocketNetwork};
+use helios_unix::{InotifyWatcher, Socket, SocketKind, SocketNetwork};
 
 use super::netlink::{ARPHRD_ETHER, ARPHRD_LOOPBACK, IFINDEX_ETH0, IFINDEX_LO};
 use super::socket::{
@@ -105,8 +105,15 @@ pub(crate) async fn write_sockaddr_ll<M: UserMemory>(
 }
 
 /// Handles `bind()` on an `AF_PACKET` socket.
-pub(crate) async fn bind<N: SocketNetwork, F: Clone, D: Clone, M: UserMemory, Net: Network<N>>(
-    sock: &Socket<N, F, D>,
+pub(crate) async fn bind<
+    N: SocketNetwork,
+    F: Clone,
+    D: Clone,
+    W: InotifyWatcher,
+    M: UserMemory,
+    Net: Network<N>,
+>(
+    sock: &Socket<N, F, D, W>,
     addr: u64,
     addrlen: u32,
     memory: &M,
@@ -137,10 +144,11 @@ pub(crate) async fn getsockname<
     N: SocketNetwork,
     F: Clone,
     D: Clone,
+    W: InotifyWatcher,
     M: UserMemory,
     Net: Network<N>,
 >(
-    sock: &Socket<N, F, D>,
+    sock: &Socket<N, F, D, W>,
     addr: u64,
     addrlen_ptr: u64,
     memory: &mut M,
@@ -179,8 +187,14 @@ pub(crate) async fn getsockname<
 
 /// Sends a raw Ethernet frame (`SOCK_RAW`) or L3 packet (`SOCK_DGRAM`, synthesizing
 /// the Ethernet header from `dest` and the interface MAC).
-pub(crate) async fn send<N: SocketNetwork, F: Clone, D: Clone, Net: Network<N>>(
-    sock: &Socket<N, F, D>,
+pub(crate) async fn send<
+    N: SocketNetwork,
+    F: Clone,
+    D: Clone,
+    W: InotifyWatcher,
+    Net: Network<N>,
+>(
+    sock: &Socket<N, F, D, W>,
     data: &[u8],
     dest: Option<SockaddrLl>,
     net: &Net,
@@ -239,8 +253,14 @@ pub(crate) async fn send<N: SocketNetwork, F: Clone, D: Clone, Net: Network<N>>(
 /// Receives one frame on an `AF_PACKET` socket.
 ///
 /// Returns `(payload_bytes, reported_len, sender_sockaddr_ll)`.
-pub(crate) async fn recv<N: SocketNetwork, F: Clone, D: Clone, Net: Network<N>>(
-    sock: &Socket<N, F, D>,
+pub(crate) async fn recv<
+    N: SocketNetwork,
+    F: Clone,
+    D: Clone,
+    W: InotifyWatcher,
+    Net: Network<N>,
+>(
+    sock: &Socket<N, F, D, W>,
     max_len: usize,
     flags: u32,
     timeout_nanos: u64,
@@ -313,8 +333,14 @@ pub(crate) async fn recv<N: SocketNetwork, F: Clone, D: Clone, Net: Network<N>>(
 }
 
 /// Non-destructive readiness of an `AF_PACKET` socket.
-pub(crate) async fn readiness<N: SocketNetwork, F: Clone, D: Clone, Net: Network<N>>(
-    sock: &Socket<N, F, D>,
+pub(crate) async fn readiness<
+    N: SocketNetwork,
+    F: Clone,
+    D: Clone,
+    W: InotifyWatcher,
+    Net: Network<N>,
+>(
+    sock: &Socket<N, F, D, W>,
     net: &Net,
 ) -> Result<SocketReady, u64> {
     let handle = sock.packet_state().ok_or(EINVAL)?.handle.id();

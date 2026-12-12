@@ -36,7 +36,9 @@ use helios_sync::{
 use spin::Mutex;
 use thiserror::Error;
 
-use crate::{FileDescriptor, OpenDescription, PassedDescriptor, ReadinessEpoch};
+use crate::{
+    FileDescriptor, InotifyWatcher, NoInotify, OpenDescription, PassedDescriptor, ReadinessEpoch,
+};
 
 /// Maximum number of file descriptors allowed in a single `SCM_RIGHTS`
 /// ancillary message (Linux `include/net/scm.h` `SCM_MAX_FD`).
@@ -488,18 +490,27 @@ pub struct UnixCredentials {
 /// Ancillary data attached to one `AF_UNIX` socket-pair send or receive
 /// (`SCM_RIGHTS` and/or `SCM_CREDENTIALS`).
 #[derive(Clone)]
-pub struct UnixAncillary<File: Clone, Net: SocketNetwork, Data: Clone> {
-    pub rights: Vec<PassedDescriptor<File, Net, Data>>,
+pub struct UnixAncillary<
+    File: Clone,
+    Net: SocketNetwork,
+    Data: Clone,
+    Watch: InotifyWatcher = NoInotify,
+> {
+    pub rights: Vec<PassedDescriptor<File, Net, Data, Watch>>,
     pub creds: Option<UnixCredentials>,
 }
 
-impl<File: Clone, Net: SocketNetwork, Data: Clone> Default for UnixAncillary<File, Net, Data> {
+impl<File: Clone, Net: SocketNetwork, Data: Clone, Watch: InotifyWatcher> Default
+    for UnixAncillary<File, Net, Data, Watch>
+{
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<File: Clone, Net: SocketNetwork, Data: Clone> UnixAncillary<File, Net, Data> {
+impl<File: Clone, Net: SocketNetwork, Data: Clone, Watch: InotifyWatcher>
+    UnixAncillary<File, Net, Data, Watch>
+{
     pub const fn new() -> Self {
         Self {
             rights: Vec::new(),
@@ -513,7 +524,8 @@ impl<File: Clone, Net: SocketNetwork, Data: Clone> UnixAncillary<File, Net, Data
 }
 
 /// Result of [`Socket::recv_pair_with_ancillary`].
-pub struct PairRecv<File: Clone, Net: SocketNetwork, Data: Clone> {
+pub struct PairRecv<File: Clone, Net: SocketNetwork, Data: Clone, Watch: InotifyWatcher = NoInotify>
+{
     /// Payload bytes copied into the caller's buffer (truncated to `max_bytes`).
     pub data: Bytes,
     /// Full original message length prior to truncation (for `MSG_TRUNC`).
@@ -525,10 +537,12 @@ pub struct PairRecv<File: Clone, Net: SocketNetwork, Data: Clone> {
     /// zero-length `Datagram` / `SeqPacket` message).
     pub eof: bool,
     /// Ancillary descriptors and/or credentials delivered with this read.
-    pub ancillary: UnixAncillary<File, Net, Data>,
+    pub ancillary: UnixAncillary<File, Net, Data, Watch>,
 }
 
-impl<File: Clone, Net: SocketNetwork, Data: Clone> PairRecv<File, Net, Data> {
+impl<File: Clone, Net: SocketNetwork, Data: Clone, Watch: InotifyWatcher>
+    PairRecv<File, Net, Data, Watch>
+{
     fn empty(eof: bool) -> Self {
         Self {
             data: Bytes::new(),
@@ -570,23 +584,25 @@ pub enum PairSendError {
 /// Tracks `SharedSocket::inflight_count` so unreachable Unix-socket-in-Unix-socket
 /// reference cycles are detected and broken deterministically on drop without
 /// any global mutable state.
-struct InflightSocket<Net: SocketNetwork, File: Clone, Data: Clone> {
-    inner: Option<Arc<SharedSocket<Net, File, Data>>>,
+struct InflightSocket<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher> {
+    inner: Option<Arc<SharedSocket<Net, File, Data, Watch>>>,
 }
 
-impl<Net: SocketNetwork, File: Clone, Data: Clone> InflightSocket<Net, File, Data> {
-    fn new(socket: Socket<Net, File, Data>) -> Self {
+impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher>
+    InflightSocket<Net, File, Data, Watch>
+{
+    fn new(socket: Socket<Net, File, Data, Watch>) -> Self {
         let inner = Arc::clone(&socket.0);
         inner.inflight_count.fetch_add(1, Ordering::AcqRel);
         drop(socket);
         Self { inner: Some(inner) }
     }
 
-    fn as_arc(&self) -> Option<&Arc<SharedSocket<Net, File, Data>>> {
+    fn as_arc(&self) -> Option<&Arc<SharedSocket<Net, File, Data, Watch>>> {
         self.inner.as_ref()
     }
 
-    fn clone_as_external(&self) -> Socket<Net, File, Data> {
+    fn clone_as_external(&self) -> Socket<Net, File, Data, Watch> {
         let inner = self
             .inner
             .as_ref()
@@ -594,7 +610,7 @@ impl<Net: SocketNetwork, File: Clone, Data: Clone> InflightSocket<Net, File, Dat
         Socket(Arc::clone(inner))
     }
 
-    fn into_external(mut self) -> Socket<Net, File, Data> {
+    fn into_external(mut self) -> Socket<Net, File, Data, Watch> {
         let inner = self
             .inner
             .take()
@@ -604,7 +620,7 @@ impl<Net: SocketNetwork, File: Clone, Data: Clone> InflightSocket<Net, File, Dat
         Socket(inner)
     }
 
-    fn disarm_take(&mut self) -> Option<Arc<SharedSocket<Net, File, Data>>> {
+    fn disarm_take(&mut self) -> Option<Arc<SharedSocket<Net, File, Data, Watch>>> {
         let inner = self.inner.take()?;
         let prev = inner.inflight_count.fetch_sub(1, Ordering::AcqRel);
         debug_assert!(prev > 0, "inflight socket count underflow");
@@ -612,7 +628,9 @@ impl<Net: SocketNetwork, File: Clone, Data: Clone> InflightSocket<Net, File, Dat
     }
 }
 
-impl<Net: SocketNetwork, File: Clone, Data: Clone> Drop for InflightSocket<Net, File, Data> {
+impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher> Drop
+    for InflightSocket<Net, File, Data, Watch>
+{
     fn drop(&mut self) {
         if let Some(inner) = self.inner.take() {
             let prev = inner.inflight_count.fetch_sub(1, Ordering::AcqRel);
@@ -627,18 +645,20 @@ impl<Net: SocketNetwork, File: Clone, Data: Clone> Drop for InflightSocket<Net, 
     }
 }
 
-enum InflightBody<File: Clone, Net: SocketNetwork, Data: Clone> {
-    Socket(InflightSocket<Net, File, Data>),
-    Other(FileDescriptor<File, Net, Data>),
+enum InflightBody<File: Clone, Net: SocketNetwork, Data: Clone, Watch: InotifyWatcher> {
+    Socket(InflightSocket<Net, File, Data, Watch>),
+    Other(FileDescriptor<File, Net, Data, Watch>),
 }
 
-struct InflightDescriptor<File: Clone, Net: SocketNetwork, Data: Clone> {
-    body: InflightBody<File, Net, Data>,
+struct InflightDescriptor<File: Clone, Net: SocketNetwork, Data: Clone, Watch: InotifyWatcher> {
+    body: InflightBody<File, Net, Data, Watch>,
     description: OpenDescription,
 }
 
-impl<File: Clone, Net: SocketNetwork, Data: Clone> InflightDescriptor<File, Net, Data> {
-    fn from_passed(passed: PassedDescriptor<File, Net, Data>) -> Self {
+impl<File: Clone, Net: SocketNetwork, Data: Clone, Watch: InotifyWatcher>
+    InflightDescriptor<File, Net, Data, Watch>
+{
+    fn from_passed(passed: PassedDescriptor<File, Net, Data, Watch>) -> Self {
         let body = match passed.descriptor {
             FileDescriptor::Socket(sock) => InflightBody::Socket(InflightSocket::new(sock)),
             other => InflightBody::Other(other),
@@ -649,7 +669,7 @@ impl<File: Clone, Net: SocketNetwork, Data: Clone> InflightDescriptor<File, Net,
         }
     }
 
-    fn clone_as_passed(&self) -> PassedDescriptor<File, Net, Data> {
+    fn clone_as_passed(&self) -> PassedDescriptor<File, Net, Data, Watch> {
         let descriptor = match &self.body {
             InflightBody::Socket(sock) => FileDescriptor::Socket(sock.clone_as_external()),
             InflightBody::Other(other) => other.clone(),
@@ -660,7 +680,7 @@ impl<File: Clone, Net: SocketNetwork, Data: Clone> InflightDescriptor<File, Net,
         }
     }
 
-    fn into_passed(self) -> PassedDescriptor<File, Net, Data> {
+    fn into_passed(self) -> PassedDescriptor<File, Net, Data, Watch> {
         let descriptor = match self.body {
             InflightBody::Socket(sock) => FileDescriptor::Socket(sock.into_external()),
             InflightBody::Other(other) => other,
@@ -671,7 +691,7 @@ impl<File: Clone, Net: SocketNetwork, Data: Clone> InflightDescriptor<File, Net,
         }
     }
 
-    fn socket_arc(&self) -> Option<&Arc<SharedSocket<Net, File, Data>>> {
+    fn socket_arc(&self) -> Option<&Arc<SharedSocket<Net, File, Data, Watch>>> {
         match &self.body {
             InflightBody::Socket(sock) => sock.as_arc(),
             InflightBody::Other(_) => None,
@@ -680,8 +700,8 @@ impl<File: Clone, Net: SocketNetwork, Data: Clone> InflightDescriptor<File, Net,
 
     fn disarm_into(
         mut self,
-        sockets: &mut Vec<Arc<SharedSocket<Net, File, Data>>>,
-        others: &mut Vec<FileDescriptor<File, Net, Data>>,
+        sockets: &mut Vec<Arc<SharedSocket<Net, File, Data, Watch>>>,
+        others: &mut Vec<FileDescriptor<File, Net, Data, Watch>>,
     ) {
         match &mut self.body {
             InflightBody::Socket(sock) => {
@@ -699,13 +719,15 @@ impl<File: Clone, Net: SocketNetwork, Data: Clone> InflightDescriptor<File, Net,
     }
 }
 
-struct InflightAncillary<File: Clone, Net: SocketNetwork, Data: Clone> {
-    rights: Vec<InflightDescriptor<File, Net, Data>>,
+struct InflightAncillary<File: Clone, Net: SocketNetwork, Data: Clone, Watch: InotifyWatcher> {
+    rights: Vec<InflightDescriptor<File, Net, Data, Watch>>,
     creds: Option<UnixCredentials>,
 }
 
-impl<File: Clone, Net: SocketNetwork, Data: Clone> InflightAncillary<File, Net, Data> {
-    fn from_passed(ancillary: UnixAncillary<File, Net, Data>) -> Self {
+impl<File: Clone, Net: SocketNetwork, Data: Clone, Watch: InotifyWatcher>
+    InflightAncillary<File, Net, Data, Watch>
+{
+    fn from_passed(ancillary: UnixAncillary<File, Net, Data, Watch>) -> Self {
         Self {
             rights: ancillary
                 .rights
@@ -716,7 +738,7 @@ impl<File: Clone, Net: SocketNetwork, Data: Clone> InflightAncillary<File, Net, 
         }
     }
 
-    fn clone_as_passed(&self) -> UnixAncillary<File, Net, Data> {
+    fn clone_as_passed(&self) -> UnixAncillary<File, Net, Data, Watch> {
         UnixAncillary {
             rights: self
                 .rights
@@ -727,7 +749,7 @@ impl<File: Clone, Net: SocketNetwork, Data: Clone> InflightAncillary<File, Net, 
         }
     }
 
-    fn into_passed(self) -> UnixAncillary<File, Net, Data> {
+    fn into_passed(self) -> UnixAncillary<File, Net, Data, Watch> {
         UnixAncillary {
             rights: self
                 .rights
@@ -740,8 +762,8 @@ impl<File: Clone, Net: SocketNetwork, Data: Clone> InflightAncillary<File, Net, 
 
     fn disarm_into(
         self,
-        sockets: &mut Vec<Arc<SharedSocket<Net, File, Data>>>,
-        others: &mut Vec<FileDescriptor<File, Net, Data>>,
+        sockets: &mut Vec<Arc<SharedSocket<Net, File, Data, Watch>>>,
+        others: &mut Vec<FileDescriptor<File, Net, Data, Watch>>,
     ) {
         for desc in self.rights {
             desc.disarm_into(sockets, others);
@@ -749,31 +771,33 @@ impl<File: Clone, Net: SocketNetwork, Data: Clone> InflightAncillary<File, Net, 
     }
 }
 
-struct PairRecord<File: Clone, Net: SocketNetwork, Data: Clone> {
+struct PairRecord<File: Clone, Net: SocketNetwork, Data: Clone, Watch: InotifyWatcher> {
     byte_len: usize,
-    ancillary: InflightAncillary<File, Net, Data>,
+    ancillary: InflightAncillary<File, Net, Data, Watch>,
 }
 
-struct StreamAncillaryMark<File: Clone, Net: SocketNetwork, Data: Clone> {
+struct StreamAncillaryMark<File: Clone, Net: SocketNetwork, Data: Clone, Watch: InotifyWatcher> {
     offset: u64,
     len: usize,
-    ancillary: InflightAncillary<File, Net, Data>,
+    ancillary: InflightAncillary<File, Net, Data, Watch>,
 }
 
-enum PairQueueKind<File: Clone, Net: SocketNetwork, Data: Clone> {
+enum PairQueueKind<File: Clone, Net: SocketNetwork, Data: Clone, Watch: InotifyWatcher> {
     /// Record-oriented queue for `SocketKind::Datagram` and `SocketKind::SeqPacket`.
-    Records(VecDeque<PairRecord<File, Net, Data>>),
+    Records(VecDeque<PairRecord<File, Net, Data, Watch>>),
     /// Byte-offset-aligned ancillary marks for `SocketKind::Stream`.
-    StreamMarks(VecDeque<StreamAncillaryMark<File, Net, Data>>),
+    StreamMarks(VecDeque<StreamAncillaryMark<File, Net, Data, Watch>>),
 }
 
-struct PairQueue<File: Clone, Net: SocketNetwork, Data: Clone> {
-    kind: PairQueueKind<File, Net, Data>,
+struct PairQueue<File: Clone, Net: SocketNetwork, Data: Clone, Watch: InotifyWatcher> {
+    kind: PairQueueKind<File, Net, Data, Watch>,
     inflight_fds: usize,
     generation: u64,
 }
 
-impl<File: Clone, Net: SocketNetwork, Data: Clone> PairQueue<File, Net, Data> {
+impl<File: Clone, Net: SocketNetwork, Data: Clone, Watch: InotifyWatcher>
+    PairQueue<File, Net, Data, Watch>
+{
     fn new(kind: SocketKind) -> Self {
         let queue_kind = if kind.is_packet_oriented() {
             PairQueueKind::Records(VecDeque::new())
@@ -806,7 +830,10 @@ impl<File: Clone, Net: SocketNetwork, Data: Clone> PairQueue<File, Net, Data> {
         }
     }
 
-    fn visit_inflight_sockets(&self, mut visit: impl FnMut(&Arc<SharedSocket<Net, File, Data>>)) {
+    fn visit_inflight_sockets(
+        &self,
+        mut visit: impl FnMut(&Arc<SharedSocket<Net, File, Data, Watch>>),
+    ) {
         match &self.kind {
             PairQueueKind::Records(records) => {
                 for rec in records {
@@ -831,8 +858,8 @@ impl<File: Clone, Net: SocketNetwork, Data: Clone> PairQueue<File, Net, Data> {
 
     fn drain_for_gc(
         &mut self,
-        sockets: &mut Vec<Arc<SharedSocket<Net, File, Data>>>,
-        others: &mut Vec<FileDescriptor<File, Net, Data>>,
+        sockets: &mut Vec<Arc<SharedSocket<Net, File, Data, Watch>>>,
+        others: &mut Vec<FileDescriptor<File, Net, Data, Watch>>,
     ) {
         self.inflight_fds = 0;
         self.generation = self.generation.wrapping_add(1);
@@ -874,17 +901,22 @@ impl StreamCarry {
 /// receive-queue graph without ever holding two queue locks simultaneously,
 /// re-verifies queue generations and strong counts against concurrent SMP
 /// activity, and drains provably unreachable queues iteratively.
-type SharedSocketArc<Net, File, Data> = Arc<SharedSocket<Net, File, Data>>;
+type SharedSocketArc<Net, File, Data, Watch> = Arc<SharedSocket<Net, File, Data, Watch>>;
 
-fn collect_unreachable_cycles<Net: SocketNetwork, File: Clone, Data: Clone>(
-    initial_root: SharedSocketArc<Net, File, Data>,
+fn collect_unreachable_cycles<
+    Net: SocketNetwork,
+    File: Clone,
+    Data: Clone,
+    Watch: InotifyWatcher,
+>(
+    initial_root: SharedSocketArc<Net, File, Data, Watch>,
     initial_dying_refs: usize,
 ) {
-    let mut worklist: VecDeque<(SharedSocketArc<Net, File, Data>, usize)> = VecDeque::new();
+    let mut worklist: VecDeque<(SharedSocketArc<Net, File, Data, Watch>, usize)> = VecDeque::new();
     worklist.push_back((initial_root, initial_dying_refs));
 
     while let Some((root, dying_root_refs)) = worklist.pop_front() {
-        let mut nodes: Vec<SharedSocketArc<Net, File, Data>> = Vec::new();
+        let mut nodes: Vec<SharedSocketArc<Net, File, Data, Watch>> = Vec::new();
         let mut edges: Vec<Vec<usize>> = Vec::new();
         let mut gens: Vec<u64> = Vec::new();
         let mut in_r: Vec<usize> = Vec::new();
@@ -896,7 +928,7 @@ fn collect_unreachable_cycles<Net: SocketNetwork, File: Clone, Data: Clone>(
 
         let mut scan = 0usize;
         while scan < nodes.len() {
-            let mut targets: Vec<Arc<SharedSocket<Net, File, Data>>> = Vec::new();
+            let mut targets: Vec<Arc<SharedSocket<Net, File, Data, Watch>>> = Vec::new();
             let gen_val = match &nodes[scan].body {
                 SocketBody::Pair { read_queue, .. } => {
                     let guard = read_queue.lock();
@@ -980,8 +1012,8 @@ fn collect_unreachable_cycles<Net: SocketNetwork, File: Clone, Data: Clone>(
             continue;
         }
 
-        let mut drained_sockets: Vec<Arc<SharedSocket<Net, File, Data>>> = Vec::new();
-        let mut drained_others: Vec<FileDescriptor<File, Net, Data>> = Vec::new();
+        let mut drained_sockets: Vec<Arc<SharedSocket<Net, File, Data, Watch>>> = Vec::new();
+        let mut drained_others: Vec<FileDescriptor<File, Net, Data, Watch>> = Vec::new();
         for &i in &dead_indices {
             if let SocketBody::Pair { read_queue, .. } = &nodes[i].body {
                 read_queue
@@ -1003,7 +1035,7 @@ fn collect_unreachable_cycles<Net: SocketNetwork, File: Clone, Data: Clone>(
     }
 }
 
-enum SocketBody<Net: SocketNetwork, File: Clone, Data: Clone> {
+enum SocketBody<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher> {
     Tcp(Mutex<TcpSocket<Net>>),
     Udp(Mutex<UdpSocket<Net>>),
     Pair {
@@ -1013,10 +1045,10 @@ enum SocketBody<Net: SocketNetwork, File: Clone, Data: Clone> {
         recv_lock: RawMutex,
         /// Per-direction receive queue strongly owned only by this end so
         /// sending one end over itself does not create a peer-queue cycle.
-        read_queue: Arc<Mutex<PairQueue<File, Net, Data>>>,
+        read_queue: Arc<Mutex<PairQueue<File, Net, Data, Watch>>>,
         /// Weak handle to the peer end's `read_queue`; upgrades fail with
         /// `PairSendError::Closed` once the peer end drops.
-        write_queue: Weak<Mutex<PairQueue<File, Net, Data>>>,
+        write_queue: Weak<Mutex<PairQueue<File, Net, Data, Watch>>>,
         local_passcred: Arc<AtomicBool>,
         peer_passcred: Arc<AtomicBool>,
         peer_credentials: UnixCredentials,
@@ -1036,7 +1068,7 @@ enum SocketBody<Net: SocketNetwork, File: Clone, Data: Clone> {
     },
 }
 
-struct SharedSocket<Net: SocketNetwork, File: Clone, Data: Clone> {
+struct SharedSocket<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher> {
     kind: SocketKind,
     protocol: Option<TransportProtocol>,
     nonblocking: AtomicBool,
@@ -1048,14 +1080,16 @@ struct SharedSocket<Net: SocketNetwork, File: Clone, Data: Clone> {
     /// Number of `InflightSocket` references currently holding this socket
     /// inside `AF_UNIX` receive queues.
     inflight_count: AtomicUsize,
-    body: SocketBody<Net, File, Data>,
+    body: SocketBody<Net, File, Data, Watch>,
 }
 
-impl<Net: SocketNetwork, File: Clone, Data: Clone> SharedSocket<Net, File, Data> {
+impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher>
+    SharedSocket<Net, File, Data, Watch>
+{
     fn new(
         kind: SocketKind,
         protocol: Option<TransportProtocol>,
-        body: SocketBody<Net, File, Data>,
+        body: SocketBody<Net, File, Data, Watch>,
     ) -> Arc<Self> {
         Arc::new(Self {
             kind,
@@ -1094,36 +1128,52 @@ impl<Net: SocketNetwork, File: Clone, Data: Clone> SharedSocket<Net, File, Data>
 ///   serialize concurrent socket-pair readers across duplicates (`try_lock` when
 ///   non-blocking, `lock().await` when blocking) and acquire spin locks only
 ///   synchronously before and after `.await`.
-pub struct Socket<Net: SocketNetwork, File: Clone = Infallible, Data: Clone = u64>(
-    Arc<SharedSocket<Net, File, Data>>,
-);
+pub struct Socket<
+    Net: SocketNetwork,
+    File: Clone = Infallible,
+    Data: Clone = u64,
+    Watch: InotifyWatcher = NoInotify,
+>(Arc<SharedSocket<Net, File, Data, Watch>>);
 
-// SAFETY: `Socket` owns an `Arc<SharedSocket<Net, File, Data>>`. Every field
-// of `SharedSocket` is `Send + Sync` when `Net: SocketNetwork`,
-// `File: Clone + Send + Sync`, and `Data: Clone + Send + Sync`: all mutable
-// state is synchronized behind `spin::Mutex`, `helios_sync::RawMutex`, or
-// atomics, and every handle type on `SocketNetwork` is `Send + Sync + 'static`.
-// Providing explicit `Send`/`Sync` impls breaks the coinductive auto-trait
-// cycle between `Socket` and `FileDescriptor::Socket` in `SCM_RIGHTS` queues.
-unsafe impl<Net: SocketNetwork, File: Clone + Send + Sync, Data: Clone + Send + Sync> Send
-    for Socket<Net, File, Data>
+// SAFETY: `Socket` owns an `Arc<SharedSocket<Net, File, Data, Watch>>`. Every
+// field of `SharedSocket` is `Send + Sync` when `Net: SocketNetwork`,
+// `File: Clone + Send + Sync`, `Data: Clone + Send + Sync`, and
+// `Watch: InotifyWatcher`: all mutable state is synchronized behind
+// `spin::Mutex`, `helios_sync::RawMutex`, or atomics, and every handle type on
+// `SocketNetwork` and `InotifyWatcher` is `Send + Sync + 'static`. Providing
+// explicit `Send`/`Sync` impls breaks the coinductive auto-trait cycle between
+// `Socket` and `FileDescriptor::Socket` in `SCM_RIGHTS` queues.
+unsafe impl<
+    Net: SocketNetwork,
+    File: Clone + Send + Sync,
+    Data: Clone + Send + Sync,
+    Watch: InotifyWatcher,
+> Send for Socket<Net, File, Data, Watch>
 {
 }
 
 // SAFETY: See the `Send` impl above; shared references to `Socket` only access
 // immutable metadata, atomics, or synchronized interior state.
-unsafe impl<Net: SocketNetwork, File: Clone + Send + Sync, Data: Clone + Send + Sync> Sync
-    for Socket<Net, File, Data>
+unsafe impl<
+    Net: SocketNetwork,
+    File: Clone + Send + Sync,
+    Data: Clone + Send + Sync,
+    Watch: InotifyWatcher,
+> Sync for Socket<Net, File, Data, Watch>
 {
 }
 
-impl<Net: SocketNetwork, File: Clone, Data: Clone> Clone for Socket<Net, File, Data> {
+impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher> Clone
+    for Socket<Net, File, Data, Watch>
+{
     fn clone(&self) -> Self {
         Self(Arc::clone(&self.0))
     }
 }
 
-impl<Net: SocketNetwork, File: Clone, Data: Clone> Drop for Socket<Net, File, Data> {
+impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher> Drop
+    for Socket<Net, File, Data, Watch>
+{
     fn drop(&mut self) {
         let inflight = self.0.inflight_count.load(Ordering::Acquire);
         if inflight > 0 && Arc::strong_count(&self.0).saturating_sub(1) == inflight {
@@ -1227,7 +1277,9 @@ fn take_or_peek_carry(carry: &mut StreamCarry, max_bytes: usize, peek: bool) -> 
     }
 }
 
-impl<Net: SocketNetwork, File: Clone, Data: Clone> Socket<Net, File, Data> {
+impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher>
+    Socket<Net, File, Data, Watch>
+{
     /// A TCP socket with no endpoint yet.
     pub fn tcp(family: SocketFamily) -> Self {
         Self::from_tcp(TcpSocket::Unconnected {
@@ -1317,8 +1369,8 @@ impl<Net: SocketNetwork, File: Clone, Data: Clone> Socket<Net, File, Data> {
         let right_passcred = Arc::new(AtomicBool::new(false));
         let end = |reader,
                    writer,
-                   read_queue: Arc<Mutex<PairQueue<File, Net, Data>>>,
-                   write_queue: Weak<Mutex<PairQueue<File, Net, Data>>>,
+                   read_queue: Arc<Mutex<PairQueue<File, Net, Data, Watch>>>,
+                   write_queue: Weak<Mutex<PairQueue<File, Net, Data, Watch>>>,
                    local_passcred: Arc<AtomicBool>,
                    peer_passcred: Arc<AtomicBool>| {
             Self(SharedSocket::new(
@@ -1788,7 +1840,7 @@ impl<Net: SocketNetwork, File: Clone, Data: Clone> Socket<Net, File, Data> {
     pub async fn send_pair_with_ancillary(
         &self,
         data: Vec<u8>,
-        ancillary: UnixAncillary<File, Net, Data>,
+        ancillary: UnixAncillary<File, Net, Data, Watch>,
         nonblocking: bool,
     ) -> Result<usize, PairSendError> {
         let SocketBody::Pair {
@@ -1966,7 +2018,7 @@ impl<Net: SocketNetwork, File: Clone, Data: Clone> Socket<Net, File, Data> {
         max_bytes: usize,
         nonblocking: bool,
         peek: bool,
-    ) -> Result<PairRecv<File, Net, Data>, PairRecvError> {
+    ) -> Result<PairRecv<File, Net, Data, Watch>, PairRecvError> {
         let SocketBody::Pair {
             reader,
             carry,

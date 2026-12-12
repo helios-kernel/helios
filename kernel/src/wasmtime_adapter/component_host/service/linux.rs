@@ -235,7 +235,8 @@ pub(super) fn map_fs_op_error_to_program(error: syscall::FsOpError) -> ProgramEx
         syscall::FsOpError::NoDevice
         | syscall::FsOpError::NoData
         | syscall::FsOpError::Range
-        | syscall::FsOpError::ArgTooBig => FsError::Io,
+        | syscall::FsOpError::ArgTooBig
+        | syscall::FsOpError::TooManyFiles => FsError::Io,
     };
     ProgramExecError::from_source_read_error(fs_err)
 }
@@ -380,12 +381,26 @@ pub(super) struct LinuxResources<Net, VsockImpl = crate::NoVsock>(
     core::marker::PhantomData<fn() -> (Net, VsockImpl)>,
 );
 
+fn watch_error_to_fs_op(error: crate::WatchError) -> syscall::FsOpError {
+    match error {
+        crate::WatchError::InvalidMask | crate::WatchError::InvalidWatch => FsError::Invalid.into(),
+        crate::WatchError::TooManyInstances => syscall::FsOpError::TooManyFiles,
+        crate::WatchError::TooManyWatches => FsError::NoSpace.into(),
+        crate::WatchError::WatchExists => FsError::Exists.into(),
+        crate::WatchError::NotDirectory => FsError::NotDirectory.into(),
+        crate::WatchError::PermissionDenied => FsError::Access.into(),
+        crate::WatchError::NotFound => FsError::NoEntry.into(),
+        crate::WatchError::Fs(fs) => fs.into(),
+    }
+}
+
 impl<Net: ComponentHostNetwork, VsockImpl: crate::ComponentVsockService> Resources
     for LinuxResources<Net, VsockImpl>
 {
     type File = FsDescriptor;
     type Network = crate::UnixNetwork<Net, VsockImpl>;
     type Data = EpollUserData;
+    type Inotify = crate::FsWatcher;
 }
 
 /// A Linux interest's 64-bit `epoll_data` rides in the WASIX record's
@@ -2033,6 +2048,7 @@ fn snapshot_process_fds<Net: ComponentHostNetwork, VsockImpl: crate::ComponentVs
             helios_unix::FileDescriptor::Signal(_) => String::from("anon_inode:[signalfd]"),
             helios_unix::FileDescriptor::PidFd(_) => String::from("anon_inode:[pidfd]"),
             helios_unix::FileDescriptor::Epoll(_) => String::from("anon_inode:[eventpoll]"),
+            helios_unix::FileDescriptor::Inotify(_) => String::from("anon_inode:inotify"),
         };
         let pos = match &entry.descriptor {
             helios_unix::FileDescriptor::File(open) => {
@@ -2382,6 +2398,7 @@ fn synthetic_etc_open<StorageImpl: crate::Storage>(
         mount: None,
         open: None,
         drm: crate::vfs::DrmAttachment::NONE,
+        close_watch: None,
     })
 }
 
@@ -2720,6 +2737,7 @@ where
                     mount: mount_hold,
                     open: None,
                     drm: crate::vfs::DrmAttachment::NONE,
+                    close_watch: None,
                 };
                 Ok(Some(OpenOutcome::Descriptor(
                     helios_unix::FileDescriptor::File(helios_unix::OpenFile::new(desc)),
@@ -2814,6 +2832,7 @@ where
                         mount: None,
                         open: None,
                         drm: crate::vfs::DrmAttachment::NONE,
+                        close_watch: None,
                     };
                     Ok(Some(OpenOutcome::Descriptor(
                         helios_unix::FileDescriptor::File(helios_unix::OpenFile::with_memfd_hold(
@@ -3038,6 +3057,36 @@ where
         if info.metadata.kind == NodeKind::Directory {
             flags |= FsDescriptorFlags::MUTATE_DIRECTORY;
         }
+        let close_watch = if request.path_only {
+            None
+        } else if let Ok(resolved) = self.shared.container.filesystem().resolve(&container_path) {
+            let is_dir = info.metadata.kind == NodeKind::Directory;
+            let hub = resolved.fs().watch_hub().clone();
+            let parent = if let Some((parent_path, name)) = resolved.fs_path().split_last() {
+                resolved
+                    .fs()
+                    .stat(parent_path)
+                    .await
+                    .ok()
+                    .map(|md| (md.id, String::from(name)))
+            } else {
+                None
+            };
+            hub.notify_open(
+                parent.as_ref().map(|(id, n)| (*id, n.as_str())),
+                info.metadata.id,
+                is_dir,
+            );
+            Some(crate::CloseWatchGuard::new(
+                hub,
+                parent,
+                info.metadata.id,
+                is_dir,
+                request.write,
+            ))
+        } else {
+            None
+        };
         Ok(FsDescriptor {
             path: container_path,
             kind: node_kind_to_component(info.metadata.kind),
@@ -3046,6 +3095,7 @@ where
             mount: mount_hold,
             open: None,
             drm: crate::vfs::DrmAttachment::NONE,
+            close_watch,
         })
     }
 
@@ -3190,6 +3240,11 @@ where
         {
             Ok(bytes) => {
                 if !bytes.is_empty()
+                    && let Some(guard) = file.close_watch.as_ref()
+                {
+                    guard.notify_access();
+                }
+                if !bytes.is_empty()
                     && let Some(id) = file.identity
                     && self
                         .shared
@@ -3306,6 +3361,9 @@ where
             .filesystem()
             .list_with_inodes(&file.path)
             .await?;
+        if let Some(guard) = file.close_watch.as_ref() {
+            guard.notify_access();
+        }
         let out = entries
             .into_iter()
             .map(|entry| DirListEntry {
@@ -3856,6 +3914,7 @@ where
             mount: None,
             open: None,
             drm: crate::vfs::DrmAttachment::NONE,
+            close_watch: None,
         };
         Ok((desc, handle))
     }
@@ -3893,6 +3952,7 @@ where
             mount: None,
             open: None,
             drm: crate::vfs::DrmAttachment::NONE,
+            close_watch: None,
         };
         Ok(Some((desc, handle)))
     }
@@ -3975,6 +4035,55 @@ where
                 .proc_registry()
                 .update_process(pid, |rec| rec.fds = snapshot);
         }
+    }
+
+    fn inotify_init(&mut self) -> Result<crate::FsWatcher, syscall::FsOpError> {
+        self.shared
+            .container
+            .fs_watch()
+            .create_watcher()
+            .map_err(watch_error_to_fs_op)
+    }
+
+    async fn inotify_add_watch(
+        &mut self,
+        watcher: &crate::FsWatcher,
+        cwd: &str,
+        path: &str,
+        mask: u32,
+        creds: &syscall::Credentials,
+    ) -> Result<i32, syscall::FsOpError> {
+        let options = crate::WatchOptions {
+            only_dir: mask & syscall::IN_ONLYDIR != 0,
+            dont_follow: mask & syscall::IN_DONT_FOLLOW != 0,
+            excl_unlink: mask & syscall::IN_EXCL_UNLINK != 0,
+            mask_add: mask & syscall::IN_MASK_ADD != 0,
+            mask_create: mask & syscall::IN_MASK_CREATE != 0,
+            oneshot: mask & syscall::IN_ONESHOT != 0,
+        };
+        let event_mask =
+            crate::FsEventMask::from_bits_truncate(mask) & crate::FsEventMask::ALL_EVENTS;
+        let (hub, node_id, is_dir) = self
+            .shared
+            .container
+            .filesystem()
+            .resolve_for_watch(cwd, path, !options.dont_follow, creds, Some(self.caller()))
+            .await?;
+        let handle = watcher
+            .add_watch_linux(&hub, node_id, is_dir, event_mask, options)
+            .map_err(watch_error_to_fs_op)?;
+        Ok(handle.watch_descriptor())
+    }
+
+    fn inotify_rm_watch(
+        &mut self,
+        watcher: &crate::FsWatcher,
+        wd: i32,
+    ) -> Result<(), syscall::FsOpError> {
+        let Some(id) = crate::WatchId::new(wd) else {
+            return Err(FsError::Invalid.into());
+        };
+        watcher.remove_watch(id).map_err(watch_error_to_fs_op)
     }
 
     fn sync_process_cwd(&self, pid: u32, cwd: &str) {
@@ -4125,6 +4234,7 @@ fn drm_fs_descriptor(path: &str, drm: crate::drm::DrmFd, flags: FsDescriptorFlag
         mount: None,
         open: None,
         drm: crate::vfs::DrmAttachment::some(drm),
+        close_watch: None,
     }
 }
 
@@ -5958,9 +6068,10 @@ fn map_fs_op_error_to_exec(error: syscall::FsOpError) -> ExecError {
     match error {
         syscall::FsOpError::Fs(error) => map_fs_error_to_exec(error),
         syscall::FsOpError::PermissionDenied | syscall::FsOpError::NoDevice => ExecError::Access,
-        syscall::FsOpError::NoData | syscall::FsOpError::Range | syscall::FsOpError::ArgTooBig => {
-            ExecError::Io
-        }
+        syscall::FsOpError::NoData
+        | syscall::FsOpError::Range
+        | syscall::FsOpError::ArgTooBig
+        | syscall::FsOpError::TooManyFiles => ExecError::Io,
     }
 }
 
@@ -9561,6 +9672,7 @@ mod tests {
             type File = TestFile;
             type Network = helios_unix::NoNetwork;
             type Data = u64;
+            type Inotify = helios_unix::NoInotify;
         }
         struct TestThread;
         impl Thread<TestRes> for TestThread {
@@ -10153,6 +10265,7 @@ mod tests {
             type File = SharedTestFile;
             type Network = helios_unix::NoNetwork;
             type Data = u64;
+            type Inotify = helios_unix::NoInotify;
         }
         struct SharedTestThread;
         impl Thread<SharedTestRes> for SharedTestThread {
@@ -11166,5 +11279,31 @@ mod tests {
         assert_eq!(target_for(tfd), Some("anon_inode:[timerfd]"));
         assert_eq!(target_for(sfd), Some("anon_inode:[signalfd]"));
         assert_eq!(target_for(pfd), Some("anon_inode:[pidfd]"));
+    }
+
+    #[test]
+    fn proc_fd_snapshot_labels_inotify_as_anon_inode_inotify() {
+        let service = crate::FsWatchService::default();
+        let watcher = service.create_watcher().expect("watcher");
+        let mut table = helios_unix::DescriptorSlots::<
+            helios_unix::FileDescriptorEntry<
+                FsDescriptor,
+                crate::UnixNetwork<crate::test_support::TestNetworkService, crate::NoVsock>,
+                EpollUserData,
+                crate::FsWatcher,
+            >,
+        >::new();
+        let fd = table
+            .insert_entry(helios_unix::FileDescriptorEntry::new(
+                helios_unix::FileDescriptor::Inotify(watcher),
+                true,
+            ))
+            .expect("insert inotify fd");
+        let snapshot = snapshot_process_fds(&table);
+        let entry = snapshot
+            .iter()
+            .find(|entry| entry.fd == fd as i32)
+            .expect("inotify fd in /proc snapshot");
+        assert_eq!(entry.target, "anon_inode:inotify");
     }
 }

@@ -1,6 +1,7 @@
 use crate::{
-    DescriptorSlots, Epoll, EventFd, FifoReadWrite, FifoReader, FifoWriter, OpenFile, PidFd,
-    PseudoDevice, PtyMaster, PtySlave, ReadinessEpoch, SignalFd, Socket, SocketNetwork, TimerFd,
+    DescriptorSlots, Epoll, EventFd, FifoReadWrite, FifoReader, FifoWriter, InotifyWatcher,
+    NoInotify, OpenFile, PidFd, PseudoDevice, PtyMaster, PtySlave, ReadinessEpoch, SignalFd,
+    Socket, SocketNetwork, TimerFd,
 };
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
@@ -84,9 +85,9 @@ impl OpenDescriptionToken {
     }
 
     /// True when `entry` refers to this exact open file description.
-    pub fn matches<File: Clone, Net: SocketNetwork, Data: Clone>(
+    pub fn matches<File: Clone, Net: SocketNetwork, Data: Clone, Watch: InotifyWatcher>(
         &self,
-        entry: &FileDescriptorEntry<File, Net, Data>,
+        entry: &FileDescriptorEntry<File, Net, Data, Watch>,
     ) -> bool {
         core::ptr::eq(self.0.as_ptr(), Arc::as_ptr(&entry.description.0))
     }
@@ -116,8 +117,13 @@ impl core::fmt::Debug for OpenDescriptionToken {
 /// the sender's per-slot `close_on_exec` flag so the receiver applies its own
 /// `MSG_CMSG_CLOEXEC` setting without altering access rights or mount bounds.
 #[derive(Clone)]
-pub struct PassedDescriptor<File: Clone, Net: SocketNetwork, Data: Clone> {
-    pub descriptor: FileDescriptor<File, Net, Data>,
+pub struct PassedDescriptor<
+    File: Clone,
+    Net: SocketNetwork,
+    Data: Clone,
+    Watch: InotifyWatcher = NoInotify,
+> {
+    pub descriptor: FileDescriptor<File, Net, Data, Watch>,
     pub description: OpenDescription,
 }
 
@@ -131,8 +137,13 @@ pub struct PassedDescriptor<File: Clone, Net: SocketNetwork, Data: Clone> {
 /// [`Socket`] that holds its state, options, endpoint and socket-pair carry
 /// buffer; only `close_on_exec` belongs to the slot.
 #[derive(Clone)]
-pub struct FileDescriptorEntry<File: Clone, Net: SocketNetwork, Data: Clone> {
-    pub descriptor: FileDescriptor<File, Net, Data>,
+pub struct FileDescriptorEntry<
+    File: Clone,
+    Net: SocketNetwork,
+    Data: Clone,
+    Watch: InotifyWatcher = NoInotify,
+> {
+    pub descriptor: FileDescriptor<File, Net, Data, Watch>,
     pub close_on_exec: bool,
     description: OpenDescription,
 }
@@ -194,7 +205,12 @@ impl Default for PipeInode {
 }
 
 #[derive(Clone)]
-pub enum FileDescriptor<File: Clone, Net: SocketNetwork, Data: Clone> {
+pub enum FileDescriptor<
+    File: Clone,
+    Net: SocketNetwork,
+    Data: Clone,
+    Watch: InotifyWatcher = NoInotify,
+> {
     Stdin {
         carry: Bytes,
     },
@@ -224,11 +240,14 @@ pub enum FileDescriptor<File: Clone, Net: SocketNetwork, Data: Clone> {
     PseudoDevice(PseudoDevice),
     PtyMaster(PtyMaster),
     PtySlave(PtySlave),
-    Socket(Socket<Net, File, Data>),
+    Socket(Socket<Net, File, Data, Watch>),
     Epoll(Epoll<Data>),
+    Inotify(Watch),
 }
 
-impl<File: Clone, Net: SocketNetwork, Data: Clone> FileDescriptor<File, Net, Data> {
+impl<File: Clone, Net: SocketNetwork, Data: Clone, Watch: InotifyWatcher>
+    FileDescriptor<File, Net, Data, Watch>
+{
     /// Monotonic per-direction readiness counters sampled before probing a
     /// descriptor's readiness mask for edge-triggered (`EPOLLET`) tracking.
     pub fn readiness_epoch(&self) -> ReadinessEpoch {
@@ -251,6 +270,7 @@ impl<File: Clone, Net: SocketNetwork, Data: Clone> FileDescriptor<File, Net, Dat
             Self::PtyMaster(master) => master.readiness_epoch(),
             Self::PtySlave(slave) => slave.readiness_epoch(),
             Self::Socket(socket) => socket.readiness_epoch(),
+            Self::Inotify(watch) => watch.readiness_epoch(),
             Self::Stdin { .. }
             | Self::Stdout
             | Self::Stderr
@@ -263,9 +283,11 @@ impl<File: Clone, Net: SocketNetwork, Data: Clone> FileDescriptor<File, Net, Dat
     }
 }
 
-impl<File: Clone, Net: SocketNetwork, Data: Clone> FileDescriptorEntry<File, Net, Data> {
+impl<File: Clone, Net: SocketNetwork, Data: Clone, Watch: InotifyWatcher>
+    FileDescriptorEntry<File, Net, Data, Watch>
+{
     /// A slot for a new open description, with no status flags set.
-    pub fn new(descriptor: FileDescriptor<File, Net, Data>, close_on_exec: bool) -> Self {
+    pub fn new(descriptor: FileDescriptor<File, Net, Data, Watch>, close_on_exec: bool) -> Self {
         Self {
             descriptor,
             close_on_exec,
@@ -296,7 +318,7 @@ impl<File: Clone, Net: SocketNetwork, Data: Clone> FileDescriptorEntry<File, Net
     }
     /// Clones this entry's open file description for `AF_UNIX` `SCM_RIGHTS`
     /// transfer, omitting the sender's per-slot `close_on_exec` flag.
-    pub fn to_passed(&self) -> PassedDescriptor<File, Net, Data> {
+    pub fn to_passed(&self) -> PassedDescriptor<File, Net, Data, Watch> {
         PassedDescriptor {
             descriptor: self.descriptor.clone(),
             description: self.description.clone(),
@@ -304,7 +326,10 @@ impl<File: Clone, Net: SocketNetwork, Data: Clone> FileDescriptorEntry<File, Net
     }
     /// Materializes a received `SCM_RIGHTS` open file description into a new
     /// descriptor slot with `close_on_exec` set according to `MSG_CMSG_CLOEXEC`.
-    pub fn from_passed(passed: PassedDescriptor<File, Net, Data>, close_on_exec: bool) -> Self {
+    pub fn from_passed(
+        passed: PassedDescriptor<File, Net, Data, Watch>,
+        close_on_exec: bool,
+    ) -> Self {
         Self {
             descriptor: passed.descriptor,
             close_on_exec,
@@ -313,8 +338,12 @@ impl<File: Clone, Net: SocketNetwork, Data: Clone> FileDescriptorEntry<File, Net
     }
 }
 
-impl<File: Clone, Net: SocketNetwork, Data: Clone>
-    DescriptorSlots<FileDescriptorEntry<File, Net, Data>>
+/// A live `(fd, entry)` pair resolved from an [`OpenDescriptionToken`].
+pub type ResolvedDescriptor<'a, File, Net, Data, Watch = NoInotify> =
+    (i32, &'a FileDescriptorEntry<File, Net, Data, Watch>);
+
+impl<File: Clone, Net: SocketNetwork, Data: Clone, Watch: InotifyWatcher>
+    DescriptorSlots<FileDescriptorEntry<File, Net, Data, Watch>>
 {
     /// Resolves a registered `(fd, description)` pair to its live descriptor
     /// slot. Checks `fd` in O(1) first; if `fd` was closed or reused while a
@@ -324,7 +353,7 @@ impl<File: Clone, Net: SocketNetwork, Data: Clone>
         &self,
         fd: i32,
         description: &OpenDescriptionToken,
-    ) -> Option<(i32, &FileDescriptorEntry<File, Net, Data>)> {
+    ) -> Option<ResolvedDescriptor<'_, File, Net, Data, Watch>> {
         if !description.is_alive() {
             return None;
         }

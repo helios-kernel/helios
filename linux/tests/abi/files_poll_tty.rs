@@ -58,6 +58,7 @@ impl Resources for MemRes {
     type File = MemFile;
     type Network = NoNetwork;
     type Data = u64;
+    type Inotify = helios_unix::NoInotify;
 }
 
 struct PageMem {
