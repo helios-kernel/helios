@@ -108,10 +108,13 @@
 //! is empty, and after the last batch the successor is reached through the
 //! idle handshake, below.
 //!
-//! # Invariants the `unsafe` code rests on
+//! # Invariants enforced by `helios-timer-wheel`
+//!
+//! `helios-timer-wheel` encapsulates the intrusive wheel lists, raw node
+//! pointers, and `Drop` unlinking behind a safe API:
 //!
 //! - *Lifetime*: a node is linked in a wheel list only while it is
-//!   `REGISTERED`, and its sleep's `Drop` unlinks it under its home lock
+//!   `REGISTERED`, and [`SleepNode`]'s `Drop` unlinks it under its home lock
 //!   before the memory can be reused. That is the `Pin` drop guarantee,
 //!   which Tokio's `TimerEntry` rests on: `Sleep` is `!Unpin`, so once
 //!   polled it is never moved, and its memory is not reused until it is
@@ -125,7 +128,7 @@
 //! - *Last access*: whoever moves a node to `DONE` does it with a
 //!   `Release` store, under the home lock, as its last access to the node.
 //! - *Bases outlive nodes*: a base is never freed once built, so a home a
-//!   node names is always a live lock.
+//!   node names is always a live `'static` [`TimingWheel`].
 //!
 //! # Memory ordering
 //!
@@ -182,12 +185,11 @@
 //! | --- | --- | --- |
 //! | read-only | `processor`, `tick_ticks`, `idle_interval_ticks`, `wheel_quantum_ticks` | nobody after the base is built |
 //! | `CachePadded<TimerDeadlines>` | `next_sleep_deadline`, `armed_deadline` | `armed_deadline`: the owner only, from task context with interrupts masked and from its timer interrupt. `next_sleep_deadline`: holders of this base's wheel lock — the owner registering and firing, a departing processor handing its sleeps over to it, and the owner handing its own away. Both read by the owner on its run and park paths and by its interrupt |
-//! | `CachePadded<WheelLock>` | the lock word, `elapsed`, `pending`, the six occupancy words; the slot heads follow | every lock holder: the owner's registrations and fires, any canceller, a hand-over onto or off this base |
+//! | `CachePadded<TimingWheel>` | the lock word, `elapsed`, `pending`, the six occupancy words; the slot heads follow | every lock holder: the owner's registrations and fires, any canceller, a hand-over onto or off this base |
 //! | each [`SleepNode`] | in its holder's memory | links, tick, list and state: home-lock holders. `home`: its registrant, and a hand-over holding both locks. `waker`: the poller and the firer |
 
 use core::future::Future;
 use core::pin::Pin;
-use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use core::task::{Context, Poll, Waker};
 use core::time::Duration;
@@ -195,10 +197,11 @@ use core::time::Duration;
 use crossbeam_utils::CachePadded;
 use helios_hal::cpu::{Cpu, Instant, ProcessorId, TimerInterrupt, current_processor};
 use helios_hal::critical_section::with_local_interrupts_masked;
-use spin::{Mutex, Once};
+use helios_timer_wheel::{NodeState, SleepNode, TimingWheel};
+use pin_project_lite::pin_project;
+use spin::Once;
 
 use super::executor::ExecutorGroup;
-use super::wheel::{NodeState, SleepNode, TimingWheel, WheelLock};
 use crate::memory::{PerProcessor, UserMemoryPool};
 
 /// How long a guest holds its processor before it is preempted and
@@ -267,14 +270,22 @@ pub struct Timer<CpuImpl: Cpu + Clone> {
     group: ExecutorGroup,
 }
 
-/// A future that completes at a deadline.
-///
-/// `!Unpin`: once polled, the node it carries may be linked in a timer
-/// base's wheel, and its `Drop` unlinks it.
-pub struct Sleep<CpuImpl: Cpu + Clone> {
-    timer: Timer<CpuImpl>,
-    deadline: Option<Instant>,
-    node: SleepNode,
+pin_project! {
+    /// A future that completes at a deadline.
+    ///
+    /// `!Unpin`: once polled, the node it carries may be linked in a timer
+    /// base's wheel, and [`SleepNode`]'s `Drop` unlinks it before its memory
+    /// can be reused.
+    pub struct Sleep<CpuImpl>
+    where
+        CpuImpl: Cpu,
+        CpuImpl: Clone,
+    {
+        timer: Timer<CpuImpl>,
+        deadline: Option<Instant>,
+        #[pin]
+        node: SleepNode<'static>,
+    }
 }
 
 /// Every processor's timer base, one per possible processor.
@@ -301,7 +312,7 @@ struct TimerShared {
     idle_interval_ticks: u64,
     wheel_quantum_ticks: u64,
     deadlines: CachePadded<TimerDeadlines>,
-    wheel: CachePadded<WheelLock>,
+    wheel: CachePadded<TimingWheel>,
 }
 
 struct TimerDeadlines {
@@ -412,10 +423,10 @@ impl TimerShared {
                 next_sleep_deadline: AtomicU64::new(u64::MAX),
                 armed_deadline: AtomicU64::new(u64::MAX),
             }),
-            wheel: CachePadded::new(Mutex::new(TimingWheel::new(wheel_tick_floor(
+            wheel: CachePadded::new(TimingWheel::new(wheel_tick_floor(
                 cpu.now(),
                 wheel_quantum_ticks,
-            )))),
+            ))),
         }
     }
 
@@ -505,9 +516,7 @@ impl<CpuImpl: Cpu + Clone> Timer<CpuImpl> {
         loop {
             let mut from = base.wheel.lock();
             let mut to = target.wheel.lock();
-            // SAFETY: the two guards are of two bases' locks (the assert
-            // above), both held here, and `to` came from `target.wheel`.
-            let moved = unsafe { from.move_to(&mut to, &target.wheel, TIMER_HAND_OVER_BATCH) };
+            let moved = from.move_to(&mut to, TIMER_HAND_OVER_BATCH);
             if let Some(tick) = moved.earliest_tick {
                 let due = tick.saturating_mul(quantum);
                 if target.lower_next_sleep_deadline(due) {
@@ -785,7 +794,8 @@ impl<CpuImpl: Cpu + Clone> Sleep<CpuImpl> {
     /// The node is `IDLE` and its waker already registered, so a fire that
     /// follows the unlock finds it.
     fn register(self: Pin<&Self>, deadline: Instant) {
-        let base = self.timer.base();
+        let this = self.project_ref();
+        let base = this.timer.base();
         let quantum = base.wheel_quantum_ticks;
         let deadline_tick = wheel_tick_ceil(deadline, quantum);
         // The instant the wheel counts the sleep due: the quantum boundary
@@ -793,26 +803,18 @@ impl<CpuImpl: Cpu + Clone> Sleep<CpuImpl> {
         let due = deadline_tick.saturating_mul(quantum);
         let lowered = {
             let mut wheel = base.wheel.lock();
-            // SAFETY: `wheel` is `base.wheel`'s guard. The node is pinned
-            // with this sleep (`self` is `Pin<&Self>` and `Sleep` is
-            // `!Unpin`) and `IDLE`, and `Sleep::drop` deregisters it under
-            // its home lock before its memory can be reused: the lifetime
-            // invariant.
-            unsafe { wheel.register(&base.wheel, NonNull::from(&self.node), deadline_tick) };
+            wheel.register(this.node, deadline_tick);
             base.lower_next_sleep_deadline(due)
         };
         if lowered {
-            self.timer.publish_lowered_deadline(base, due);
+            this.timer.publish_lowered_deadline(base, due);
         }
     }
 
     /// Takes this sleep's node off whichever wheel it is on, unless a
     /// firer already has, and leaves it `DONE`.
     fn deregister(&self) {
-        // SAFETY: the caller has read a state other than `IDLE`, so the
-        // node has been registered, and it is alive for as long as `self`
-        // is: the lifetime invariant.
-        unsafe { SleepNode::deregister(NonNull::from(&self.node)) };
+        self.node.deregister();
     }
 }
 
@@ -851,16 +853,6 @@ impl<CpuImpl: Cpu + Clone> Future for Sleep<CpuImpl> {
             Poll::Ready(())
         } else {
             Poll::Pending
-        }
-    }
-}
-
-impl<CpuImpl: Cpu + Clone> Drop for Sleep<CpuImpl> {
-    fn drop(&mut self) {
-        match self.node.state() {
-            // Never linked, or a remover has finished with it: no lock.
-            NodeState::Idle | NodeState::Done => {}
-            NodeState::Registered | NodeState::Firing => self.deregister(),
         }
     }
 }

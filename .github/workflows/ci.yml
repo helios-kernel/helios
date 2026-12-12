@@ -107,6 +107,7 @@ jobs:
               - '!linux/**'
               - '!unix/**'
               - '!sync/**'
+              - '!timer-wheel/**'
               - '!btrfs/**'
               - '!venus/**'
               - '!hosted/**'
@@ -145,6 +146,7 @@ jobs:
               - 'kernel/**'
               - 'virtio/**'
               - 'netstack/**'
+              - 'timer-wheel/**'
             # The Linux process host and the libraries beneath it.
             unix:
               - '!**/*.md'
@@ -156,6 +158,10 @@ jobs:
               - '!**/*.md'
               - 'sync/**'
               - 'hal/src/critical_section.rs'
+            # `helios-timer-wheel` hierarchical timing wheel crate.
+            timer_wheel:
+              - '!**/*.md'
+              - 'timer-wheel/**'
             # The Btrfs library the kernel mounts; `btrfs` below is the
             # surface of its own test lanes.
             btrfs_src:

@@ -70,6 +70,7 @@ const PACKAGE_LAYERS: &[(&str, Layer)] = &[
     ("helios-firmware", Layer::DeviceAndProtocolLibraries),
     ("helios-btrfs", Layer::DeviceAndProtocolLibraries),
     ("helios-sync", Layer::DeviceAndProtocolLibraries),
+    ("helios-timer-wheel", Layer::DeviceAndProtocolLibraries),
     // Compatibility layers
     ("helios-unix", Layer::CompatibilityLayers),
     ("helios-linux", Layer::CompatibilityLayers),
