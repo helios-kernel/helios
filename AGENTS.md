@@ -546,7 +546,7 @@ or a user program runs none.
 just check-host
 just check-target aarch64-unknown-none helios-aarch64
 just check-target riscv64gc-unknown-none-elf helios-riscv
-just check-target x86_64-unknown-none helios-x86
+just check-target x86_64-helios-none helios-x86
 just test-embedded-debugger
 just lint
 just test-units

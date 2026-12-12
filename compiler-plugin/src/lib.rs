@@ -406,7 +406,7 @@ mod tests {
 
     #[test]
     fn an_unknown_isa_level_is_rejected_naming_the_defined_levels() {
-        let error = compile_target("x86_64-unknown-none", "x86-64-v9")
+        let error = compile_target("x86_64-helios-none", "x86-64-v9")
             .expect_err("a level the target does not define is refused");
         assert!(error.contains("x86-64-v9"), "{error}");
         assert!(

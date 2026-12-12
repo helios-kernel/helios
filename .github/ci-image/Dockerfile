@@ -108,7 +108,6 @@ RUN curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs \
     && rustup target add \
         aarch64-unknown-none \
         riscv64gc-unknown-none-elf \
-        x86_64-unknown-none \
         wasm32-wasip3 \
         wasm32-wasip1-threads \
         wasm32-wasip1 \

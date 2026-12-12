@@ -2078,7 +2078,7 @@ extern "C" fn secondary_start_rust(
 /// What `detect_x86_native_feature` answers for every ISA level feature on
 /// the executing processor.
 pub(crate) fn probe_isa_answers() -> ProbeAnswers {
-    cwasm_target_isa_levels("x86_64-unknown-none")
+    cwasm_target_isa_levels("x86_64-helios-none")
         .probe_answers(detect_x86_native_feature)
         .unwrap_or_else(|error| panic!("x86 native feature probe is incomplete: {error}"))
 }

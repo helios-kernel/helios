@@ -393,7 +393,7 @@ mod tests {
             );
         }
         for target in [
-            "x86_64-unknown-none",
+            "x86_64-helios-none",
             "x86_64-unknown-linux-gnu",
             "riscv64gc-unknown-none-elf",
         ] {
@@ -456,7 +456,7 @@ mod tests {
     #[test]
     fn only_bare_metal_targets_read_the_processor_word() {
         for target in [
-            "x86_64-unknown-none",
+            "x86_64-helios-none",
             "aarch64-unknown-none",
             "riscv64gc-unknown-none-elf",
         ] {

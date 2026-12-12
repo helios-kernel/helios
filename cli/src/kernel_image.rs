@@ -101,7 +101,8 @@ pub struct KernelImageRestore {
 pub struct KernelImageStore {
     #[command(flatten)]
     key: KernelImageKey,
-    /// The cargo target triple the image was built for.
+    /// The cargo `--target` argument (built-in triple or custom target spec
+    /// JSON path) the image was built for.
     #[arg(long)]
     target: String,
     /// The cargo target directory, whose files are outputs and never inputs.
@@ -288,12 +289,12 @@ mod tests {
             "--image",
             "helios",
             "--target",
-            "x86_64-unknown-none",
+            "x86/x86_64-helios-none.json",
             "--target-dir",
             "target",
         ])
         .expect("store parses hyphenated --field arguments");
         assert_eq!(store.key.fields, ["--profile", "release"]);
-        assert_eq!(store.target, "x86_64-unknown-none");
+        assert_eq!(store.target, "x86/x86_64-helios-none.json");
     }
 }

@@ -1,10 +1,9 @@
 //! x86 extended-state bring-up and the state-preservation path.
 //!
-//! The kernel uses a soft-float ABI with SSE/SSE2 enabled: the
-//! `x86_64-unknown-none` target spec says `rustc-abi: softfloat` and
-//! `+soft-float`. `.cargo/config.toml`'s `-soft-float` is rejected by rustc
-//! ("cannot be disabled"), so `target_feature="soft-float"` stays enabled.
-//! LLVM uses XMM only for moves and memcpy; no AVX target feature is enabled.
+//! The kernel uses the custom `x86_64-helios-none` target spec
+//! (`x86/x86_64-helios-none.json`): standard hard-float SysV ABI with legacy
+//! SSE/SSE2 enabled and AVX/AVX2/AVX-512 disabled (`-mmx,+sse,+sse2,-sse3,
+//! -ssse3,-sse4.1,-sse4.2,-avx,-avx2,-soft-float`).
 //! The inspector image audit enforces that the kernel contains no VEX/EVEX
 //! instructions. Runtime CPU dispatch in dependencies is why the audit exists
 //! and must stay on the release image: `encoding_rs`'s UTF-8 validation selects

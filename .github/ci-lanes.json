@@ -118,7 +118,7 @@
   },
   "lint-x86": {
     "rust-cache": true,
-    "command": "just clippy-target x86_64-unknown-none helios-x86",
+    "command": "just clippy-target x86_64-helios-none helios-x86",
     "surfaces": [
       "x86",
       "kernel",

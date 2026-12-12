@@ -1159,8 +1159,8 @@ mod tests {
         let wasm_b = sample_raw_wasm("prog-b");
         let compiler_a: [u8; 32] = Sha256::digest(b"compiler-v1").into();
         let compiler_b: [u8; 32] = Sha256::digest(b"compiler-v2").into();
-        let x86_v3 = CwasmTarget::new("x86_64-unknown-none", "x86-64-v3").unwrap();
-        let x86_v4 = CwasmTarget::new("x86_64-unknown-none", "x86-64-v4").unwrap();
+        let x86_v3 = CwasmTarget::new("x86_64-helios-none", "x86-64-v3").unwrap();
+        let x86_v4 = CwasmTarget::new("x86_64-helios-none", "x86-64-v4").unwrap();
         let arm = CwasmTarget::new("aarch64-unknown-none", "aarch64-lse-fp16").unwrap();
 
         let base =
