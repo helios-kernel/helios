@@ -342,6 +342,30 @@ def test_sync_surface_selects_miri_sync_without_triggering_on_unrelated_crates(c
     assert "tsan-sync" not in kernel_lanes
 
 
+def test_x86_vmm_surface_selects_miri_x86_vmm_without_triggering_on_unrelated_crates(ci_jobs, tmp_path):
+    vmm_changed = changed_surfaces(ci_jobs, ["x86-vmm/src/address_space.rs"])
+    assert "x86_vmm" in vmm_changed
+    assert "x86" in vmm_changed
+    assert "shared" not in vmm_changed
+    vmm_lanes = json.loads(select_lanes(ci_jobs, tmp_path, vmm_changed)["lanes"])
+    assert "miri-x86-vmm" in vmm_lanes
+    assert "test-kernel" in vmm_lanes
+    assert "lint-x86" in vmm_lanes
+    assert "lint-host" in vmm_lanes
+    assert "check-host" in vmm_lanes
+    assert "miri-sync" not in vmm_lanes
+
+    kernel_changed = changed_surfaces(ci_jobs, ["kernel/src/lib.rs"])
+    assert "x86_vmm" not in kernel_changed
+    kernel_lanes = json.loads(select_lanes(ci_jobs, tmp_path, kernel_changed)["lanes"])
+    assert "miri-x86-vmm" not in kernel_lanes
+
+    x86_changed = changed_surfaces(ci_jobs, ["x86/src/vmm.rs"])
+    assert "x86_vmm" not in x86_changed
+    x86_lanes = json.loads(select_lanes(ci_jobs, tmp_path, x86_changed)["lanes"])
+    assert "miri-x86-vmm" not in x86_lanes
+
+
 def test_helios_cli_producer_covers_every_selected_consumer_and_consumers_only_download(ci_jobs, tmp_path):
     assert ci_jobs["build-helios-cli-x64"]["runs-on"] == "ubuntu-24.04"
     assert ci_jobs["build-helios-cli-arm64"]["runs-on"] == "ubuntu-24.04-arm"

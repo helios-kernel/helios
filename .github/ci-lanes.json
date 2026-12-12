@@ -4,6 +4,7 @@
     "rust-cache": true,
     "rust-cache-workspaces": "helios\nhelios/ops-py",
     "surfaces": [
+      "x86_vmm",
       "kernel",
       "unix",
       "btrfs_src",
@@ -48,6 +49,7 @@
     "rust-cache": true,
     "rust-cache-workspaces": "helios\nhelios/ops-py",
     "surfaces": [
+      "x86_vmm",
       "kernel",
       "unix",
       "btrfs_src",
@@ -134,6 +136,7 @@
     "helios-cli": ["x64"],
     "rust-cache": true,
     "surfaces": [
+      "x86_vmm",
       "kernel",
       "unix",
       "btrfs_src",
@@ -161,6 +164,11 @@
     "command": "just tsan-sync",
     "rust-cache": true,
     "surfaces": ["sync"]
+  },
+  "miri-x86-vmm": {
+    "command": "just miri-x86-vmm",
+    "rust-cache": true,
+    "surfaces": ["x86_vmm"]
   },
   "test-libraries-user": {
     "command": "just test-libraries-user",

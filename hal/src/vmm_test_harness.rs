@@ -278,6 +278,9 @@ pub trait Concurrently {
 /// operation: enough rounds that, on a multi-core host, a `commit` lands
 /// between some `decommit`'s tracker update and its unmap if the backend
 /// lets it.
+#[cfg(miri)]
+const RACE_ITERATIONS: usize = 16;
+#[cfg(not(miri))]
 const RACE_ITERATIONS: usize = 2000;
 
 /// Run the conformance checks that need two threads in one address space.
