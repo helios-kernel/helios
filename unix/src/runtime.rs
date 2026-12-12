@@ -56,3 +56,6 @@ pub use signalfd::*;
 
 mod pidfd;
 pub use pidfd::*;
+
+mod nsfd;
+pub use nsfd::*;

@@ -484,6 +484,15 @@ fn native_error(error: NativeError) -> ProgramExecError {
     }
 }
 
+/// Container-scoped `AF_UNIX` named/abstract socket registry for native Linux processes.
+pub(super) type LinuxUnixSocketRegistry<Net, VsockImpl = crate::NoVsock> =
+    helios_unix::UnixSocketRegistry<
+        crate::UnixNetwork<Net, VsockImpl>,
+        FsDescriptor,
+        EpollUserData,
+        crate::FsWatcher,
+    >;
+
 /// The objects a Linux process's descriptors share with WASIX programs.
 pub(super) struct LinuxResources<Net, VsockImpl = crate::NoVsock>(
     core::marker::PhantomData<fn() -> (Net, VsockImpl)>,
@@ -784,6 +793,10 @@ enum BackingFaultError {
 trait BackingFaultResolver: Send + Sync {
     fn handles_backing(&self) -> bool;
 
+    fn lookup_sysv_shm(&self, _shmid: i32) -> Option<crate::SharedPageObject> {
+        None
+    }
+
     fn resolve_page<'a>(
         &'a self,
         page_va: VirtAddr,
@@ -834,6 +847,10 @@ where
         true
     }
 
+    fn lookup_sysv_shm(&self, shmid: i32) -> Option<crate::SharedPageObject> {
+        self.shared.current_ipc().sysv_shm().shared_object(shmid)
+    }
+
     async fn resolve_page(
         &self,
         page_va: VirtAddr,
@@ -848,10 +865,12 @@ where
             .network_service()
             .map(|service| service.dns_servers())
             .unwrap_or_default();
+        let fs = self.shared.current_filesystem();
         resolve_backing_page_in_container(
             &*self.shared.space,
             &self.shared.shared_mem,
             &self.shared.container,
+            &fs,
             &dns_servers,
             vma,
             page_va,
@@ -1408,10 +1427,13 @@ impl<Space: UserSpace, Resolver: BackingFaultResolver> VirtualMemory
         let Some(shared_mem) = self.shared_mem else {
             return 0;
         };
-        let Some(object) = self
-            .shared_files
-            .and_then(|cache| cache.get_sysv_shm(shmid))
-        else {
+        let object = if self.backing.handles_backing() {
+            self.backing.lookup_sysv_shm(shmid)
+        } else {
+            self.shared_files
+                .and_then(|cache| cache.get_sysv_shm(shmid))
+        };
+        let Some(object) = object else {
             return 0;
         };
         shared_mem.lock().insert_object(object, None)
@@ -1795,6 +1817,19 @@ where
     launched_instance: crate::RegisteredInstance,
     signal_state: WasixSignalState,
     container: Arc<crate::LinuxContainer<StorageImpl>>,
+    /// Active namespace set (`user`, `pid`, `pid_for_children`, `mnt`, `net`,
+    /// `ipc`, `uts`) of this Linux process.
+    namespaces: crate::LinuxNamespaceSet<StorageImpl>,
+    /// Shared handle to this process's live [`syscall::UserNamespace`] (mirrors
+    /// `Process::user_ns_handle()`). Never held across `.await`.
+    user_ns_handle: Arc<spin::Mutex<syscall::UserNamespace>>,
+    /// Ordered PID-namespace ancestry `(PidNamespace, pid_in_ns)` from root
+    /// down to this process's own PID namespace.
+    pid_chain: Vec<(syscall::PidNamespace, NonZeroU32)>,
+    /// Per-PID-namespace `(ProcRegistry, pid_in_ns, ppid_in_ns)` registrations
+    /// mirroring `pid_chain`.
+    proc_entries: Vec<(crate::ProcRegistry, u32, u32)>,
+    unix_sockets: LinuxUnixSocketRegistry<Net, VsockImpl>,
     grants: LinuxGrants,
     pid: NonZeroU32,
     ppid: u32,
@@ -1895,6 +1930,92 @@ where
         self.swap_registration
             .swap_handle()
             .map(|handle| (handle, self.swap_registration.space_id()))
+    }
+
+    fn current_filesystem(&self) -> triomphe::Arc<crate::ContainerFilesystem<StorageImpl>> {
+        self.namespaces.mnt().filesystem().clone()
+    }
+
+    fn current_mnt_ns(&self) -> crate::MountNamespace<StorageImpl> {
+        self.namespaces.mnt()
+    }
+
+    fn current_uts(&self) -> crate::UtsNamespace {
+        self.namespaces.uts()
+    }
+
+    fn current_net(&self) -> crate::NetNamespace {
+        self.namespaces.net()
+    }
+
+    fn current_ipc(&self) -> crate::IpcNamespace {
+        self.namespaces.ipc()
+    }
+
+    fn current_user_ns(&self) -> syscall::UserNamespace {
+        self.user_ns_handle.lock().clone()
+    }
+
+    fn current_proc_registry(&self) -> crate::ProcRegistry {
+        self.namespaces.current_proc_registry()
+    }
+
+    fn proc_ns_ids(&self) -> crate::ProcNsIds {
+        self.namespaces.proc_ns_ids()
+    }
+
+    /// Resolves the `ProcRegistry` backing `(base_dir, path)` if that path
+    /// lands on a mounted `ProcFs`, falling back to this process's own PID
+    /// namespace's `ProcRegistry`.
+    fn proc_registry_for_path(&self, base_dir: &str, path: &str) -> crate::ProcRegistry {
+        let target = if path.is_empty() {
+            base_dir
+        } else if path.starts_with('/') {
+            path
+        } else {
+            base_dir
+        };
+        let fs = self.current_filesystem();
+        if let Ok(resolved) = fs.resolve(target)
+            && let crate::vfs::MountedFs::Proc(proc_fs) = resolved.fs()
+        {
+            return proc_fs.registry().clone();
+        }
+        self.current_proc_registry()
+    }
+
+    /// Returns a [`crate::ProcCaller`] translated into the PID namespace of
+    /// whichever `ProcFs` `(base_dir, path)` targets so `/proc/self` resolves
+    /// to this process even on an ancestor's `/proc` mount.
+    fn caller_for_path(&self, base_dir: &str, path: &str, tid: NonZeroU32) -> crate::ProcCaller {
+        let reg = self.proc_registry_for_path(base_dir, path);
+        let ns_id = reg.pid_ns_id();
+        if let Some((_, pid_in_ns)) = self.pid_chain.iter().find(|(ns, _)| ns.id() == ns_id) {
+            let tid_in_ns = if tid == self.pid {
+                pid_in_ns.get()
+            } else {
+                tid.get()
+            };
+            return crate::ProcCaller {
+                pid: pid_in_ns.get(),
+                tid: tid_in_ns,
+            };
+        }
+        crate::ProcCaller {
+            pid: self.pid.get(),
+            tid: tid.get(),
+        }
+    }
+
+    fn sync_proc_namespaces(&self) {
+        let user_ns = self.current_user_ns();
+        let ns_ids = self.proc_ns_ids();
+        for (reg, pid_in_ns, _) in &self.proc_entries {
+            reg.update_process(*pid_in_ns, |rec| {
+                rec.user_ns = user_ns.clone();
+                rec.ns_ids = ns_ids;
+            });
+        }
     }
 
     fn linux_memory(
@@ -2074,15 +2195,25 @@ where
         }
     }
 
-    fn caller(&self) -> crate::ProcCaller {
-        crate::ProcCaller {
-            pid: self.shared.pid.get(),
-            tid: self.tid.get(),
-        }
+    fn caller_for(&self, base_dir: &str, path: &str) -> crate::ProcCaller {
+        self.shared.caller_for_path(base_dir, path, self.tid)
     }
 
     async fn refresh_proc_if_needed(&self, base_dir: &str, path: &str) {
-        let touches_pseudo = path.starts_with("/proc")
+        let fs = self.shared.current_filesystem();
+        let target_path = if path.is_empty() {
+            base_dir
+        } else if path.starts_with('/') {
+            path
+        } else {
+            base_dir
+        };
+        let resolved_proc = fs.resolve(target_path).ok().and_then(|res| match res.fs() {
+            crate::vfs::MountedFs::Proc(proc_fs) => Some(proc_fs.registry().clone()),
+            _ => None,
+        });
+        let touches_pseudo = resolved_proc.is_some()
+            || path.starts_with("/proc")
             || path.starts_with("/sys")
             || path.starts_with("/dev")
             || base_dir.starts_with("/proc")
@@ -2090,16 +2221,13 @@ where
         if !touches_pseudo {
             return;
         }
-        let registry = self.shared.container.proc_registry();
-        self.shared.container.sysv_shm().refresh_proc();
-        registry.set_cpu_count(self.shared.runtime_state.online_processor_count().max(1) as u32);
-        registry.set_uptime_nanos(
-            self.shared
-                .runtime_state
-                .uptime_nanos(self.shared.cpu.now().ticks()),
-        );
+        self.shared.current_ipc().sysv_shm().refresh_proc();
+        let cpu_count = self.shared.runtime_state.online_processor_count().max(1) as u32;
+        let uptime_nanos = self
+            .shared
+            .runtime_state
+            .uptime_nanos(self.shared.cpu.now().ticks());
 
-        let pid = self.shared.pid.get();
         let cwd = self.shared.cwd_handle.lock().clone();
         let creds = self.shared.credentials_handle.lock().clone();
         let pgid = self.shared.proc_signals.pgid();
@@ -2119,26 +2247,43 @@ where
             .ticks_to_nanos(self.shared.process_cpu_ticks.load(Ordering::Relaxed));
         let utime_ticks = ticks_ns / 10_000_000;
         let space_stats = self.shared.exec_runtime.native_spaces.space_memory_stats();
-        registry.update_all_processes(|record| {
-            if record.swap_space_id != 0
-                && let Some(&(_, rss, swap)) = space_stats
-                    .iter()
-                    .find(|&&(id, _, _)| id == record.swap_space_id)
-            {
-                record.vm_rss_bytes = rss;
-                record.vm_swap_bytes = swap;
-            }
-        });
-        registry.update_process(pid, |record| {
-            record.cwd = cwd;
-            record.credentials = creds;
-            record.pgid = pgid;
-            record.fds = fds;
-            record.utime_ticks = utime_ticks;
-            populate_proc_maps(record, maps);
-        });
+        let user_ns = self.shared.current_user_ns();
+        let ns_ids = self.shared.proc_ns_ids();
+        let proc_mounts = fs.proc_mount_entries();
 
-        if let Some(service) = self.shared.runtime_state.network_service() {
+        for (reg, pid_in_ns, _) in &self.shared.proc_entries {
+            reg.set_cpu_count(cpu_count);
+            reg.set_uptime_nanos(uptime_nanos);
+            reg.update_all_processes(|record| {
+                if record.swap_space_id != 0
+                    && let Some(&(_, rss, swap)) = space_stats
+                        .iter()
+                        .find(|&&(id, _, _)| id == record.swap_space_id)
+                {
+                    record.vm_rss_bytes = rss;
+                    record.vm_swap_bytes = swap;
+                }
+            });
+            reg.update_process(*pid_in_ns, |record| {
+                record.cwd = cwd.clone();
+                record.credentials = creds.clone();
+                record.pgid = pgid;
+                record.fds = fds.clone();
+                record.utime_ticks = utime_ticks;
+                record.user_ns = user_ns.clone();
+                record.ns_ids = ns_ids;
+                populate_proc_maps(record, maps.clone());
+            });
+        }
+
+        let active_registry = resolved_proc.unwrap_or_else(|| self.shared.current_proc_registry());
+        active_registry.set_cpu_count(cpu_count);
+        active_registry.set_uptime_nanos(uptime_nanos);
+        active_registry.set_mounts(proc_mounts);
+
+        if !self.shared.current_net().is_root() {
+            active_registry.set_net_snapshot(crate::NetNamespace::loopback_only_snapshot());
+        } else if let Some(service) = self.shared.runtime_state.network_service() {
             let mut snapshot = crate::ContainerNetSnapshot::default();
             let (tcp_sockets, udp_sockets) = service.list_inet_sockets();
             snapshot.tcp_sockets = tcp_sockets;
@@ -2194,7 +2339,7 @@ where
                     }
                 }
             }
-            registry.set_net_snapshot(snapshot);
+            active_registry.set_net_snapshot(snapshot);
         }
     }
 
@@ -2328,6 +2473,9 @@ fn snapshot_process_fds<Net: ComponentHostNetwork, VsockImpl: crate::ComponentVs
             helios_unix::FileDescriptor::Timer(_) => String::from("anon_inode:[timerfd]"),
             helios_unix::FileDescriptor::Signal(_) => String::from("anon_inode:[signalfd]"),
             helios_unix::FileDescriptor::PidFd(_) => String::from("anon_inode:[pidfd]"),
+            helios_unix::FileDescriptor::NsFd(nsfd) => {
+                alloc::format!("{}:[{}]", nsfd.kind().proc_name(), nsfd.id())
+            }
             helios_unix::FileDescriptor::Epoll(_) => String::from("anon_inode:[eventpoll]"),
             helios_unix::FileDescriptor::Inotify(_) => String::from("anon_inode:inotify"),
         };
@@ -2348,26 +2496,31 @@ fn snapshot_process_fds<Net: ComponentHostNetwork, VsockImpl: crate::ComponentVs
     out
 }
 
-struct ProcProcessGuard {
-    registry: crate::ProcRegistry,
-    pid: u32,
+struct ProcProcessGuard<S: crate::Storage> {
+    entries: Vec<(crate::ProcRegistry, u32)>,
+    ns_registry: crate::NamespaceRegistry<S>,
+    pid_chain: Vec<(syscall::PidNamespace, NonZeroU32)>,
 }
 
-impl Drop for ProcProcessGuard {
+impl<S: crate::Storage> Drop for ProcProcessGuard<S> {
     fn drop(&mut self) {
-        self.registry.unregister_process(self.pid);
+        for (registry, pid) in &self.entries {
+            registry.unregister_process(*pid);
+        }
+        self.ns_registry.unregister_process_set(&self.pid_chain);
     }
 }
 
 struct ProcThreadGuard {
-    registry: crate::ProcRegistry,
-    pid: u32,
+    entries: Vec<(crate::ProcRegistry, u32)>,
     tid: u32,
 }
 
 impl Drop for ProcThreadGuard {
     fn drop(&mut self) {
-        self.registry.unregister_thread(self.pid, self.tid);
+        for (registry, pid) in &self.entries {
+            registry.unregister_thread(*pid, self.tid);
+        }
     }
 }
 
@@ -2789,7 +2942,7 @@ fn synthetic_tmpfs_stat(read_only: bool) -> syscall::FsStat {
 }
 
 fn container_resolved_fs_stat<S: crate::Storage>(
-    resolved: &crate::ContainerResolved<'_, S>,
+    resolved: &crate::ContainerResolved<S>,
 ) -> syscall::FsStat {
     let f_type = match resolved.fs().kind_name() {
         "btrfs" => syscall::BTRFS_SUPER_MAGIC,
@@ -2952,7 +3105,7 @@ where
         {
             return true;
         }
-        self.shared.container.filesystem().can_exec(&file.path)
+        self.shared.current_filesystem().can_exec(&file.path)
     }
 
     fn same_file(&self, a: &FsDescriptor, b: &FsDescriptor) -> bool {
@@ -2978,12 +3131,14 @@ where
         self.refresh_proc_if_needed(base_dir, path).await;
         let now = self.shared.clock.lock().system_time_nanos();
         let payer = self.shared.launched_instance.storage_payer();
-        let opened = alloc::boxed::Box::pin(self.shared.container.filesystem().open_descriptor_at(
+        let caller = self.caller_for(base_dir, path);
+        let fs = self.shared.current_filesystem();
+        let opened = alloc::boxed::Box::pin(fs.open_descriptor_at(
             base_dir,
             path,
             request,
             creds,
-            Some(self.caller()),
+            Some(caller),
             now,
             &payer,
         ))
@@ -3075,15 +3230,14 @@ where
                 OpenOutcome::Descriptor(helios_unix::FileDescriptor::FifoReadWrite(rw)),
             )),
             Ok(crate::ContainerOpenOutcome::ProcFd { pid, fd, .. }) => {
-                if pid == self.shared.pid.get() {
+                if pid == caller.pid {
                     Ok(Some(OpenOutcome::ReopenFd { fd }))
                 } else if let Some(memfd_id) =
                     self.shared.container.memfds().lookup_process_fd(pid, fd)
                 {
                     let target_uid = self
                         .shared
-                        .container
-                        .proc_registry()
+                        .proc_registry_for_path(base_dir, path)
                         .process(pid)
                         .map(|rec| rec.credentials.user.effective);
                     let allowed = target_uid.is_some_and(|uid| {
@@ -3125,6 +3279,9 @@ where
                     Err(syscall::FsOpError::PermissionDenied)
                 }
             }
+            Ok(crate::ContainerOpenOutcome::NsFd(nsfd)) => Ok(Some(OpenOutcome::Descriptor(
+                helios_unix::FileDescriptor::NsFd(nsfd),
+            ))),
             Ok(crate::ContainerOpenOutcome::DrmRenderNode {
                 dev,
                 ino,
@@ -3205,9 +3362,10 @@ where
             Some(dir) => dir.path.as_str(),
             None => cwd,
         };
-        let fs = self.shared.container.filesystem();
+        let fs = self.shared.current_filesystem();
+        let caller = self.caller_for(effective_cwd, path);
         match fs
-            .walk_path_for_caller(effective_cwd, path, true, creds, Some(self.caller()))
+            .walk_path_for_caller(effective_cwd, path, true, creds, Some(caller))
             .await
         {
             Ok((resolved, _)) => Ok(container_resolved_fs_stat(&resolved)),
@@ -3246,7 +3404,7 @@ where
         {
             return Ok(syscall::FsStat::synthetic_virtual(syscall::TMPFS_MAGIC));
         }
-        let fs = self.shared.container.filesystem();
+        let fs = self.shared.current_filesystem();
         match fs.resolve(&file.path) {
             Ok(resolved) => Ok(container_resolved_fs_stat(&resolved)),
             Err(_) => Ok(synthetic_tmpfs_stat(
@@ -3256,7 +3414,7 @@ where
     }
 
     async fn sync_all(&self) -> Result<(), syscall::FsOpError> {
-        let fs = self.shared.container.filesystem();
+        let fs = self.shared.current_filesystem();
         for mount in fs.mounts() {
             if mount
                 .authority_rights()
@@ -3275,7 +3433,7 @@ where
         {
             return Ok(());
         }
-        let fs = self.shared.container.filesystem();
+        let fs = self.shared.current_filesystem();
         match fs.sync(&file.path, false).await {
             Ok(()) | Err(syscall::FsOpError::Fs(FsError::ReadOnly | FsError::Unsupported)) => {
                 Ok(())
@@ -3296,10 +3454,8 @@ where
         self.refresh_proc_if_needed(base_dir, path).await;
         let now = self.shared.clock.lock().system_time_nanos();
         let payer = self.shared.launched_instance.storage_payer();
-        let opened = self
-            .shared
-            .container
-            .filesystem()
+        let fs = self.shared.current_filesystem();
+        let opened = fs
             .open_at(base_dir, path, request, creds, now, &payer)
             .await;
         let (info, container_path, mount_hold) = match opened {
@@ -3340,7 +3496,7 @@ where
         }
         let close_watch = if request.path_only {
             None
-        } else if let Ok(resolved) = self.shared.container.filesystem().resolve(&container_path) {
+        } else if let Ok(resolved) = self.shared.current_filesystem().resolve(&container_path) {
             let is_dir = info.metadata.kind == NodeKind::Directory;
             let hub = resolved.fs().watch_hub().clone();
             let parent = if let Some((parent_path, name)) = resolved.fs_path().split_last() {
@@ -3390,11 +3546,11 @@ where
     ) -> Result<(FileStat, String), syscall::FsOpError> {
         let base_dir = base.map_or(cwd, |f| f.path.as_str());
         self.refresh_proc_if_needed(base_dir, path).await;
+        let caller = self.caller_for(base_dir, path);
         match self
             .shared
-            .container
-            .filesystem()
-            .stat_at_for(base_dir, path, follow, creds, Some(self.caller()))
+            .current_filesystem()
+            .stat_at_for(base_dir, path, follow, creds, Some(caller))
             .await
         {
             Ok((info, resolved_path)) => Ok((container_info_to_stat(&info), resolved_path)),
@@ -3421,13 +3577,7 @@ where
         {
             return self.shared.container.memfds().stat(id);
         }
-        match self
-            .shared
-            .container
-            .filesystem()
-            .stat_descriptor(file)
-            .await
-        {
+        match self.shared.current_filesystem().stat_descriptor(file).await {
             Ok(info) => Ok(container_info_to_stat(&info)),
             Err(syscall::FsOpError::Fs(FsError::NoEntry)) => {
                 let servers = self
@@ -3459,11 +3609,11 @@ where
     ) -> Result<(), syscall::FsOpError> {
         let base_dir = base.map_or(cwd, |f| f.path.as_str());
         self.refresh_proc_if_needed(base_dir, path).await;
+        let caller = self.caller_for(base_dir, path);
         match self
             .shared
-            .container
-            .filesystem()
-            .access_at_for(base_dir, path, check, creds, Some(self.caller()))
+            .current_filesystem()
+            .access_at_for(base_dir, path, check, creds, Some(caller))
             .await
         {
             Ok(()) => Ok(()),
@@ -3487,8 +3637,7 @@ where
         creds: &syscall::Credentials,
     ) -> Result<(), syscall::FsOpError> {
         self.shared
-            .container
-            .filesystem()
+            .current_filesystem()
             .can_chdir(&file.path, creds)
             .await
     }
@@ -3514,8 +3663,7 @@ where
         self.refresh_proc_if_needed(&file.path, "").await;
         match self
             .shared
-            .container
-            .filesystem()
+            .current_filesystem()
             .read_descriptor_at(file, offset, max_bytes)
             .await
         {
@@ -3601,11 +3749,19 @@ where
             return result;
         }
         let payer = self.shared.launched_instance.storage_payer();
+        let caller_user_ns = self.shared.current_user_ns();
         let result = self
             .shared
-            .container
-            .filesystem()
-            .write_at(&file.path, position, bytes, creds, now, &payer)
+            .current_filesystem()
+            .write_at_with_userns(
+                &file.path,
+                position,
+                bytes,
+                creds,
+                Some(&caller_user_ns),
+                now,
+                &payer,
+            )
             .await;
         if let Ok(landed) = &result
             && landed.len > 0
@@ -3638,8 +3794,7 @@ where
         self.refresh_proc_if_needed(&file.path, "").await;
         let (self_ino, parent_ino, entries) = self
             .shared
-            .container
-            .filesystem()
+            .current_filesystem()
             .list_with_inodes(&file.path)
             .await?;
         if let Some(guard) = file.close_watch.as_ref() {
@@ -3681,8 +3836,7 @@ where
         }
         let payer = self.shared.launched_instance.storage_payer();
         self.shared
-            .container
-            .filesystem()
+            .current_filesystem()
             .set_size(&file.path, size, creds, now, &payer)
             .await?;
         if let Some(id) = file.identity {
@@ -3713,19 +3867,13 @@ where
     ) -> Result<(), syscall::FsOpError> {
         let now = self.shared.clock.lock().system_time_nanos();
         let payer = self.shared.launched_instance.storage_payer();
-        let file_key = self
-            .shared
-            .container
-            .filesystem()
+        let fs = self.shared.current_filesystem();
+        let file_key = fs
             .stat_at(cwd, path, true, creds)
             .await
             .ok()
             .map(|(info, _)| (info.metadata.id.device.raw(), info.metadata.id.inode));
-        self.shared
-            .container
-            .filesystem()
-            .set_size_at(cwd, path, size, creds, now, &payer)
-            .await?;
+        fs.set_size_at(cwd, path, size, creds, now, &payer).await?;
         if let Some(key) = file_key {
             self.shared
                 .container
@@ -3751,8 +3899,7 @@ where
             return Ok(());
         }
         self.shared
-            .container
-            .filesystem()
+            .current_filesystem()
             .sync(&file.path, data_only)
             .await
     }
@@ -3772,19 +3919,19 @@ where
                 return Err(FsError::NoEntry.into());
             };
             self.refresh_proc_if_needed(&file.path, "").await;
+            let caller = self.caller_for(&file.path, "");
             return self
                 .shared
-                .container
-                .filesystem()
-                .read_link_resolved_for(&file.path, Some(self.caller()))
+                .current_filesystem()
+                .read_link_resolved_for(&file.path, Some(caller))
                 .await;
         }
         let base_dir = base.map_or(cwd, |f| f.path.as_str());
         self.refresh_proc_if_needed(base_dir, path).await;
+        let caller = self.caller_for(base_dir, path);
         self.shared
-            .container
-            .filesystem()
-            .read_link_at_for(base_dir, path, creds, Some(self.caller()))
+            .current_filesystem()
+            .read_link_at_for(base_dir, path, creds, Some(caller))
             .await
     }
 
@@ -3801,8 +3948,7 @@ where
         let now = self.shared.clock.lock().system_time_nanos();
         let payer = self.shared.launched_instance.storage_payer();
         self.shared
-            .container
-            .filesystem()
+            .current_filesystem()
             .mkdir_at(base_dir, path, mode, umask, creds, now, &payer)
             .await
     }
@@ -3822,8 +3968,7 @@ where
         let now = self.shared.clock.lock().system_time_nanos();
         let payer = self.shared.launched_instance.storage_payer();
         self.shared
-            .container
-            .filesystem()
+            .current_filesystem()
             .mknod_at(base_dir, path, kind, mode, umask, rdev, creds, now, &payer)
             .await
     }
@@ -3840,8 +3985,7 @@ where
         let now = self.shared.clock.lock().system_time_nanos();
         let payer = self.shared.launched_instance.storage_payer();
         self.shared
-            .container
-            .filesystem()
+            .current_filesystem()
             .unlink_at(base_dir, path, remove_dir, creds, now, &payer)
             .await
     }
@@ -3861,8 +4005,7 @@ where
         let now = self.shared.clock.lock().system_time_nanos();
         let payer = self.shared.launched_instance.storage_payer();
         self.shared
-            .container
-            .filesystem()
+            .current_filesystem()
             .rename_at(
                 old_dir, old_path, new_dir, new_path, mode, creds, now, &payer,
             )
@@ -3887,8 +4030,7 @@ where
         let now = self.shared.clock.lock().system_time_nanos();
         let payer = self.shared.launched_instance.storage_payer();
         self.shared
-            .container
-            .filesystem()
+            .current_filesystem()
             .link_at(
                 old_dir,
                 old_path,
@@ -3918,8 +4060,7 @@ where
         let now = self.shared.clock.lock().system_time_nanos();
         let payer = self.shared.launched_instance.storage_payer();
         self.shared
-            .container
-            .filesystem()
+            .current_filesystem()
             .symlink_at(target, base_dir, link_path, creds, now, &payer)
             .await
     }
@@ -3938,8 +4079,7 @@ where
         let now = self.shared.clock.lock().system_time_nanos();
         let payer = self.shared.launched_instance.storage_payer();
         self.shared
-            .container
-            .filesystem()
+            .current_filesystem()
             .set_times_at(base_dir, path, follow, access, modified, creds, now, &payer)
             .await
     }
@@ -3963,8 +4103,7 @@ where
         }
         let payer = self.shared.launched_instance.storage_payer();
         self.shared
-            .container
-            .filesystem()
+            .current_filesystem()
             .set_times_resolved(&file.path, access, modified, creds, now, &payer)
             .await
     }
@@ -3982,8 +4121,7 @@ where
         let now = self.shared.clock.lock().system_time_nanos();
         let payer = self.shared.launched_instance.storage_payer();
         self.shared
-            .container
-            .filesystem()
+            .current_filesystem()
             .chmod_at(base_dir, path, follow, mode, creds, now, &payer)
             .await
     }
@@ -4002,8 +4140,7 @@ where
         }
         let payer = self.shared.launched_instance.storage_payer();
         self.shared
-            .container
-            .filesystem()
+            .current_filesystem()
             .chmod_resolved(&file.path, mode, creds, now, &payer)
             .await
     }
@@ -4022,8 +4159,7 @@ where
         let now = self.shared.clock.lock().system_time_nanos();
         let payer = self.shared.launched_instance.storage_payer();
         self.shared
-            .container
-            .filesystem()
+            .current_filesystem()
             .chown_at(base_dir, path, follow, uid, gid, creds, now, &payer)
             .await
     }
@@ -4047,8 +4183,7 @@ where
         }
         let payer = self.shared.launched_instance.storage_payer();
         self.shared
-            .container
-            .filesystem()
+            .current_filesystem()
             .chown_resolved(&file.path, uid, gid, creds, now, &payer)
             .await
     }
@@ -4062,8 +4197,7 @@ where
         creds: &syscall::Credentials,
     ) -> Result<Vec<u8>, syscall::FsOpError> {
         self.shared
-            .container
-            .filesystem()
+            .current_filesystem()
             .get_xattr_at(cwd, path, follow, name, creds)
             .await
     }
@@ -4075,8 +4209,7 @@ where
         creds: &syscall::Credentials,
     ) -> Result<Vec<u8>, syscall::FsOpError> {
         self.shared
-            .container
-            .filesystem()
+            .current_filesystem()
             .get_xattr_resolved(&file.path, name, creds)
             .await
     }
@@ -4094,8 +4227,7 @@ where
         let now = self.shared.clock.lock().system_time_nanos();
         let payer = self.shared.launched_instance.storage_payer();
         self.shared
-            .container
-            .filesystem()
+            .current_filesystem()
             .set_xattr_at(cwd, path, follow, name, value, mode, creds, now, &payer)
             .await
     }
@@ -4111,8 +4243,7 @@ where
         let now = self.shared.clock.lock().system_time_nanos();
         let payer = self.shared.launched_instance.storage_payer();
         self.shared
-            .container
-            .filesystem()
+            .current_filesystem()
             .set_xattr_resolved(&file.path, name, value, mode, creds, now, &payer)
             .await
     }
@@ -4125,8 +4256,7 @@ where
         creds: &syscall::Credentials,
     ) -> Result<Vec<String>, syscall::FsOpError> {
         self.shared
-            .container
-            .filesystem()
+            .current_filesystem()
             .list_xattrs_at(cwd, path, follow, creds)
             .await
     }
@@ -4137,8 +4267,7 @@ where
         creds: &syscall::Credentials,
     ) -> Result<Vec<String>, syscall::FsOpError> {
         self.shared
-            .container
-            .filesystem()
+            .current_filesystem()
             .list_xattrs_resolved(&file.path, creds)
             .await
     }
@@ -4154,8 +4283,7 @@ where
         let now = self.shared.clock.lock().system_time_nanos();
         let payer = self.shared.launched_instance.storage_payer();
         self.shared
-            .container
-            .filesystem()
+            .current_filesystem()
             .remove_xattr_at(cwd, path, follow, name, creds, now, &payer)
             .await
     }
@@ -4169,8 +4297,7 @@ where
         let now = self.shared.clock.lock().system_time_nanos();
         let payer = self.shared.launched_instance.storage_payer();
         self.shared
-            .container
-            .filesystem()
+            .current_filesystem()
             .remove_xattr_resolved(&file.path, name, creds, now, &payer)
             .await
     }
@@ -4285,14 +4412,12 @@ where
         memfds.set_process_fds(pid, mapped);
         if pid == self.shared.pid.get() {
             let snapshot = snapshot_process_fds(&self.shared.descriptors_handle.lock());
-            self.shared
-                .container
-                .proc_registry()
-                .update_process(pid, |rec| rec.fds = snapshot);
+            for (reg, pid_in_ns, _) in &self.shared.proc_entries {
+                reg.update_process(*pid_in_ns, |rec| rec.fds = snapshot.clone());
+            }
         } else {
             self.shared
-                .container
-                .proc_registry()
+                .current_proc_registry()
                 .update_process(pid, |rec| {
                     rec.fds.retain(|entry| !entry.target.starts_with("/memfd:"));
                     for (fd, desc) in fds {
@@ -4311,10 +4436,9 @@ where
     fn sync_process_fds(&self, pid: u32) {
         if pid == self.shared.pid.get() {
             let snapshot = snapshot_process_fds(&self.shared.descriptors_handle.lock());
-            self.shared
-                .container
-                .proc_registry()
-                .update_process(pid, |rec| rec.fds = snapshot);
+            for (reg, pid_in_ns, _) in &self.shared.proc_entries {
+                reg.update_process(*pid_in_ns, |rec| rec.fds = snapshot.clone());
+            }
         }
     }
 
@@ -4344,11 +4468,11 @@ where
         };
         let event_mask =
             crate::FsEventMask::from_bits_truncate(mask) & crate::FsEventMask::ALL_EVENTS;
+        let caller = self.caller_for(cwd, path);
         let (hub, node_id, is_dir) = self
             .shared
-            .container
-            .filesystem()
-            .resolve_for_watch(cwd, path, !options.dont_follow, creds, Some(self.caller()))
+            .current_filesystem()
+            .resolve_for_watch(cwd, path, !options.dont_follow, creds, Some(caller))
             .await?;
         let handle = watcher
             .add_watch_linux(&hub, node_id, is_dir, event_mask, options)
@@ -4368,11 +4492,16 @@ where
     }
 
     fn sync_process_cwd(&self, pid: u32, cwd: &str) {
-        let cwd = String::from(cwd);
-        self.shared
-            .container
-            .proc_registry()
-            .update_process(pid, |rec| rec.cwd = cwd);
+        if pid == self.shared.pid.get() {
+            for (reg, pid_in_ns, _) in &self.shared.proc_entries {
+                reg.update_process(*pid_in_ns, |rec| rec.cwd = String::from(cwd));
+            }
+        } else {
+            let cwd = String::from(cwd);
+            self.shared
+                .current_proc_registry()
+                .update_process(pid, |rec| rec.cwd = cwd);
+        }
     }
 
     fn shm_get(
@@ -4385,7 +4514,7 @@ where
         now_secs: i64,
     ) -> Result<i32, u64> {
         self.shared
-            .container
+            .current_ipc()
             .sysv_shm()
             .shmget(key, size, flags, pid, creds, now_secs)
     }
@@ -4398,31 +4527,31 @@ where
         creds: &syscall::Credentials,
     ) -> Result<u64, u64> {
         self.shared
-            .container
+            .current_ipc()
             .sysv_shm()
             .prepare_attach(shmid, read_only, exec, creds)
     }
 
     fn shm_commit_attach(&mut self, shmid: i32, pid: u32, now_secs: i64) {
         self.shared
-            .container
+            .current_ipc()
             .sysv_shm()
             .commit_attach(shmid, pid, now_secs);
     }
 
     fn shm_detach(&mut self, shmid: i32, pid: u32, now_secs: i64) {
         self.shared
-            .container
+            .current_ipc()
             .sysv_shm()
             .detach(shmid, pid, now_secs);
     }
 
     fn shm_fork_attach(&mut self, shmid: i32) {
-        self.shared.container.sysv_shm().fork_attach(shmid);
+        self.shared.current_ipc().sysv_shm().fork_attach(shmid);
     }
 
     fn shm_fork_rollback(&mut self, shmid: i32) {
-        self.shared.container.sysv_shm().fork_rollback(shmid);
+        self.shared.current_ipc().sysv_shm().fork_rollback(shmid);
     }
 
     fn shm_ctl_stat(
@@ -4433,7 +4562,7 @@ where
         creds: &syscall::Credentials,
     ) -> Result<(i32, syscall::ShmStat), u64> {
         self.shared
-            .container
+            .current_ipc()
             .sysv_shm()
             .ctl_stat(shmid, by_index, check_perms, creds)
     }
@@ -4448,7 +4577,7 @@ where
         now_secs: i64,
     ) -> Result<(), u64> {
         self.shared
-            .container
+            .current_ipc()
             .sysv_shm()
             .ctl_set(shmid, uid, gid, mode, creds, now_secs)
     }
@@ -4460,7 +4589,7 @@ where
         now_secs: i64,
     ) -> Result<(), u64> {
         self.shared
-            .container
+            .current_ipc()
             .sysv_shm()
             .ctl_rmid(shmid, creds, now_secs)
     }
@@ -4472,13 +4601,65 @@ where
         creds: &syscall::Credentials,
     ) -> Result<(), u64> {
         self.shared
-            .container
+            .current_ipc()
             .sysv_shm()
             .ctl_lock(shmid, lock, creds)
     }
 
     fn shm_ctl_info(&self) -> (i32, syscall::ShmUsageInfo) {
-        self.shared.container.sysv_shm().ctl_info()
+        self.shared.current_ipc().sysv_shm().ctl_info()
+    }
+
+    async fn mount(
+        &mut self,
+        source: Option<&str>,
+        target: &str,
+        fstype: Option<&str>,
+        flags: u64,
+        data: Option<&str>,
+        cwd: &str,
+        creds: &syscall::Credentials,
+        user_ns: &syscall::UserNamespace,
+    ) -> Result<(), syscall::FsOpError> {
+        let mnt = self.shared.current_mnt_ns();
+        let proc_reg = self.shared.current_proc_registry();
+        mnt.mount(
+            source, target, fstype, flags, data, cwd, creds, user_ns, &proc_reg,
+        )
+        .await?;
+        proc_reg.set_mounts(mnt.filesystem().proc_mount_entries());
+        Ok(())
+    }
+
+    async fn umount2(
+        &mut self,
+        target: &str,
+        flags: u64,
+        cwd: &str,
+        creds: &syscall::Credentials,
+        user_ns: &syscall::UserNamespace,
+    ) -> Result<(), syscall::FsOpError> {
+        let mnt = self.shared.current_mnt_ns();
+        mnt.umount2(target, flags, cwd, creds, user_ns).await?;
+        let proc_reg = self.shared.current_proc_registry();
+        proc_reg.set_mounts(mnt.filesystem().proc_mount_entries());
+        Ok(())
+    }
+
+    async fn pivot_root(
+        &mut self,
+        new_root: &str,
+        put_old: &str,
+        cwd: &str,
+        creds: &syscall::Credentials,
+        user_ns: &syscall::UserNamespace,
+    ) -> Result<(), syscall::FsOpError> {
+        let mnt = self.shared.current_mnt_ns();
+        mnt.pivot_root(new_root, put_old, cwd, creds, user_ns)
+            .await?;
+        let proc_reg = self.shared.current_proc_registry();
+        proc_reg.set_mounts(mnt.filesystem().proc_mount_entries());
+        Ok(())
     }
 }
 
@@ -5044,6 +5225,9 @@ where
     }
 
     fn set_realtime_nanos(&mut self, nanos: u64) -> Result<(), Denied> {
+        if !self.shared.current_user_ns().is_root() {
+            return Err(Denied);
+        }
         // The right WASIX's `clock_time_set` derives.
         let cap = self.shared.grants.set_wall_clock.as_ref().ok_or(Denied)?;
         self.shared.clock.lock().set_system_time_nanos(cap, nanos);
@@ -5171,7 +5355,7 @@ where
     }
 
     fn process_count(&self) -> u32 {
-        self.shared.container.process_count()
+        self.shared.namespaces.pid().process_count()
     }
 
     fn kernel_version(&self) -> &str {
@@ -5179,21 +5363,79 @@ where
     }
 
     fn hostname(&self) -> syscall::UtsField {
-        self.shared.container.hostname()
+        self.shared.current_uts().hostname()
     }
 
     fn domainname(&self) -> syscall::UtsField {
-        self.shared.container.domainname()
+        self.shared.current_uts().domainname()
     }
 
     fn set_hostname(&mut self, name: syscall::UtsField) -> Result<(), Denied> {
-        self.shared.container.set_hostname(name);
+        self.shared.current_uts().set_hostname(name);
         Ok(())
     }
 
     fn set_domainname(&mut self, name: syscall::UtsField) -> Result<(), Denied> {
-        self.shared.container.set_domainname(name);
+        self.shared.current_uts().set_domainname(name);
         Ok(())
+    }
+
+    fn can_set_uts(&self, creds: &syscall::Credentials, user_ns: &syscall::UserNamespace) -> bool {
+        let uts = self.shared.current_uts();
+        user_ns.ns_capable(creds, uts.user_ns(), syscall::CAP_SYS_ADMIN)
+    }
+
+    fn unshare_namespaces(
+        &mut self,
+        flags: u64,
+        effective_user_ns: &syscall::UserNamespace,
+        new_pid_for_children: Option<&syscall::PidNamespace>,
+    ) -> Result<(), u64> {
+        self.shared
+            .namespaces
+            .apply_unshare(flags, effective_user_ns, new_pid_for_children)?;
+        self.shared.sync_proc_namespaces();
+        Ok(())
+    }
+
+    fn setns_namespace(
+        &mut self,
+        kind: helios_unix::NamespaceKind,
+        ns_id: u64,
+        caller_creds: &syscall::Credentials,
+        caller_user_ns: &syscall::UserNamespace,
+        caller_pid_ns: &syscall::PidNamespace,
+    ) -> Result<syscall::SetnsOutcome, u64> {
+        let outcome = self.shared.namespaces.apply_setns_nsfd(
+            kind,
+            ns_id,
+            caller_creds,
+            caller_user_ns,
+            caller_pid_ns,
+        )?;
+        self.shared.sync_proc_namespaces();
+        Ok(outcome)
+    }
+
+    fn setns_pidfd(
+        &mut self,
+        pid_ns_id: u64,
+        pid: NonZeroU32,
+        nstype: u64,
+        caller_creds: &syscall::Credentials,
+        caller_user_ns: &syscall::UserNamespace,
+        caller_pid_ns: &syscall::PidNamespace,
+    ) -> Result<syscall::SetnsOutcome, u64> {
+        let outcome = self.shared.namespaces.apply_setns_pidfd(
+            pid_ns_id,
+            pid,
+            nstype,
+            caller_creds,
+            caller_user_ns,
+            caller_pid_ns,
+        )?;
+        self.shared.sync_proc_namespaces();
+        Ok(outcome)
     }
 
     fn serialize_container_slices(&self) {
@@ -5347,6 +5589,9 @@ where
         u64,
     > {
         self.check_tcp_bind(local.port)?;
+        if !self.shared.current_net().allows_bind_ip(local.ip) {
+            return Err(syscall::EADDRNOTAVAIL);
+        }
         let service = self
             .shared
             .runtime_state
@@ -5405,6 +5650,9 @@ where
         timeout_nanos: u64,
     ) -> Result<Arc<OwnedTcpStream<crate::UnixNetwork<Net, VsockImpl>>>, u64> {
         self.check_tcp_open()?;
+        if !self.shared.current_net().allows_remote_ip(remote.ip) {
+            return Err(syscall::ENETUNREACH);
+        }
         let service = self
             .shared
             .runtime_state
@@ -5440,6 +5688,9 @@ where
         u64,
     > {
         self.check_tcp_open()?;
+        if !self.shared.current_net().allows_remote_ip(remote.ip) {
+            return Err(syscall::ENETUNREACH);
+        }
         let service = self
             .shared
             .runtime_state
@@ -5660,6 +5911,9 @@ where
         hop_limit: u8,
     ) -> Result<(Arc<OwnedUdpSocket<crate::UnixNetwork<Net, VsockImpl>>>, u16), u64> {
         self.check_udp_bind(local.port)?;
+        if !self.shared.current_net().allows_bind_ip(local.ip) {
+            return Err(syscall::EADDRNOTAVAIL);
+        }
         let service = self
             .shared
             .runtime_state
@@ -5678,6 +5932,9 @@ where
 
     fn udp_connect(&self, socket: Net::UdpSocket, remote: syscall::SocketAddr) -> Result<(), u64> {
         self.check_udp_open()?;
+        if !self.shared.current_net().allows_remote_ip(remote.ip) {
+            return Err(syscall::ENETUNREACH);
+        }
         let service = self
             .shared
             .runtime_state
@@ -5767,6 +6024,9 @@ where
         timeout_nanos: u64,
     ) -> Result<usize, u64> {
         self.check_udp_open()?;
+        if !self.shared.current_net().allows_remote_ip(remote.ip) {
+            return Err(syscall::ENETUNREACH);
+        }
         let service = self
             .shared
             .runtime_state
@@ -5794,6 +6054,15 @@ where
         timeout_nanos: u64,
     ) -> Result<usize, u64> {
         self.check_udp_open()?;
+        let net = self.shared.current_net();
+        if !net.allows_remote_ip(remote.ip) {
+            return Err(syscall::ENETUNREACH);
+        }
+        if let Some(src) = info.source
+            && !net.allows_bind_ip(src)
+        {
+            return Err(syscall::EADDRNOTAVAIL);
+        }
         let service = self
             .shared
             .runtime_state
@@ -5952,6 +6221,9 @@ where
         interface: [u8; 4],
     ) -> Result<(), u64> {
         self.check_multicast_v4()?;
+        if !self.shared.current_net().is_root() {
+            return Err(syscall::ENETUNREACH);
+        }
         let service = self
             .shared
             .runtime_state
@@ -5974,6 +6246,9 @@ where
         interface: [u8; 4],
     ) -> Result<(), u64> {
         self.check_multicast_v4()?;
+        if !self.shared.current_net().is_root() {
+            return Err(syscall::ENETUNREACH);
+        }
         let service = self
             .shared
             .runtime_state
@@ -5998,6 +6273,9 @@ where
     }
 
     async fn interface_mac(&self) -> Result<[u8; 6], u64> {
+        if !self.shared.current_net().is_root() {
+            return Ok([0; 6]);
+        }
         let service = self
             .shared
             .runtime_state
@@ -6011,6 +6289,12 @@ where
     }
 
     async fn list_ipv4_addresses(&self) -> Result<Vec<syscall::Ipv4InterfaceAddress>, u64> {
+        if !self.shared.current_net().is_root() {
+            return Ok(alloc::vec![syscall::Ipv4InterfaceAddress {
+                address: [127, 0, 0, 1],
+                prefix: 8,
+            }]);
+        }
         let service = self
             .shared
             .runtime_state
@@ -6058,6 +6342,9 @@ where
     }
 
     async fn list_ipv4_routes(&self) -> Result<Vec<syscall::Ipv4RouteEntry>, u64> {
+        if !self.shared.current_net().is_root() {
+            return Ok(Vec::new());
+        }
         let service = self
             .shared
             .runtime_state
@@ -6112,7 +6399,7 @@ where
 
     fn check_net_admin(&self) -> Result<(), u64> {
         const EPERM: u64 = 1;
-        if self.shared.grants.network_admin.is_none() {
+        if !self.shared.current_net().is_root() || self.shared.grants.network_admin.is_none() {
             return Err(EPERM);
         }
         Ok(())
@@ -6269,6 +6556,9 @@ where
         payload: &'a [u8],
         hop_limit: u8,
     ) -> Result<(), u64> {
+        if !self.shared.current_net().allows_remote_ip(destination) {
+            return Err(syscall::ENETUNREACH);
+        }
         let service = self
             .shared
             .runtime_state
@@ -6463,6 +6753,10 @@ where
             hangup: ready.hangup,
             error: ready.error,
         })
+    }
+
+    fn has_unix_bridge(&self, path: &str) -> bool {
+        self.shared.container.socket_bridge(path).is_some()
     }
 
     async fn unix_bridge_connect(
@@ -6741,6 +7035,36 @@ where
         }
         Ok((message.bytes, false, passed_rights))
     }
+
+    fn unix_socket_registry(&self) -> Option<&LinuxUnixSocketRegistry<Net, VsockImpl>> {
+        Some(&self.shared.unix_sockets)
+    }
+
+    async fn bind_unix_socket_path(
+        &self,
+        cwd: &str,
+        path: &str,
+        umask: u32,
+        creds: &syscall::Credentials,
+    ) -> Result<(u64, u64), u64> {
+        let now = self.shared.clock.lock().system_time_nanos();
+        self.shared
+            .container
+            .bind_unix_socket_at(cwd, path, umask, creds, now)
+            .await
+    }
+
+    async fn lookup_unix_socket_path(
+        &self,
+        cwd: &str,
+        path: &str,
+        creds: &syscall::Credentials,
+    ) -> Result<(u64, u64), u64> {
+        self.shared
+            .container
+            .lookup_unix_socket_at(cwd, path, creds)
+            .await
+    }
 }
 
 fn linux_errno_from_vsock_error(error: crate::VsockError) -> u64 {
@@ -6926,7 +7250,7 @@ where
     let mut nofollow = spec.flags & AT_SYMLINK_NOFOLLOW != 0;
 
     for depth in 0..=MAX_SHEBANG_DEPTH {
-        let fs = shared.container.filesystem();
+        let fs = shared.current_filesystem();
         let (resolved, trailing_slash) = match &target {
             ExecTarget::Resolved(path) => (fs.resolve(path).map_err(map_fs_error_to_exec)?, false),
             ExecTarget::Path { base_dir, raw_path } => Box::pin(fs.walk_path_for_caller(
@@ -6934,10 +7258,7 @@ where
                 raw_path,
                 !nofollow,
                 &current_creds,
-                Some(crate::ProcCaller {
-                    pid: shared.pid.get(),
-                    tid: shared.pid.get(),
-                }),
+                Some(shared.caller_for_path(base_dir, raw_path, shared.pid)),
             ))
             .await
             .map_err(map_fs_op_error_to_exec)?,
@@ -6997,7 +7318,7 @@ where
                 .ok_or(ExecError::InvalidFormat)?;
             let limit = user_end(native);
             let main_headers =
-                parse_elf_file_headers(fs, &file_desc, file_size, &head, abi, limit, false)
+                parse_elf_file_headers(&fs, &file_desc, file_size, &head, abi, limit, false)
                     .await
                     .map_err(|error| map_program_error_to_exec(&error))?;
             let interpreter = if let Some(interp_path) = main_headers.interpreter() {
@@ -7005,7 +7326,7 @@ where
                 let chroot_interp = apply_chroot_to_exec_path(&root_dir, interp_path);
                 let (interp_file, interp_size, interp_head) =
                     Box::pin(open_interpreter_in_container(
-                        fs,
+                        &fs,
                         &interp_base_dir,
                         &chroot_interp,
                         &current_creds,
@@ -7013,7 +7334,7 @@ where
                     .await
                     .map_err(map_fs_op_error_to_exec)?;
                 let interp_headers = parse_elf_file_headers(
-                    fs,
+                    &fs,
                     &interp_file,
                     interp_size,
                     &interp_head,
@@ -7178,6 +7499,12 @@ where
             .expect("the ABI names registers of this instruction set")
     }
 
+    fn program_counter(&self) -> u64 {
+        self.context
+            .register(self.shared.abi.program_counter_register())
+            .expect("the ABI names registers of this instruction set")
+    }
+
     fn spawn_thread(
         &mut self,
         child: Process<LinuxResources<Net, VsockImpl>>,
@@ -7201,21 +7528,23 @@ where
             .set_register(self.shared.registers.result, 0)
             .expect("the ABI names registers of this instruction set");
         let child_tid = child.tid().get();
-        let child_pid = self.shared.pid.get();
         let comm = process_comm_from_exe(&self.shared.exe_path);
-        self.shared.container.proc_registry().register_thread(
-            child_pid,
-            crate::ProcThreadRecord {
-                tid: child_tid,
-                comm,
-                state: 'R',
-                utime_ticks: 0,
-                stime_ticks: 0,
-            },
-        );
+        let mut thread_entries = Vec::with_capacity(self.shared.proc_entries.len());
+        for (reg, pid_in_ns, _) in &self.shared.proc_entries {
+            reg.register_thread(
+                *pid_in_ns,
+                crate::ProcThreadRecord {
+                    tid: child_tid,
+                    comm: comm.clone(),
+                    state: 'R',
+                    utime_ticks: 0,
+                    stime_ticks: 0,
+                },
+            );
+            thread_entries.push((reg.clone(), *pid_in_ns));
+        }
         let thread_proc_guard = ProcThreadGuard {
-            registry: self.shared.container.proc_registry().clone(),
-            pid: child_pid,
+            entries: thread_entries,
             tid: child_tid,
         };
         let child_platform = LinuxThreadPlatform::new(self.shared.clone(), child.tid());
@@ -7362,6 +7691,34 @@ where
             )
         };
         let child_signal_state = WasixSignalState::new();
+        let child_ns_set = self.shared.namespaces.derive_for_clone(
+            spawned.clone_ns_flags,
+            spawned.child.user_ns(),
+            spawned.child.pid_namespace().clone(),
+        );
+        let child_pid_chain = spawned.child.pid_chain().to_vec();
+        let child_uts_handle = child_ns_set.uts().state_handle().clone();
+        let child_proc_mounts = child_ns_set.mnt().filesystem().proc_mount_entries();
+        let mut child_proc_entries = Vec::with_capacity(child_pid_chain.len());
+        for (ns, pid_in_ns) in &child_pid_chain {
+            let ppid_in_ns = self
+                .shared
+                .pid_chain
+                .iter()
+                .find(|(pns, _)| pns.id() == ns.id())
+                .map_or(0, |(_, ppid)| ppid.get());
+            let reg = child_ns_set.registry().get_or_create_proc_registry(
+                ns,
+                &child_uts_handle,
+                child_proc_mounts.clone(),
+            );
+            child_proc_entries.push((reg, pid_in_ns.get(), ppid_in_ns));
+        }
+        let child_ppid = if spawned.entered_new_pid_ns {
+            0
+        } else {
+            self.shared.pid.get()
+        };
         let child_shared = Arc::new(LinuxShared {
             cpu: self.shared.cpu.clone(),
             timer: self.shared.timer.clone(),
@@ -7374,9 +7731,14 @@ where
             launched_instance: child_instance,
             signal_state: child_signal_state,
             container: self.shared.container.clone(),
+            namespaces: child_ns_set,
+            user_ns_handle: spawned.child.user_ns_handle(),
+            pid_chain: child_pid_chain,
+            proc_entries: child_proc_entries,
+            unix_sockets: self.shared.unix_sockets.clone(),
             grants: LinuxGrants::derive(self.shared.container.authority()),
             pid: spawned.child.pid(),
-            ppid: self.shared.pid.get(),
+            ppid: child_ppid,
             exe_path: self.shared.exe_path.clone(),
             argv: self.shared.argv.clone(),
             env: self.shared.env.clone(),
@@ -7453,7 +7815,7 @@ type NativeLinuxShared<CpuImpl, Net, StorageImpl, VsockImpl> = Arc<
 /// so rustc does not form an RPITIT type cycle through `drive_linux_process_lifecycle_boxed`.
 fn spawn_forked_child_task<CpuImpl, Net, StorageImpl, VsockImpl>(
     child_spawner: crate::InstanceSpawner<CpuImpl>,
-    container: Arc<crate::LinuxContainer<StorageImpl>>,
+    _container: Arc<crate::LinuxContainer<StorageImpl>>,
     parent_instance_id: crate::InstanceId,
     child_context: <CpuImpl::Native as NativeExecution>::Context,
     child_proc: Process<LinuxResources<Net, VsockImpl>>,
@@ -7466,10 +7828,11 @@ where
     VsockImpl: crate::ComponentVsockService,
 {
     let child_pid = child_proc.pid();
+    let child_pid_ns = child_proc.pid_namespace().clone();
     child_spawner
         .try_spawn_detached(async move {
             let mut guard = ChildExitSafetyGuard {
-                pids: container.pid_namespace().clone(),
+                pids: child_pid_ns.clone(),
                 pid: child_pid,
                 completed: false,
             };
@@ -7486,9 +7849,7 @@ where
                 Err(_) => helios_unix::ChildTermination::Killed,
             };
             guard.completed = true;
-            container
-                .pid_namespace()
-                .mark_exited(child_pid, termination);
+            child_pid_ns.mark_exited(child_pid, termination);
         })
         .map_err(|error| {
             tracing::warn!(
@@ -7824,6 +8185,54 @@ where
     }
 }
 
+/// Delivers `SIGSYS` (`SYS_SECCOMP`) for `SECCOMP_RET_TRAP` without
+/// overwriting the original syscall registers. Returns `true` when the thread
+/// group terminated.
+async fn handle_seccomp_trap<CpuImpl, Net, StorageImpl, VsockImpl, Context>(
+    process: &mut Process<LinuxResources<Net, VsockImpl>>,
+    context: &mut Context,
+    shared: &LinuxShared<CpuImpl, Net, StorageImpl, VsockImpl, Context::Space>,
+    instance_id: crate::InstanceId,
+    trap: syscall::SeccompTrap,
+) -> bool
+where
+    CpuImpl: Cpu + Clone,
+    Net: ComponentHostNetwork,
+    StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
+    Context: UserContext,
+{
+    let mut memory = shared.linux_memory(Some(
+        shared.stack_growth(process.limit(Resource::Stack).current),
+    ));
+    match process
+        .deliver_seccomp_trap(trap, context, &mut memory, shared.sigreturn_trampoline)
+        .await
+    {
+        SignalDelivery::Delivered => false,
+        SignalDelivery::Terminated { signal, .. } => {
+            tracing::debug!(
+                target: "helios_kernel::linux",
+                instance = ?instance_id,
+                tid = process.tid().get(),
+                syscall = trap.syscall,
+                arch = trap.arch,
+                data = trap.data,
+                signal = signal.raw(),
+                "Linux thread terminated by seccomp SIGSYS"
+            );
+            process.terminate_group(helios_unix::ChildTermination::Signaled(
+                helios_unix::SignalTermination {
+                    signal: signal.raw(),
+                    core_dumped: false,
+                },
+            ));
+            true
+        }
+        SignalDelivery::None | SignalDelivery::Stopped(_) => false,
+    }
+}
+
 /// Resolves one demand-paged backing fault (`page_va`) inside `space` using
 /// `container`'s filesystem, [`crate::FilePageCache`], and `shared_mem`.
 ///
@@ -7831,10 +8240,15 @@ where
 /// syscall memory copies (`ContainerBacking::resolve_page`) so both follow the
 /// exact same EOF (`SIGBUS`), clean page-cache sharing, private COW, and
 /// `MAP_SHARED` coherence rules.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "backing fault resolution requires address space, shared_mem, container, current mount-ns filesystem, dns_servers, vma, page_va, and write flag"
+)]
 async fn resolve_backing_page_in_container<Space: UserSpace, StorageImpl: crate::Storage>(
     space: &Space,
     shared_mem: &spin::Mutex<SharedMemoryTable>,
     container: &crate::LinuxContainer<StorageImpl>,
+    filesystem: &crate::ContainerFilesystem<StorageImpl>,
     dns_servers: &[crate::NetworkIpAddress],
     vma: syscall::VmaBacking<FsDescriptor>,
     page_va: VirtAddr,
@@ -7878,7 +8292,7 @@ async fn resolve_backing_page_in_container<Space: UserSpace, StorageImpl: crate:
                     .map(|s| s.size)
                     .map_err(|_| BackingFaultError::Bus)?
             } else {
-                match container.filesystem().stat_descriptor(&vma.file).await {
+                match filesystem.stat_descriptor(&vma.file).await {
                     Ok(info) => info.metadata.size,
                     Err(syscall::FsOpError::Fs(FsError::NoEntry)) => container
                         .synthetic_etc_file(&vma.file.path, dns_servers)
@@ -7915,11 +8329,8 @@ async fn resolve_backing_page_in_container<Space: UserSpace, StorageImpl: crate:
                 // duplicate frame allocation.
                 if !is_memfd
                     && !vma.may_write
-                    && !container.filesystem().is_writable_path(&vma.file.path)
-                    && let Ok(Some(clean)) = container
-                        .filesystem()
-                        .read_page_cached(&vma.file, page_idx)
-                        .await
+                    && !filesystem.is_writable_path(&vma.file.path)
+                    && let Ok(Some(clean)) = filesystem.read_page_cached(&vma.file, page_idx).await
                 {
                     return match space.attach_cow_frame(page_va, clean) {
                         Ok(()) | Err(NativeError::Overlap) => Ok(()),
@@ -7933,15 +8344,12 @@ async fn resolve_backing_page_in_container<Space: UserSpace, StorageImpl: crate:
                 let frame_res = if is_memfd {
                     obj.get_or_alloc_frame(page_idx)
                 } else {
-                    match container
-                        .filesystem()
-                        .read_page_cached(&vma.file, page_idx)
-                        .await
-                    {
+                    match filesystem.read_page_cached(&vma.file, page_idx).await {
                         Ok(Some(clean)) => obj.load_from_clean_frame(page_idx, clean),
                         Ok(None) => {
                             let bytes = read_backing_bytes_in_container(
                                 container,
+                                filesystem,
                                 dns_servers,
                                 &vma.file,
                                 page_file_off,
@@ -7996,11 +8404,7 @@ async fn resolve_backing_page_in_container<Space: UserSpace, StorageImpl: crate:
                 });
 
             if !is_memfd && !has_dirty_shared {
-                match container
-                    .filesystem()
-                    .read_page_cached(&vma.file, page_idx)
-                    .await
-                {
+                match filesystem.read_page_cached(&vma.file, page_idx).await {
                     Ok(Some(clean)) => {
                         if needs_zero_tail {
                             let priv_frame =
@@ -8056,6 +8460,7 @@ async fn resolve_backing_page_in_container<Space: UserSpace, StorageImpl: crate:
             // unflushed `MAP_SHARED` dirty overlays.
             let bytes = read_backing_bytes_in_container(
                 container,
+                filesystem,
                 dns_servers,
                 &vma.file,
                 page_file_off,
@@ -8077,6 +8482,7 @@ async fn resolve_backing_page_in_container<Space: UserSpace, StorageImpl: crate:
 
 async fn read_backing_bytes_in_container<StorageImpl: crate::Storage>(
     container: &crate::LinuxContainer<StorageImpl>,
+    filesystem: &crate::ContainerFilesystem<StorageImpl>,
     dns_servers: &[crate::NetworkIpAddress],
     file: &FsDescriptor,
     offset: u64,
@@ -8087,11 +8493,7 @@ async fn read_backing_bytes_in_container<StorageImpl: crate::Storage>(
     {
         return container.memfds().read_at(id, offset, max_bytes).ok();
     }
-    match container
-        .filesystem()
-        .read_descriptor_at(file, offset, max_bytes)
-        .await
-    {
+    match filesystem.read_descriptor_at(file, offset, max_bytes).await {
         Ok(bytes) => {
             if !bytes.is_empty()
                 && let Some(id) = file.identity
@@ -8167,10 +8569,12 @@ where
         .network_service()
         .map(|service| service.dns_servers())
         .unwrap_or_default();
+    let fs = shared.current_filesystem();
     match resolve_backing_page_in_container(
         &*shared.space,
         &shared.shared_mem,
         &shared.container,
+        &fs,
         &dns_servers,
         vma,
         page_va,
@@ -8500,6 +8904,19 @@ where
                         let prepared = prepared_exec
                             .expect("SyscallOutcome::Exec follows Thread::prepare_exec");
                         return ThreadRunEnd::Exec(prepared, process);
+                    }
+                    CallEnd::Done(ControlFlow::Continue(SyscallOutcome::SeccompTrap(trap))) => {
+                        if handle_seccomp_trap(
+                            &mut process,
+                            &mut context,
+                            &shared,
+                            instance_id,
+                            trap,
+                        )
+                        .await
+                        {
+                            break;
+                        }
                     }
                     CallEnd::Done(ControlFlow::Break(_)) => break,
                     CallEnd::Stopped => {}
@@ -9420,47 +9837,70 @@ where
     VsockImpl: crate::ComponentVsockService,
 {
     let _root_guard = root_guard;
+    shared
+        .container
+        .namespaces_root()
+        .registry()
+        .register_process_set(&shared.pid_chain, &shared.namespaces);
     let _proc_guard = ProcProcessGuard {
-        registry: shared.container.proc_registry().clone(),
-        pid: process.pid().get(),
+        entries: shared
+            .proc_entries
+            .iter()
+            .map(|(reg, pid_in_ns, _)| (reg.clone(), *pid_in_ns))
+            .collect(),
+        ns_registry: shared.container.namespaces_root().registry().clone(),
+        pid_chain: shared.pid_chain.clone(),
     };
     loop {
         let cpu = shared.cpu.clone();
         let pid = process.pid();
         {
             let comm = process_comm_from_exe(&shared.exe_path);
-            let mut rec = crate::ProcProcessRecord::minimal(
-                pid.get(),
-                shared.ppid,
-                comm,
-                shared.exe_path.clone(),
-            );
-            rec.pgid = shared.proc_signals.pgid();
-            rec.sid = pid.get();
-            rec.argv = shared.argv.clone();
-            rec.env = shared.env.clone();
-            rec.auxv = shared.auxv.clone();
-            rec.cwd = shared.cwd_handle.lock().clone();
-            rec.credentials = shared.credentials_handle.lock().clone();
-            rec.fds = snapshot_process_fds(&shared.descriptors_handle.lock());
-            if let Some(existing) = shared.container.proc_registry().process(pid.get()) {
-                rec.oom_score_adj = existing.oom_score_adj;
-                rec.oom_score_adj_min = existing.oom_score_adj_min;
-            } else if shared.ppid != 0
-                && let Some(parent) = shared.container.proc_registry().process(shared.ppid)
-            {
-                rec.oom_score_adj = parent.oom_score_adj;
-                rec.oom_score_adj_min = parent.oom_score_adj_min;
-            }
+            let pgid = shared.proc_signals.pgid();
+            let cwd = shared.cwd_handle.lock().clone();
+            let creds = shared.credentials_handle.lock().clone();
+            let fds = snapshot_process_fds(&shared.descriptors_handle.lock());
+            let user_ns = shared.current_user_ns();
+            let ns_ids = shared.proc_ns_ids();
             let initial_maps = shared.maps.lock().clone();
             let maps_snapshot = shared.maps_source.snapshot();
             let live_maps =
                 build_live_proc_maps(&*shared.space, shared.user, &initial_maps, &maps_snapshot);
-            populate_proc_maps(&mut rec, live_maps);
-            rec.vm_rss_bytes = shared.space.resident_bytes();
-            rec.vm_swap_bytes = shared.space.swapped_bytes();
-            rec.swap_space_id = shared.swap_registration.space_id();
-            shared.container.proc_registry().register_process(rec);
+            let vm_rss_bytes = shared.space.resident_bytes();
+            let vm_swap_bytes = shared.space.swapped_bytes();
+            let swap_space_id = shared.swap_registration.space_id();
+            for (reg, pid_in_ns, ppid_in_ns) in &shared.proc_entries {
+                let mut rec = crate::ProcProcessRecord::minimal(
+                    *pid_in_ns,
+                    *ppid_in_ns,
+                    comm.clone(),
+                    shared.exe_path.clone(),
+                );
+                rec.pgid = pgid;
+                rec.sid = *pid_in_ns;
+                rec.argv = shared.argv.clone();
+                rec.env = shared.env.clone();
+                rec.auxv = shared.auxv.clone();
+                rec.cwd = cwd.clone();
+                rec.credentials = creds.clone();
+                rec.user_ns = user_ns.clone();
+                rec.ns_ids = ns_ids;
+                rec.fds = fds.clone();
+                if let Some(existing) = reg.process(*pid_in_ns) {
+                    rec.oom_score_adj = existing.oom_score_adj;
+                    rec.oom_score_adj_min = existing.oom_score_adj_min;
+                } else if *ppid_in_ns != 0
+                    && let Some(parent) = reg.process(*ppid_in_ns)
+                {
+                    rec.oom_score_adj = parent.oom_score_adj;
+                    rec.oom_score_adj_min = parent.oom_score_adj_min;
+                }
+                populate_proc_maps(&mut rec, live_maps.clone());
+                rec.vm_rss_bytes = vm_rss_bytes;
+                rec.vm_swap_bytes = vm_swap_bytes;
+                rec.swap_space_id = swap_space_id;
+                reg.register_process(rec);
+            }
         }
         let observer = process.observer();
         let proc_signals = process.process_signals();
@@ -9548,10 +9988,11 @@ where
                     secure,
                 } => {
                     let native = cpu.native().map_err(native_unavailable)?;
+                    let exec_fs = shared.current_filesystem();
                     let mapped = Box::pin(map_linux_image(
                         native,
                         shared.runtime_state.root_entropy(),
-                        shared.container.filesystem(),
+                        &exec_fs,
                         &executable,
                         &argv,
                         &env,
@@ -9597,6 +10038,11 @@ where
                         launched_instance: shared.launched_instance.clone(),
                         signal_state: shared.signal_state.clone(),
                         container: shared.container.clone(),
+                        namespaces: shared.namespaces.clone(),
+                        user_ns_handle: exec_proc.user_ns_handle(),
+                        pid_chain: shared.pid_chain.clone(),
+                        proc_entries: shared.proc_entries.clone(),
+                        unix_sockets: shared.unix_sockets.clone(),
                         grants: LinuxGrants::derive(shared.container.authority()),
                         pid: exec_proc.pid(),
                         ppid: shared.ppid,
@@ -9906,6 +10352,7 @@ where
     pub(super) argv: ProgramArgv,
     pub(super) env: Vec<(String, String)>,
     pub(super) container: Arc<crate::LinuxContainer<StorageImpl>>,
+    pub(super) unix_sockets: LinuxUnixSocketRegistry<Net, VsockImpl>,
     pub(super) credentials: Option<syscall::Credentials>,
     pub(super) cwd: Option<String>,
     pub(super) inherited_sockets: crate::InheritedSockets,
@@ -9937,6 +10384,7 @@ where
         argv,
         env,
         container,
+        unix_sockets,
         credentials,
         cwd,
         inherited_sockets,
@@ -10079,9 +10527,9 @@ where
             .into_slots(),
         DescriptorOrigin::SameProcess(table) => table.into_slots(),
     };
-    let unix_sockets =
+    let inherited_unix_sockets =
         inherited_sockets_to_unix_sockets(&exec_context.runtime_state, inherited_sockets)?;
-    for (index, socket) in unix_sockets.into_iter().enumerate() {
+    for (index, socket) in inherited_unix_sockets.into_iter().enumerate() {
         let fd = 3 + index;
         if table.entries.len() <= fd {
             table.entries.resize(fd + 1, None);
@@ -10107,6 +10555,7 @@ where
             memory_bytes: crate::machine_memory().usable_bytes as u64,
             futex: container.futex_table().clone(),
             pids: Some(container.pid_namespace().clone()),
+            user_ns: Some(container.namespaces_root().root_user_ns().clone()),
             memory_id: Some(instance_id.raw()),
             cwd: initial_cwd,
             ..Start::default()
@@ -10135,6 +10584,10 @@ where
         crate::MemoryOwner::new(instance_id.raw()),
         exec_context.runtime_state.uptime_nanos(cpu.now().ticks()),
     ));
+    let root_ns_set = container.namespaces_root().root_set();
+    let root_pid_chain = process.pid_chain().to_vec();
+    let root_proc_entries = alloc::vec![(container.proc_registry().clone(), pid.get(), 0)];
+    let root_user_ns_handle = process.user_ns_handle();
     let shared = Arc::new(LinuxShared {
         cpu: cpu.clone(),
         timer: exec_context.timer.clone(),
@@ -10147,6 +10600,11 @@ where
         launched_instance,
         signal_state,
         container,
+        namespaces: root_ns_set,
+        user_ns_handle: root_user_ns_handle,
+        pid_chain: root_pid_chain,
+        proc_entries: root_proc_entries,
+        unix_sockets,
         grants,
         pid,
         ppid: 0,
@@ -11468,6 +11926,7 @@ mod tests {
                 &*mapped.space,
                 &interp_shared_mem,
                 &container,
+                container.filesystem(),
                 &[],
                 syscall::VmaBacking::File(syscall::FileVmaLookup {
                     start: interp_vma.start,
@@ -12837,6 +13296,7 @@ mod tests {
                     self.space,
                     self.shared_mem,
                     self.container,
+                    self.container.filesystem(),
                     &[],
                     vma,
                     page_va,
@@ -13148,6 +13608,7 @@ mod tests {
                 &**space,
                 shared_mem,
                 &container,
+                container.filesystem(),
                 &[],
                 vma,
                 VirtAddr::new(addr as usize),
@@ -13749,6 +14210,7 @@ mod tests {
                 space,
                 sm,
                 &container,
+                container.filesystem(),
                 &[],
                 vma,
                 VirtAddr::new(addr as usize),
@@ -14015,6 +14477,11 @@ mod tests {
             launched_instance,
             signal_state: WasixSignalState::new(),
             container: Arc::clone(&container),
+            namespaces: container.namespaces_root().root_set(),
+            user_ns_handle: process.user_ns_handle(),
+            pid_chain: process.pid_chain().to_vec(),
+            proc_entries: alloc::vec![(container.proc_registry().clone(), pid.get(), 0)],
+            unix_sockets: LinuxUnixSocketRegistry::new(),
             grants: LinuxGrants::derive(&root_auth),
             pid,
             ppid: 0,
@@ -14983,6 +15450,694 @@ mod tests {
     }
 
     #[test]
+    fn named_unix_sockets_container_vfs_isolation_permissions_and_bridge_precedence() {
+        use crate::test_support::UnsupportedStorage;
+        use crate::vfs::{MountGrant, MountSharing, MountedFs};
+        use crate::{
+            BOOT_DEVICE, BootFs, ContainerConfig, ContainerId, ContainerMountSharing,
+            ContainerMountSpec, EmbeddedBootFs, GuestIsa, LinuxContainer, MemoryFs, MountTable,
+            Namespace, SharedOwner,
+        };
+        use helios_hal::cpu::ProcessorId;
+        use helios_hal::fs::{FileSystem, FileSystemRights, FsPath, NodeKind};
+        use helios_hal::watchdog::ProgressCounter;
+        use helios_linux::syscall::{Credentials, Start, UtsField};
+
+        let _pool_turn = crate::memory::test_pool::serialise();
+
+        // Host namespace with isolated writable MemoryFs roots for Container A and Container B,
+        // plus a read-only MemoryFs mounted at `/ro`.
+        let boot_fs = BootFs::new(EmbeddedBootFs::new(&[], &[]), BOOT_DEVICE);
+        let host_ns = Namespace::<UnsupportedStorage>::new(MountTable::new(boot_fs, 8));
+        let root_auth = ProcessAuthority::root();
+        let rw = FileSystemRights::READ | FileSystemRights::WRITE;
+
+        let mount_mem =
+            |point: &str, rights: FileSystemRights, sharing: MountSharing| -> MemoryFs {
+                let fs = MemoryFs::new(host_ns.table().allocate_device());
+                let cap = root_auth.derive_mount_cap(point).unwrap();
+                poll_ready(host_ns.mount(
+                    &cap,
+                    MountedFs::Memory(fs.clone()),
+                    MountGrant { rights, sharing },
+                ))
+                .expect("mount memory fs");
+                fs
+            };
+
+        let fs_a = mount_mem("/root_a", rw, MountSharing::Private);
+        let fs_b = mount_mem("/root_b", rw, MountSharing::Private);
+        let _fs_ro = mount_mem("/ro_src", FileSystemRights::READ, MountSharing::Shared);
+
+        let payer = crate::StoragePayer::for_test();
+        poll_ready(fs_a.create_directory(FsPath::new("tmp").unwrap(), 0, &payer)).unwrap();
+        poll_ready(fs_a.create_directory(FsPath::new("run").unwrap(), 0, &payer)).unwrap();
+        poll_ready(fs_a.create_directory(FsPath::new("ro").unwrap(), 0, &payer)).unwrap();
+        poll_ready(fs_a.open(
+            FsPath::new("tmp/regular").unwrap(),
+            helios_hal::fs::OpenFlags::CREATE,
+            0,
+            &payer,
+        ))
+        .unwrap();
+        poll_ready(fs_a.symlink(
+            "/tmp/SingletonSocket",
+            FsPath::new("tmp/link.sock").unwrap(),
+            0,
+            &payer,
+        ))
+        .unwrap();
+        poll_ready(fs_b.create_directory(FsPath::new("tmp").unwrap(), 0, &payer)).unwrap();
+
+        let (_bridge_listener, bridge_connector) = crate::ipc_listener(4);
+        let rwx = DirectoryAuthorityRights::all();
+        let container_a = Arc::new(
+            poll_ready(LinuxContainer::create(
+                ContainerId::new(core::num::NonZeroU64::new(101).unwrap()),
+                &root_auth,
+                &host_ns,
+                ProcessAuthority::root(),
+                ContainerConfig {
+                    root: ContainerMountSpec {
+                        source_path: String::from("/root_a"),
+                        target_path: String::from("/"),
+                        rights: rwx,
+                        sharing: ContainerMountSharing::Private,
+                    },
+                    mounts: alloc::vec![ContainerMountSpec {
+                        source_path: String::from("/ro_src"),
+                        target_path: String::from("/ro"),
+                        rights: DirectoryAuthorityRights::READ | DirectoryAuthorityRights::EXECUTE,
+                        sharing: ContainerMountSharing::Shared,
+                    }],
+                    shared_owner: SharedOwner { uid: 0, gid: 0 },
+                    credentials: Credentials::root(),
+                    hostname: UtsField::from_bytes(b"box-a").unwrap(),
+                    domainname: UtsField::from_bytes(b"").unwrap(),
+                    socket_bridges: alloc::vec![crate::ContainerSocketBridge {
+                        path: String::from("/run/wayland-0"),
+                        connector: bridge_connector,
+                    }],
+                },
+            ))
+            .expect("create container A"),
+        );
+        let container_b = Arc::new(
+            poll_ready(LinuxContainer::create(
+                ContainerId::new(core::num::NonZeroU64::new(102).unwrap()),
+                &root_auth,
+                &host_ns,
+                ProcessAuthority::root(),
+                ContainerConfig {
+                    root: ContainerMountSpec {
+                        source_path: String::from("/root_b"),
+                        target_path: String::from("/"),
+                        rights: rwx,
+                        sharing: ContainerMountSharing::Private,
+                    },
+                    mounts: Vec::new(),
+                    shared_owner: SharedOwner { uid: 0, gid: 0 },
+                    credentials: Credentials::root(),
+                    hostname: UtsField::from_bytes(b"box-b").unwrap(),
+                    domainname: UtsField::from_bytes(b"").unwrap(),
+                    socket_bridges: Vec::new(),
+                },
+            ))
+            .expect("create container B"),
+        );
+
+        let cpu = NativeTestCpu {
+            isa: helios_hal::native::InstructionSet::X86_64,
+            user_end: 1usize << 32,
+        };
+        let executor = crate::Executor::new(
+            crate::ExecutorGroup::new(crate::test_support::single_node_pool(1)),
+            ProgressCounter::new(),
+            ProcessorId::new(0),
+        );
+        let spawner = executor.spawner(cpu.clone());
+        let timer = executor.timer(cpu.clone());
+        let runtime_state: HostRuntimeState<
+            NativeTestCpu,
+            crate::test_support::TestNetworkService,
+            UnsupportedStorage,
+            crate::NoVsock,
+        > = crate::RuntimeState::new(
+            cpu.timebase(),
+            1,
+            0,
+            crate::BootPayload::for_tests(),
+            GuestIsa::for_build_target(
+                crate::test_support::TestCpu::with_entropy(0).native_feature_probe(),
+            ),
+        );
+        runtime_state.install_root_entropy(triomphe::Arc::new(
+            crate::RootEntropy::from_platform(
+                &cpu,
+                None,
+                None,
+                crate::MachineGeneration::new(None),
+            )
+            .expect("test CPU has entropy"),
+        ));
+        let instance_registry = crate::InstanceRegistry::new();
+
+        let make_proc_env = |name: &str,
+                             pid_num: u32,
+                             container: Arc<LinuxContainer<UnsupportedStorage>>,
+                             unix_sockets: LinuxUnixSocketRegistry<
+            crate::test_support::TestNetworkService,
+            crate::NoVsock,
+        >,
+                             creds: Credentials,
+                             cwd: Option<&str>| {
+            let launched = instance_registry.register(name, 1);
+            let iid = launched.id();
+            let inst_spawner = spawner.instance_spawner(crate::TaskFunding::Instance, &launched);
+            let space = Arc::new(cpu.create_space().expect("create space"));
+            let scratch = 0x20_0000u64;
+            space
+                .map(
+                    VirtRange::new(VirtAddr::new(scratch as usize), 4 * PhysFrame::SIZE),
+                    &[],
+                    PageFlags::READ | PageFlags::WRITE,
+                )
+                .expect("map scratch");
+            let native_spaces = crate::NativeSpaceRegistry::new();
+            let swap_registration = Arc::new(native_spaces.register(
+                Arc::clone(&space),
+                crate::MemoryOwner::new(iid.raw()),
+                0,
+            ));
+            let pid = NonZeroU32::new(pid_num).unwrap();
+            let proc = Process::<
+                LinuxResources<crate::test_support::TestNetworkService, crate::NoVsock>,
+            >::with_descriptors(
+                Abi::X86_64,
+                pid,
+                0x10_0000,
+                syscall::standard_streams::<
+                    LinuxResources<crate::test_support::TestNetworkService, crate::NoVsock>,
+                >(),
+                Start {
+                    credentials: creds,
+                    cwd: cwd.map(String::from),
+                    ..Start::default()
+                },
+            );
+            let exec_context = ProgramExecContext {
+                cpu: cpu.clone(),
+                timer: timer.clone(),
+                spawner: spawner.clone(),
+                runtime_state: runtime_state.clone(),
+                instance_registry: instance_registry.clone(),
+                parent_instance_id: None,
+                read_serial: |_, _| {},
+                write_serial: crate::DebugSerialWriter::of::<super::test_store::DiscardPort>(),
+            };
+            let output_mode = OutputMode::Serial;
+            let tty = LinuxTtyState::new(&root_auth, &output_mode, iid);
+            let shared = Arc::new(LinuxShared {
+                cpu: cpu.clone(),
+                timer: timer.clone(),
+                spawner: inst_spawner,
+                runtime_state: runtime_state.clone(),
+                exec_runtime: LinuxExecRuntime {
+                    exec_context,
+                    native_spaces,
+                    wasm: None,
+                },
+                read_serial: |_, _| {},
+                write_serial: crate::DebugSerialWriter::of::<super::test_store::DiscardPort>(),
+                output_mode,
+                launched_instance: launched,
+                signal_state: WasixSignalState::new(),
+                namespaces: container.namespaces_root().root_set(),
+                user_ns_handle: proc.user_ns_handle(),
+                pid_chain: proc.pid_chain().to_vec(),
+                proc_entries: alloc::vec![(container.proc_registry().clone(), pid.get(), 0)],
+                container,
+                unix_sockets,
+                grants: LinuxGrants::derive(&root_auth),
+                pid,
+                ppid: 0,
+                exe_path: String::from("/bin/test"),
+                argv: alloc::vec![String::from("/bin/test")],
+                env: Vec::new(),
+                auxv: Vec::new(),
+                cwd_handle: proc.cwd_handle(),
+                descriptors_handle: proc.descriptors_handle(),
+                credentials_handle: proc.credentials_handle(),
+                maps_source: proc.maps_source(),
+                proc_signals: proc.process_signals(),
+                tty: spin::Mutex::new(tty),
+                serial_peek: spin::Mutex::new(Vec::new()),
+                clock: spin::Mutex::new(crate::KernelClock::new(
+                    cpu.clone(),
+                    runtime_state.clone(),
+                )),
+                abi: Abi::X86_64,
+                registers: Abi::X86_64.system_call_registers(),
+                user: cpu.user_range(),
+                stack_top: 0x80_0000,
+                stack_base: 0x70_0000,
+                image_end: 0x10_0000,
+                sigreturn_trampoline: 0,
+                maps: spin::Mutex::new(Vec::new()),
+                space: Arc::clone(&space),
+                swap_registration,
+                shared_mem: Arc::new(spin::Mutex::new(SharedMemoryTable::new())),
+                process_cpu_ticks: AtomicU64::new(0),
+                process_sys_ticks: AtomicU64::new(0),
+                peak_rss_kib: AtomicU64::new(0),
+                syslog_cursor: spin::Mutex::new(0),
+                syslog_clear_after: AtomicU64::new(0),
+                fatal_error: spin::Mutex::new(None),
+                exec_handoff: spin::Mutex::new(None),
+                running_tasks: AtomicUsize::new(0),
+                tasks_drained: helios_sync::Notify::new(),
+            });
+            let platform = LinuxThreadPlatform::new(Arc::clone(&shared), pid);
+            (proc, shared, platform, space, scratch)
+        };
+
+        let reg_a = LinuxUnixSocketRegistry::new();
+        let reg_b = LinuxUnixSocketRegistry::new();
+
+        let (mut proc_a, shared_a, mut plat_a, space_a, scratch_a) = make_proc_env(
+            "srv-a",
+            1,
+            Arc::clone(&container_a),
+            reg_a.clone(),
+            Credentials::root(),
+            Some("/tmp"),
+        );
+        let unpriv = Credentials::for_ids(1000, 1000, Vec::new());
+        let (mut proc_a_unpriv, shared_a_u, mut plat_a_u, space_a_u, scratch_a_u) = make_proc_env(
+            "cli-a-unpriv",
+            2,
+            Arc::clone(&container_a),
+            reg_a.clone(),
+            unpriv,
+            Some("/tmp"),
+        );
+        let (mut proc_b, shared_b, mut plat_b, space_b, scratch_b) = make_proc_env(
+            "cli-b",
+            1,
+            Arc::clone(&container_b),
+            reg_b,
+            Credentials::root(),
+            Some("/tmp"),
+        );
+        let mut thread = DummyThread;
+
+        const SYS_CLOSE: u64 = 3;
+        const SYS_SOCKET: u64 = 41;
+        const SYS_CONNECT: u64 = 42;
+        const SYS_ACCEPT4: u64 = 288;
+        const SYS_BIND: u64 = 49;
+        const SYS_LISTEN: u64 = 50;
+        const SYS_GETPEERNAME: u64 = 52;
+        const SYS_UMASK: u64 = 95;
+        const SYS_UNLINKAT: u64 = 263;
+        const SYS_FCHMODAT: u64 = 268;
+        const AT_FDCWD: u64 = (-100i64) as u64;
+        const AF_UNIX: u64 = 1;
+        const SOCK_STREAM: u64 = 1;
+        const SOCK_NONBLOCK: u64 = 0o4000;
+
+        let neg = |e: u64| e.wrapping_neg();
+        let run_sys = |proc: &mut Process<
+            LinuxResources<crate::test_support::TestNetworkService, crate::NoVsock>,
+        >,
+                       shared: &Arc<
+            LinuxShared<
+                NativeTestCpu,
+                crate::test_support::TestNetworkService,
+                UnsupportedStorage,
+                crate::NoVsock,
+                NativeSpace<DummyTables>,
+            >,
+        >,
+                       plat: &mut LinuxThreadPlatform<
+            NativeTestCpu,
+            crate::test_support::TestNetworkService,
+            UnsupportedStorage,
+            crate::NoVsock,
+            NativeSpace<DummyTables>,
+        >,
+                       thr: &mut DummyThread,
+                       number: u64,
+                       arguments: [u64; 6]|
+         -> u64 {
+            let mut memory = shared.linux_memory(None);
+            match poll_ready(syscall::dispatch(
+                proc,
+                Call { number, arguments },
+                &mut memory,
+                thr,
+                plat,
+            )) {
+                ControlFlow::Continue(SyscallOutcome::Return(v)) => v,
+                other => panic!("unexpected outcome for #{number}: {other:?}"),
+            }
+        };
+        let write_sa_path =
+            |space: &Arc<NativeSpace<DummyTables>>, addr: u64, path: &[u8]| -> u64 {
+                let mut raw = alloc::vec![0u8; 2 + path.len() + 1];
+                raw[0..2].copy_from_slice(&(AF_UNIX as u16).to_le_bytes());
+                raw[2..2 + path.len()].copy_from_slice(path);
+                space.write(VirtAddr::new(addr as usize), &raw).unwrap();
+                raw.len() as u64
+            };
+        let write_sa_abs = |space: &Arc<NativeSpace<DummyTables>>, addr: u64, name: &[u8]| -> u64 {
+            let mut raw = alloc::vec![0u8; 3 + name.len()];
+            raw[0..2].copy_from_slice(&(AF_UNIX as u16).to_le_bytes());
+            raw[2] = 0;
+            raw[3..3 + name.len()].copy_from_slice(name);
+            space.write(VirtAddr::new(addr as usize), &raw).unwrap();
+            raw.len() as u64
+        };
+
+        // 1. umask(0o077) -> bind("/tmp/SingletonSocket") creates S_IFSOCK with mode 0o700.
+        assert_eq!(
+            run_sys(
+                &mut proc_a,
+                &shared_a,
+                &mut plat_a,
+                &mut thread,
+                SYS_UMASK,
+                [0o077, 0, 0, 0, 0, 0],
+            ),
+            0o022
+        );
+        let srv_fd = run_sys(
+            &mut proc_a,
+            &shared_a,
+            &mut plat_a,
+            &mut thread,
+            SYS_SOCKET,
+            [AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, 0, 0, 0],
+        );
+        let sock_path_len = write_sa_path(&space_a, scratch_a, b"/tmp/SingletonSocket");
+        assert_eq!(
+            run_sys(
+                &mut proc_a,
+                &shared_a,
+                &mut plat_a,
+                &mut thread,
+                SYS_BIND,
+                [srv_fd, scratch_a, sock_path_len, 0, 0, 0],
+            ),
+            0
+        );
+        let meta = poll_ready(fs_a.stat(FsPath::new("tmp/SingletonSocket").unwrap())).unwrap();
+        assert_eq!(meta.kind, NodeKind::Socket);
+        let posix = fs_a
+            .unix_metadata(FsPath::new("tmp/SingletonSocket").unwrap())
+            .unwrap();
+        assert_eq!(posix.attributes.permissions & 0o7777, 0o700);
+        assert_eq!(
+            run_sys(
+                &mut proc_a,
+                &shared_a,
+                &mut plat_a,
+                &mut thread,
+                SYS_LISTEN,
+                [srv_fd, 4, 0, 0, 0, 0],
+            ),
+            0
+        );
+
+        // 2. Read-only mount refuses bind with EROFS; cross-ABI bridge path refuses bind with EADDRINUSE.
+        let tmp_sock = run_sys(
+            &mut proc_a,
+            &shared_a,
+            &mut plat_a,
+            &mut thread,
+            SYS_SOCKET,
+            [AF_UNIX, SOCK_STREAM, 0, 0, 0, 0],
+        );
+        let ro_len = write_sa_path(&space_a, scratch_a + 0x100, b"/ro/denied.sock");
+        assert_eq!(
+            run_sys(
+                &mut proc_a,
+                &shared_a,
+                &mut plat_a,
+                &mut thread,
+                SYS_BIND,
+                [tmp_sock, scratch_a + 0x100, ro_len, 0, 0, 0],
+            ),
+            neg(30), // EROFS
+        );
+        let bridge_len = write_sa_path(&space_a, scratch_a + 0x100, b"/run/wayland-0");
+        assert_eq!(
+            run_sys(
+                &mut proc_a,
+                &shared_a,
+                &mut plat_a,
+                &mut thread,
+                SYS_BIND,
+                [tmp_sock, scratch_a + 0x100, bridge_len, 0, 0, 0],
+            ),
+            neg(98), // EADDRINUSE (cannot spoof configured cross-ABI bridge)
+        );
+        // Connecting to a regular file returns ECONNREFUSED.
+        let reg_len = write_sa_path(&space_a, scratch_a + 0x100, b"/tmp/regular");
+        assert_eq!(
+            run_sys(
+                &mut proc_a,
+                &shared_a,
+                &mut plat_a,
+                &mut thread,
+                SYS_CONNECT,
+                [tmp_sock, scratch_a + 0x100, reg_len, 0, 0, 0],
+            ),
+            neg(111), // ECONNREFUSED
+        );
+
+        // 3. Unprivileged client in Container A gets EACCES on 0o700 socket; chmod 0o777 allows connect
+        //    via relative path AND via symlink, and getpeername returns listener's bound `/tmp/SingletonSocket`.
+        let u_cli = run_sys(
+            &mut proc_a_unpriv,
+            &shared_a_u,
+            &mut plat_a_u,
+            &mut thread,
+            SYS_SOCKET,
+            [AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, 0, 0, 0],
+        );
+        let rel_len = write_sa_path(&space_a_u, scratch_a_u, b"SingletonSocket");
+        assert_eq!(
+            run_sys(
+                &mut proc_a_unpriv,
+                &shared_a_u,
+                &mut plat_a_u,
+                &mut thread,
+                SYS_CONNECT,
+                [u_cli, scratch_a_u, rel_len, 0, 0, 0],
+            ),
+            neg(13), // EACCES
+        );
+        space_a
+            .write(
+                VirtAddr::new((scratch_a + 0x200) as usize),
+                b"/tmp/SingletonSocket\0",
+            )
+            .unwrap();
+        assert_eq!(
+            run_sys(
+                &mut proc_a,
+                &shared_a,
+                &mut plat_a,
+                &mut thread,
+                SYS_FCHMODAT,
+                [AT_FDCWD, scratch_a + 0x200, 0o777, 0, 0, 0],
+            ),
+            0
+        );
+        let link_len = write_sa_path(&space_a_u, scratch_a_u + 0x100, b"/tmp/link.sock");
+        assert_eq!(
+            run_sys(
+                &mut proc_a_unpriv,
+                &shared_a_u,
+                &mut plat_a_u,
+                &mut thread,
+                SYS_CONNECT,
+                [u_cli, scratch_a_u + 0x100, link_len, 0, 0, 0],
+            ),
+            0
+        );
+        // getpeername returns `/tmp/SingletonSocket` (server's bound address, not symlink path).
+        space_a_u
+            .write(
+                VirtAddr::new((scratch_a_u + 0x200) as usize),
+                &110u32.to_le_bytes(),
+            )
+            .unwrap();
+        assert_eq!(
+            run_sys(
+                &mut proc_a_unpriv,
+                &shared_a_u,
+                &mut plat_a_u,
+                &mut thread,
+                SYS_GETPEERNAME,
+                [u_cli, scratch_a_u + 0x204, scratch_a_u + 0x200, 0, 0, 0],
+            ),
+            0
+        );
+        let mut peer_len_b = [0u8; 4];
+        space_a_u
+            .read(
+                VirtAddr::new((scratch_a_u + 0x200) as usize),
+                &mut peer_len_b,
+            )
+            .unwrap();
+        let peer_len = u32::from_le_bytes(peer_len_b) as usize;
+        let mut peer_raw = alloc::vec![0u8; peer_len];
+        space_a_u
+            .read(VirtAddr::new((scratch_a_u + 0x204) as usize), &mut peer_raw)
+            .unwrap();
+        assert_eq!(&peer_raw[2..], b"/tmp/SingletonSocket\0");
+
+        let acc_fd = run_sys(
+            &mut proc_a,
+            &shared_a,
+            &mut plat_a,
+            &mut thread,
+            SYS_ACCEPT4,
+            [srv_fd, 0, 0, SOCK_NONBLOCK, 0, 0],
+        );
+        assert!((acc_fd as i64) >= 0);
+
+        // 4. Container isolation: Container A binds abstract `\0shared-svc`, Container B cannot
+        //    connect to Container A's abstract socket OR pathname socket, and can bind `\0shared-svc` itself.
+        let abs_srv_a = run_sys(
+            &mut proc_a,
+            &shared_a,
+            &mut plat_a,
+            &mut thread,
+            SYS_SOCKET,
+            [AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, 0, 0, 0],
+        );
+        let abs_len_a = write_sa_abs(&space_a, scratch_a + 0x300, b"shared-svc");
+        assert_eq!(
+            run_sys(
+                &mut proc_a,
+                &shared_a,
+                &mut plat_a,
+                &mut thread,
+                SYS_BIND,
+                [abs_srv_a, scratch_a + 0x300, abs_len_a, 0, 0, 0],
+            ),
+            0
+        );
+        assert_eq!(
+            run_sys(
+                &mut proc_a,
+                &shared_a,
+                &mut plat_a,
+                &mut thread,
+                SYS_LISTEN,
+                [abs_srv_a, 4, 0, 0, 0, 0],
+            ),
+            0
+        );
+
+        let cli_b = run_sys(
+            &mut proc_b,
+            &shared_b,
+            &mut plat_b,
+            &mut thread,
+            SYS_SOCKET,
+            [AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, 0, 0, 0],
+        );
+        let abs_len_b = write_sa_abs(&space_b, scratch_b, b"shared-svc");
+        assert_eq!(
+            run_sys(
+                &mut proc_b,
+                &shared_b,
+                &mut plat_b,
+                &mut thread,
+                SYS_CONNECT,
+                [cli_b, scratch_b, abs_len_b, 0, 0, 0],
+            ),
+            neg(111), // ECONNREFUSED: isolated from Container A's abstract namespace
+        );
+        let path_len_b = write_sa_path(&space_b, scratch_b + 0x100, b"/tmp/SingletonSocket");
+        assert_eq!(
+            run_sys(
+                &mut proc_b,
+                &shared_b,
+                &mut plat_b,
+                &mut thread,
+                SYS_CONNECT,
+                [cli_b, scratch_b + 0x100, path_len_b, 0, 0, 0],
+            ),
+            neg(2), // ENOENT: isolated from Container A's VFS
+        );
+        // Container B can bind the same abstract name in its own isolated namespace.
+        assert_eq!(
+            run_sys(
+                &mut proc_b,
+                &shared_b,
+                &mut plat_b,
+                &mut thread,
+                SYS_BIND,
+                [cli_b, scratch_b, abs_len_b, 0, 0, 0],
+            ),
+            0
+        );
+
+        // 5. Closing listener leaves pathname node on disk (stale -> ECONNREFUSED) until unlink().
+        assert_eq!(
+            run_sys(
+                &mut proc_a,
+                &shared_a,
+                &mut plat_a,
+                &mut thread,
+                SYS_CLOSE,
+                [srv_fd, 0, 0, 0, 0, 0],
+            ),
+            0
+        );
+        assert_eq!(
+            run_sys(
+                &mut proc_a,
+                &shared_a,
+                &mut plat_a,
+                &mut thread,
+                SYS_CONNECT,
+                [tmp_sock, scratch_a, sock_path_len, 0, 0, 0],
+            ),
+            neg(111), // ECONNREFUSED on stale socket file
+        );
+        assert_eq!(
+            run_sys(
+                &mut proc_a,
+                &shared_a,
+                &mut plat_a,
+                &mut thread,
+                SYS_UNLINKAT,
+                [AT_FDCWD, scratch_a + 0x200, 0, 0, 0, 0],
+            ),
+            0
+        );
+        assert_eq!(
+            run_sys(
+                &mut proc_a,
+                &shared_a,
+                &mut plat_a,
+                &mut thread,
+                SYS_BIND,
+                [tmp_sock, scratch_a, sock_path_len, 0, 0, 0],
+            ),
+            0
+        );
+
+        drop(executor);
+    }
+
+    #[test]
     fn linux_unix_bridge_transfers_dmabuf_sync_file_and_syncobj_end_to_end() {
         use core::pin::pin;
         use futures::channel::oneshot;
@@ -15298,6 +16453,11 @@ mod tests {
             launched_instance,
             signal_state: WasixSignalState::new(),
             container: Arc::clone(&container),
+            namespaces: container.namespaces_root().root_set(),
+            user_ns_handle: process.user_ns_handle(),
+            pid_chain: process.pid_chain().to_vec(),
+            proc_entries: alloc::vec![(container.proc_registry().clone(), pid.get(), 0)],
+            unix_sockets: LinuxUnixSocketRegistry::new(),
             grants: LinuxGrants::derive(&root_auth),
             pid,
             ppid: 0,

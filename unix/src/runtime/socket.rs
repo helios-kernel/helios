@@ -23,7 +23,8 @@
 //! each ABI maps its own onto the typed [`SocketFlag`], [`SocketSize`],
 //! [`SocketTime`] and [`SocketOptionError`] here.
 
-use alloc::collections::VecDeque;
+use alloc::collections::{BTreeMap, VecDeque};
+use alloc::format;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -50,6 +51,10 @@ pub const MAX_UNIX_QUEUED_MESSAGES: usize = 512;
 /// Maximum total in-flight `SCM_RIGHTS` descriptors buffered in one direction
 /// of an `AF_UNIX` socket pair.
 pub const MAX_UNIX_INFLIGHT_FDS: usize = 1024;
+/// Upper bound on a listening `AF_UNIX` socket's accept backlog.
+pub const MAX_UNIX_BACKLOG: usize = 4096;
+/// Number of 5-hex-digit Linux autobind slots (`0x00001..=0xfffff`).
+const UNIX_AUTOBIND_MODULUS: u32 = 0x10_0000;
 
 /// What a platform's network gives the socket objects: its endpoint
 /// handles, its address type, the per-socket limits its stack has, and
@@ -383,33 +388,124 @@ impl<Net: SocketNetwork> Drop for OwnedUnixBridge<Net> {
     }
 }
 
-/// Shared state of a named `AF_UNIX` socket that starts unbound and may connect
-/// to an explicitly granted cross-ABI bridge endpoint.
-#[derive(Clone)]
-pub enum UnixSocket<Net: SocketNetwork> {
-    Unbound {
-        options: SocketOptions,
-    },
-    Bridge {
-        stream: Arc<OwnedUnixBridge<Net>>,
-        peer_path: String,
-        peer_credentials: UnixCredentials,
-        options: SocketOptions,
-    },
+/// Bound address of an `AF_UNIX` socket (`struct sockaddr_un`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UnixAddress {
+    /// Filesystem pathname socket (raw path bytes passed to `bind`, without
+    /// trailing NUL).
+    Pathname(Vec<u8>),
+    /// Abstract-namespace socket (bytes following the leading NUL byte).
+    Abstract(Vec<u8>),
 }
 
-impl<Net: SocketNetwork> UnixSocket<Net> {
-    pub fn options(&self) -> &SocketOptions {
-        match self {
-            Self::Unbound { options } | Self::Bridge { options, .. } => options,
-        }
-    }
+/// Stable registry lookup key for a bound `AF_UNIX` socket within one
+/// container.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum UnixSocketKey {
+    /// Pathname socket identified by container VFS `(DeviceId, inode)`.
+    Inode { device: u64, inode: u64 },
+    /// Abstract-namespace socket identified by the bytes after the leading NUL.
+    Abstract(Vec<u8>),
+}
 
-    fn options_mut(&mut self) -> &mut SocketOptions {
-        match self {
-            Self::Unbound { options } | Self::Bridge { options, .. } => options,
-        }
-    }
+/// Error returned by [`Socket::unix_bind`] and [`Socket::unix_autobind`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnixBindError {
+    /// Socket is not an `AF_UNIX` socket or is already bound/connected.
+    AlreadyBound,
+    /// Another live socket is already bound to this key.
+    AddressInUse,
+    /// All 5-hex-digit autobind slots are currently occupied.
+    Exhausted,
+}
+
+/// Error returned by [`Socket::unix_listen`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnixListenError {
+    /// Socket is not an `AF_UNIX` socket.
+    NotUnix,
+    /// Socket kind (`SOCK_DGRAM`) does not support `listen`.
+    UnsupportedKind,
+    /// Socket has not been bound yet.
+    NotBound,
+    /// Socket is already connected (or a `socketpair`).
+    AlreadyConnected,
+}
+
+/// Error returned by [`Socket::unix_accept`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnixAcceptError {
+    /// Socket is not a listening `AF_UNIX` stream/seqpacket socket.
+    NotListening,
+    /// Socket kind (`SOCK_DGRAM`) does not support `accept`.
+    UnsupportedKind,
+    /// Non-blocking accept found no pending connections.
+    WouldBlock,
+    /// Listener was shut down for reading.
+    Shutdown,
+}
+
+/// Error returned by [`Socket::unix_connect`] and [`Socket::unix_connect_bridge`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnixConnectError {
+    /// Target is not listening or no longer exists in the registry.
+    Refused,
+    /// Target socket kind (`SOCK_STREAM` / `SOCK_SEQPACKET` / `SOCK_DGRAM`)
+    /// does not match the caller's socket kind.
+    WrongType,
+    /// Non-blocking connect found a full listener backlog.
+    WouldBlock,
+    /// Stream/seqpacket socket is already connected.
+    AlreadyConnected,
+    /// Socket is in an invalid state for `connect` (e.g., listening).
+    InvalidState,
+}
+
+/// Error returned by [`Socket::send_unix_dgram`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnixDgramSendError {
+    /// Socket is not a `SOCK_DGRAM` `AF_UNIX` socket.
+    NotDgram,
+    /// No destination address was supplied and no default peer is connected.
+    NotConnected,
+    /// Explicit destination was supplied on a connected `AF_UNIX` datagram socket.
+    AlreadyConnected,
+    /// Target datagram socket does not exist or was closed.
+    Refused,
+    /// Target socket is not `SOCK_DGRAM`.
+    WrongType,
+    /// Non-blocking send found target receive queue full.
+    WouldBlock,
+    /// Payload exceeded maximum datagram size.
+    MessageTooLarge,
+    /// More than [`SCM_MAX_FD`] file descriptors were attached.
+    TooManyRights,
+}
+
+/// Result of [`Socket::recv_unix_dgram`].
+pub struct UnixDgramRecv<
+    File: Clone,
+    Net: SocketNetwork,
+    Data: Clone,
+    Watch: InotifyWatcher = NoInotify,
+> {
+    pub data: Bytes,
+    pub full_len: usize,
+    pub truncated: bool,
+    pub eof: bool,
+    pub sender_addr: Option<UnixAddress>,
+    pub ancillary: UnixAncillary<File, Net, Data, Watch>,
+}
+
+/// Result of [`Socket::unix_accept`].
+pub struct UnixAccepted<
+    Net: SocketNetwork,
+    File: Clone = Infallible,
+    Data: Clone = u64,
+    Watch: InotifyWatcher = NoInotify,
+> {
+    pub socket: Socket<Net, File, Data, Watch>,
+    pub peer_addr: Option<UnixAddress>,
 }
 
 /// Shared state of a vsock stream socket (`AF_VSOCK`).
@@ -662,46 +758,48 @@ pub enum PairSendError {
 /// reference cycles are detected and broken deterministically on drop without
 /// any global mutable state.
 struct InflightSocket<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher> {
-    inner: Option<Arc<SharedSocket<Net, File, Data, Watch>>>,
+    inner: Option<Socket<Net, File, Data, Watch>>,
 }
 
 impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher>
     InflightSocket<Net, File, Data, Watch>
 {
     fn new(socket: Socket<Net, File, Data, Watch>) -> Self {
-        let inner = Arc::clone(&socket.0);
-        inner.inflight_count.fetch_add(1, Ordering::AcqRel);
-        drop(socket);
-        Self { inner: Some(inner) }
+        socket
+            .shared()
+            .inflight_count
+            .fetch_add(1, Ordering::AcqRel);
+        Self {
+            inner: Some(socket),
+        }
     }
 
     fn as_arc(&self) -> Option<&Arc<SharedSocket<Net, File, Data, Watch>>> {
-        self.inner.as_ref()
+        self.inner.as_ref().map(Socket::shared)
     }
 
     fn clone_as_external(&self) -> Socket<Net, File, Data, Watch> {
-        let inner = self
-            .inner
+        self.inner
             .as_ref()
-            .expect("in-flight socket present while queued");
-        Socket(Arc::clone(inner))
+            .expect("in-flight socket present while queued")
+            .clone()
     }
 
     fn into_external(mut self) -> Socket<Net, File, Data, Watch> {
-        let inner = self
+        let sock = self
             .inner
             .take()
             .expect("in-flight socket present when received");
-        let prev = inner.inflight_count.fetch_sub(1, Ordering::AcqRel);
+        let prev = sock.shared().inflight_count.fetch_sub(1, Ordering::AcqRel);
         debug_assert!(prev > 0, "inflight socket count underflow");
-        Socket(inner)
+        sock
     }
 
     fn disarm_take(&mut self) -> Option<Arc<SharedSocket<Net, File, Data, Watch>>> {
-        let inner = self.inner.take()?;
-        let prev = inner.inflight_count.fetch_sub(1, Ordering::AcqRel);
+        let sock = self.inner.take()?;
+        let prev = sock.shared().inflight_count.fetch_sub(1, Ordering::AcqRel);
         debug_assert!(prev > 0, "inflight socket count underflow");
-        Some(inner)
+        Some(sock.into_raw_arc())
     }
 }
 
@@ -709,15 +807,10 @@ impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher> Drop
     for InflightSocket<Net, File, Data, Watch>
 {
     fn drop(&mut self) {
-        if let Some(inner) = self.inner.take() {
-            let prev = inner.inflight_count.fetch_sub(1, Ordering::AcqRel);
+        if let Some(sock) = self.inner.take() {
+            let prev = sock.shared().inflight_count.fetch_sub(1, Ordering::AcqRel);
             debug_assert!(prev > 0, "inflight socket count underflow");
-            let remaining_inflight = prev - 1;
-            if remaining_inflight > 0
-                && Arc::strong_count(&inner).saturating_sub(1) == remaining_inflight
-            {
-                collect_unreachable_cycles(inner, 0);
-            }
+            drop(sock);
         }
     }
 }
@@ -969,6 +1062,616 @@ impl StreamCarry {
     }
 }
 
+struct UnixPairEnd<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher> {
+    reader: ByteReader,
+    writer: ByteWriter,
+    carry: Mutex<StreamCarry>,
+    recv_lock: RawMutex,
+    /// Per-direction receive queue strongly owned only by this end so
+    /// sending one end over itself does not create a peer-queue cycle.
+    read_queue: Arc<Mutex<PairQueue<File, Net, Data, Watch>>>,
+    /// Weak handle to the peer end's `read_queue`; upgrades fail with
+    /// `PairSendError::Closed` once the peer end drops.
+    write_queue: Weak<Mutex<PairQueue<File, Net, Data, Watch>>>,
+    local_passcred: Arc<AtomicBool>,
+    peer_passcred: Arc<AtomicBool>,
+    peer_credentials: UnixCredentials,
+}
+
+type UnixPairEndPair<Net, File, Data, Watch> = (
+    Arc<UnixPairEnd<Net, File, Data, Watch>>,
+    Arc<UnixPairEnd<Net, File, Data, Watch>>,
+);
+
+fn make_pair_ends<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher>(
+    kind: SocketKind,
+    left_peer_credentials: UnixCredentials,
+    right_peer_credentials: UnixCredentials,
+    left_passcred_init: bool,
+    right_passcred_init: bool,
+) -> UnixPairEndPair<Net, File, Data, Watch> {
+    let (left_writer, right_reader) = byte_channel();
+    let (right_writer, left_reader) = byte_channel();
+    let left_read_queue = Arc::new(Mutex::new(PairQueue::new(kind)));
+    let right_read_queue = Arc::new(Mutex::new(PairQueue::new(kind)));
+    let left_passcred = Arc::new(AtomicBool::new(left_passcred_init));
+    let right_passcred = Arc::new(AtomicBool::new(right_passcred_init));
+    let left_write_queue = Arc::downgrade(&right_read_queue);
+    let right_write_queue = Arc::downgrade(&left_read_queue);
+    let left = Arc::new(UnixPairEnd {
+        reader: left_reader,
+        writer: left_writer,
+        carry: Mutex::new(StreamCarry::new()),
+        recv_lock: RawMutex::new(),
+        read_queue: left_read_queue,
+        write_queue: left_write_queue,
+        local_passcred: Arc::clone(&left_passcred),
+        peer_passcred: Arc::clone(&right_passcred),
+        peer_credentials: left_peer_credentials,
+    });
+    let right = Arc::new(UnixPairEnd {
+        reader: right_reader,
+        writer: right_writer,
+        carry: Mutex::new(StreamCarry::new()),
+        recv_lock: RawMutex::new(),
+        read_queue: right_read_queue,
+        write_queue: right_write_queue,
+        local_passcred: right_passcred,
+        peer_passcred: left_passcred,
+        peer_credentials: right_peer_credentials,
+    });
+    (left, right)
+}
+
+struct PendingUnixConnection<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher> {
+    server_end: Arc<UnixPairEnd<Net, File, Data, Watch>>,
+    client_addr: Option<UnixAddress>,
+}
+
+struct UnixListenerInner<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher> {
+    backlog: usize,
+    pending: VecDeque<PendingUnixConnection<Net, File, Data, Watch>>,
+    closed: bool,
+    generation: u64,
+}
+
+struct UnixListenerState<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher> {
+    kind: SocketKind,
+    address: UnixAddress,
+    owner_credentials: UnixCredentials,
+    passcred: AtomicBool,
+    inner: Mutex<UnixListenerInner<Net, File, Data, Watch>>,
+    accept_notify: Arc<Notify>,
+    space_notify: Arc<Notify>,
+}
+
+impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher>
+    UnixListenerState<Net, File, Data, Watch>
+{
+    fn new(
+        kind: SocketKind,
+        address: UnixAddress,
+        owner_credentials: UnixCredentials,
+        passcred: bool,
+        backlog: usize,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            kind,
+            address,
+            owner_credentials,
+            passcred: AtomicBool::new(passcred),
+            inner: Mutex::new(UnixListenerInner {
+                backlog: backlog.clamp(1, MAX_UNIX_BACKLOG),
+                pending: VecDeque::new(),
+                closed: false,
+                generation: 0,
+            }),
+            accept_notify: Arc::new(Notify::new()),
+            space_notify: Arc::new(Notify::new()),
+        })
+    }
+
+    fn set_backlog(&self, backlog: usize) {
+        let mut guard = self.inner.lock();
+        let prev = guard.backlog;
+        let next = backlog.clamp(1, MAX_UNIX_BACKLOG);
+        guard.backlog = next;
+        drop(guard);
+        if next > prev {
+            self.space_notify.notify_all();
+        }
+    }
+
+    fn has_pending(&self) -> bool {
+        !self.inner.lock().pending.is_empty()
+    }
+
+    fn is_closed(&self) -> bool {
+        self.inner.lock().closed
+    }
+
+    fn close(&self) {
+        let drained: Vec<_> = {
+            let mut guard = self.inner.lock();
+            guard.closed = true;
+            guard.generation = guard.generation.wrapping_add(1);
+            guard.pending.drain(..).collect()
+        };
+        drop(drained);
+        self.accept_notify.notify_all();
+        self.space_notify.notify_all();
+    }
+
+    fn visit_inflight_sockets_and_gen(
+        &self,
+        targets: &mut Vec<SharedSocketArc<Net, File, Data, Watch>>,
+    ) -> u64 {
+        let (base_gen, pending_queues): (u64, Vec<_>) = {
+            let guard = self.inner.lock();
+            let queues = guard
+                .pending
+                .iter()
+                .map(|p| Arc::clone(&p.server_end.read_queue))
+                .collect();
+            (guard.generation, queues)
+        };
+        let mut combined = base_gen;
+        for q in pending_queues {
+            let guard = q.lock();
+            guard.visit_inflight_sockets(|target| {
+                targets.push(Arc::clone(target));
+            });
+            combined = combined.wrapping_add(guard.generation);
+        }
+        combined
+    }
+
+    fn check_gc_gen(&self, expected: u64) -> bool {
+        let (base_gen, pending_queues): (u64, Vec<_>) = {
+            let guard = self.inner.lock();
+            let queues = guard
+                .pending
+                .iter()
+                .map(|p| Arc::clone(&p.server_end.read_queue))
+                .collect();
+            (guard.generation, queues)
+        };
+        let mut combined = base_gen;
+        for q in pending_queues {
+            combined = combined.wrapping_add(q.lock().generation);
+        }
+        combined == expected
+    }
+
+    fn drain_for_gc(
+        &self,
+        sockets: &mut Vec<SharedSocketArc<Net, File, Data, Watch>>,
+        others: &mut Vec<FileDescriptor<File, Net, Data, Watch>>,
+    ) {
+        let drained: Vec<_> = {
+            let mut guard = self.inner.lock();
+            guard.generation = guard.generation.wrapping_add(1);
+            guard.pending.drain(..).collect()
+        };
+        for pending in drained {
+            pending
+                .server_end
+                .read_queue
+                .lock()
+                .drain_for_gc(sockets, others);
+        }
+    }
+}
+
+struct OwnedUnixListener<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher> {
+    state: Arc<UnixListenerState<Net, File, Data, Watch>>,
+}
+
+impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher> Drop
+    for OwnedUnixListener<Net, File, Data, Watch>
+{
+    fn drop(&mut self) {
+        self.state.close();
+    }
+}
+
+struct UnixDgramMessage<File: Clone, Net: SocketNetwork, Data: Clone, Watch: InotifyWatcher> {
+    data: Bytes,
+    ancillary: InflightAncillary<File, Net, Data, Watch>,
+    sender_addr: Option<UnixAddress>,
+}
+
+struct UnixDgramInner<File: Clone, Net: SocketNetwork, Data: Clone, Watch: InotifyWatcher> {
+    messages: VecDeque<UnixDgramMessage<File, Net, Data, Watch>>,
+    queued_bytes: usize,
+    inflight_fds: usize,
+    closed: bool,
+    generation: u64,
+}
+
+impl<File: Clone, Net: SocketNetwork, Data: Clone, Watch: InotifyWatcher>
+    UnixDgramInner<File, Net, Data, Watch>
+{
+    fn has_room(&self, msg_bytes: usize, new_fds: usize) -> bool {
+        !self.closed
+            && self.messages.len() < MAX_UNIX_QUEUED_MESSAGES
+            && self.inflight_fds.saturating_add(new_fds) <= MAX_UNIX_INFLIGHT_FDS
+            && (self.messages.is_empty()
+                || self.queued_bytes.saturating_add(msg_bytes) <= BYTE_CHANNEL_CAPACITY_BYTES)
+    }
+
+    fn visit_inflight_sockets(
+        &self,
+        mut visit: impl FnMut(&Arc<SharedSocket<Net, File, Data, Watch>>),
+    ) {
+        for msg in &self.messages {
+            for desc in &msg.ancillary.rights {
+                if let Some(arc) = desc.socket_arc() {
+                    visit(arc);
+                }
+            }
+        }
+    }
+
+    fn drain_for_gc(
+        &mut self,
+        sockets: &mut Vec<SharedSocketArc<Net, File, Data, Watch>>,
+        others: &mut Vec<FileDescriptor<File, Net, Data, Watch>>,
+    ) {
+        self.queued_bytes = 0;
+        self.inflight_fds = 0;
+        self.generation = self.generation.wrapping_add(1);
+        for msg in self.messages.drain(..) {
+            msg.ancillary.disarm_into(sockets, others);
+        }
+    }
+}
+
+struct UnixDgramMailbox<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher> {
+    inner: Mutex<UnixDgramInner<File, Net, Data, Watch>>,
+    read_notify: Arc<Notify>,
+    space_notify: Arc<Notify>,
+    passcred: AtomicBool,
+    owner_credentials: Mutex<UnixCredentials>,
+}
+
+impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher>
+    UnixDgramMailbox<Net, File, Data, Watch>
+{
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(UnixDgramInner {
+                messages: VecDeque::new(),
+                queued_bytes: 0,
+                inflight_fds: 0,
+                closed: false,
+                generation: 0,
+            }),
+            read_notify: Arc::new(Notify::new()),
+            space_notify: Arc::new(Notify::new()),
+            passcred: AtomicBool::new(false),
+            owner_credentials: Mutex::new(UnixCredentials::default()),
+        })
+    }
+
+    fn has_messages(&self) -> bool {
+        !self.inner.lock().messages.is_empty()
+    }
+
+    fn is_writable(&self) -> bool {
+        let guard = self.inner.lock();
+        guard.closed || guard.has_room(0, 0)
+    }
+
+    fn close(&self) {
+        let drained: Vec<_> = {
+            let mut guard = self.inner.lock();
+            guard.closed = true;
+            guard.queued_bytes = 0;
+            guard.inflight_fds = 0;
+            guard.generation = guard.generation.wrapping_add(1);
+            guard.messages.drain(..).collect()
+        };
+        drop(drained);
+        self.read_notify.notify_all();
+        self.space_notify.notify_all();
+    }
+}
+
+struct OwnedUnixDgramMailbox<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher> {
+    mailbox: Arc<UnixDgramMailbox<Net, File, Data, Watch>>,
+}
+
+impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher>
+    OwnedUnixDgramMailbox<Net, File, Data, Watch>
+{
+    fn new() -> Self {
+        Self {
+            mailbox: UnixDgramMailbox::new(),
+        }
+    }
+}
+
+impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher> Drop
+    for OwnedUnixDgramMailbox<Net, File, Data, Watch>
+{
+    fn drop(&mut self) {
+        self.mailbox.close();
+    }
+}
+
+struct UnixDgramPeer<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher> {
+    mailbox: Weak<UnixDgramMailbox<Net, File, Data, Watch>>,
+    address: UnixAddress,
+    peer_credentials: UnixCredentials,
+}
+
+enum UnixRegistryTarget<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher> {
+    BoundOnly { kind: SocketKind },
+    Listening(Weak<UnixListenerState<Net, File, Data, Watch>>),
+    Datagram(Weak<UnixDgramMailbox<Net, File, Data, Watch>>),
+}
+
+enum UnixLookupResult<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher> {
+    BoundOnly { kind: SocketKind },
+    Listening(Arc<UnixListenerState<Net, File, Data, Watch>>),
+    Datagram(Arc<UnixDgramMailbox<Net, File, Data, Watch>>),
+}
+
+struct UnixRegistryEntry<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher> {
+    binding_id: u64,
+    address: UnixAddress,
+    target: UnixRegistryTarget<Net, File, Data, Watch>,
+}
+
+struct UnixRegistryInner<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher> {
+    entries: BTreeMap<UnixSocketKey, UnixRegistryEntry<Net, File, Data, Watch>>,
+    next_binding_id: u64,
+    next_autobind: u32,
+}
+
+/// Container-scoped registry of bound pathname (`(dev, ino)`) and abstract-namespace
+/// `AF_UNIX` sockets.
+///
+/// # Concurrency contract
+///
+/// Clones share one `Arc<Mutex<_>>`. Every registry operation acquires the
+/// short `spin::Mutex` synchronously, never crosses an `.await`, and never
+/// acquires any `Socket` or queue lock while held.
+pub struct UnixSocketRegistry<
+    Net: SocketNetwork,
+    File: Clone = Infallible,
+    Data: Clone = u64,
+    Watch: InotifyWatcher = NoInotify,
+> {
+    inner: Arc<Mutex<UnixRegistryInner<Net, File, Data, Watch>>>,
+}
+
+impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher> Clone
+    for UnixSocketRegistry<Net, File, Data, Watch>
+{
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher> Default
+    for UnixSocketRegistry<Net, File, Data, Watch>
+{
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher>
+    UnixSocketRegistry<Net, File, Data, Watch>
+{
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(UnixRegistryInner {
+                entries: BTreeMap::new(),
+                next_binding_id: 1,
+                next_autobind: 1,
+            })),
+        }
+    }
+
+    /// Number of currently bound entries (for diagnostics and tests).
+    pub fn len(&self) -> usize {
+        self.inner.lock().entries.len()
+    }
+
+    /// Whether the registry holds no bound sockets.
+    pub fn is_empty(&self) -> bool {
+        self.inner.lock().entries.is_empty()
+    }
+
+    fn register(
+        &self,
+        key: UnixSocketKey,
+        address: UnixAddress,
+        target: UnixRegistryTarget<Net, File, Data, Watch>,
+    ) -> Result<SharedUnixBinding<Net, File, Data, Watch>, UnixBindError> {
+        let mut guard = self.inner.lock();
+        if guard.entries.contains_key(&key) {
+            return Err(UnixBindError::AddressInUse);
+        }
+        let binding_id = guard.next_binding_id;
+        guard.next_binding_id = guard.next_binding_id.wrapping_add(1).max(1);
+        guard.entries.insert(
+            key.clone(),
+            UnixRegistryEntry {
+                binding_id,
+                address: address.clone(),
+                target,
+            },
+        );
+        Ok(Arc::new(OwnedUnixBinding {
+            registry: self.clone(),
+            key,
+            address,
+            binding_id,
+        }))
+    }
+
+    fn register_autobind(
+        &self,
+        target: UnixRegistryTarget<Net, File, Data, Watch>,
+    ) -> Result<SharedUnixBinding<Net, File, Data, Watch>, UnixBindError> {
+        let mut guard = self.inner.lock();
+        for _ in 0..UNIX_AUTOBIND_MODULUS {
+            let slot = guard.next_autobind;
+            guard.next_autobind = (slot + 1) % UNIX_AUTOBIND_MODULUS;
+            if slot == 0 {
+                continue;
+            }
+            let name = format!("{slot:05x}").into_bytes();
+            let key = UnixSocketKey::Abstract(name.clone());
+            if !guard.entries.contains_key(&key) {
+                let binding_id = guard.next_binding_id;
+                guard.next_binding_id = guard.next_binding_id.wrapping_add(1).max(1);
+                let address = UnixAddress::Abstract(name);
+                guard.entries.insert(
+                    key.clone(),
+                    UnixRegistryEntry {
+                        binding_id,
+                        address: address.clone(),
+                        target,
+                    },
+                );
+                return Ok(Arc::new(OwnedUnixBinding {
+                    registry: self.clone(),
+                    key,
+                    address,
+                    binding_id,
+                }));
+            }
+        }
+        Err(UnixBindError::Exhausted)
+    }
+
+    fn set_listener(
+        &self,
+        key: &UnixSocketKey,
+        binding_id: u64,
+        listener: Weak<UnixListenerState<Net, File, Data, Watch>>,
+    ) {
+        let mut guard = self.inner.lock();
+        if let Some(entry) = guard.entries.get_mut(key)
+            && entry.binding_id == binding_id
+        {
+            entry.target = UnixRegistryTarget::Listening(listener);
+        }
+    }
+
+    fn lookup(
+        &self,
+        key: &UnixSocketKey,
+    ) -> Option<(UnixAddress, UnixLookupResult<Net, File, Data, Watch>)> {
+        let guard = self.inner.lock();
+        let entry = guard.entries.get(key)?;
+        let result = match &entry.target {
+            UnixRegistryTarget::BoundOnly { kind } => {
+                Some(UnixLookupResult::BoundOnly { kind: *kind })
+            }
+            UnixRegistryTarget::Listening(weak) => weak.upgrade().map(UnixLookupResult::Listening),
+            UnixRegistryTarget::Datagram(weak) => weak.upgrade().map(UnixLookupResult::Datagram),
+        }?;
+        Some((entry.address.clone(), result))
+    }
+
+    fn unregister(&self, key: &UnixSocketKey, binding_id: u64) {
+        let mut guard = self.inner.lock();
+        if guard
+            .entries
+            .get(key)
+            .is_some_and(|entry| entry.binding_id == binding_id)
+        {
+            guard.entries.remove(key);
+        }
+    }
+}
+
+type SharedUnixBinding<Net, File, Data, Watch> = Arc<OwnedUnixBinding<Net, File, Data, Watch>>;
+
+struct OwnedUnixBinding<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher> {
+    registry: UnixSocketRegistry<Net, File, Data, Watch>,
+    key: UnixSocketKey,
+    address: UnixAddress,
+    binding_id: u64,
+}
+
+impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher> Drop
+    for OwnedUnixBinding<Net, File, Data, Watch>
+{
+    fn drop(&mut self) {
+        self.registry.unregister(&self.key, self.binding_id);
+    }
+}
+
+enum UnixSocketState<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher> {
+    Unbound {
+        options: SocketOptions,
+    },
+    Bound {
+        binding: Arc<OwnedUnixBinding<Net, File, Data, Watch>>,
+        options: SocketOptions,
+    },
+    Listening {
+        listener: Arc<OwnedUnixListener<Net, File, Data, Watch>>,
+        binding: Arc<OwnedUnixBinding<Net, File, Data, Watch>>,
+        options: SocketOptions,
+    },
+    Connected {
+        end: Arc<UnixPairEnd<Net, File, Data, Watch>>,
+        _local_binding: Option<SharedUnixBinding<Net, File, Data, Watch>>,
+        local_addr: Option<UnixAddress>,
+        peer_addr: Option<UnixAddress>,
+        options: SocketOptions,
+    },
+    Dgram {
+        mailbox: Arc<OwnedUnixDgramMailbox<Net, File, Data, Watch>>,
+        local_binding: Option<Arc<OwnedUnixBinding<Net, File, Data, Watch>>>,
+        peer: Option<UnixDgramPeer<Net, File, Data, Watch>>,
+        options: SocketOptions,
+    },
+    Bridge {
+        stream: Arc<OwnedUnixBridge<Net>>,
+        local_binding: Option<Arc<OwnedUnixBinding<Net, File, Data, Watch>>>,
+        peer_path: String,
+        peer_credentials: UnixCredentials,
+        options: SocketOptions,
+    },
+}
+
+impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher>
+    UnixSocketState<Net, File, Data, Watch>
+{
+    fn options(&self) -> &SocketOptions {
+        match self {
+            Self::Unbound { options }
+            | Self::Bound { options, .. }
+            | Self::Listening { options, .. }
+            | Self::Connected { options, .. }
+            | Self::Dgram { options, .. }
+            | Self::Bridge { options, .. } => options,
+        }
+    }
+
+    fn options_mut(&mut self) -> &mut SocketOptions {
+        match self {
+            Self::Unbound { options }
+            | Self::Bound { options, .. }
+            | Self::Listening { options, .. }
+            | Self::Connected { options, .. }
+            | Self::Dgram { options, .. }
+            | Self::Bridge { options, .. } => options,
+        }
+    }
+}
+
 /// Deterministic, zero-global-state, SMP-safe cycle collector for closed
 /// `AF_UNIX` socket-in-socket reference cycles.
 ///
@@ -987,12 +1690,11 @@ fn collect_unreachable_cycles<
     Watch: InotifyWatcher,
 >(
     initial_root: SharedSocketArc<Net, File, Data, Watch>,
-    initial_dying_refs: usize,
 ) {
-    let mut worklist: VecDeque<(SharedSocketArc<Net, File, Data, Watch>, usize)> = VecDeque::new();
-    worklist.push_back((initial_root, initial_dying_refs));
+    let mut worklist: VecDeque<SharedSocketArc<Net, File, Data, Watch>> = VecDeque::new();
+    worklist.push_back(initial_root);
 
-    while let Some((root, dying_root_refs)) = worklist.pop_front() {
+    while let Some(root) = worklist.pop_front() {
         let mut nodes: Vec<SharedSocketArc<Net, File, Data, Watch>> = Vec::new();
         let mut edges: Vec<Vec<usize>> = Vec::new();
         let mut gens: Vec<u64> = Vec::new();
@@ -1006,16 +1708,7 @@ fn collect_unreachable_cycles<
         let mut scan = 0usize;
         while scan < nodes.len() {
             let mut targets: Vec<Arc<SharedSocket<Net, File, Data, Watch>>> = Vec::new();
-            let gen_val = match &nodes[scan].body {
-                SocketBody::Pair { read_queue, .. } => {
-                    let guard = read_queue.lock();
-                    guard.visit_inflight_sockets(|target| {
-                        targets.push(Arc::clone(target));
-                    });
-                    guard.generation
-                }
-                _ => 0,
-            };
+            let gen_val = nodes[scan].visit_inflight_sockets_and_gen(&mut targets);
             gens[scan] = gen_val;
             for target in targets {
                 let target_ptr = Arc::as_ptr(&target);
@@ -1042,7 +1735,7 @@ fn collect_unreachable_cycles<
         let mut mutated_concurrently = false;
 
         for i in 0..n {
-            let local_refs = 1 + if i == 0 { dying_root_refs } else { 0 };
+            let local_refs = 1usize;
             let strong = Arc::strong_count(&nodes[i]);
             let Some(outside) = strong.checked_sub(local_refs + in_r[i]) else {
                 mutated_concurrently = true;
@@ -1075,11 +1768,8 @@ fn collect_unreachable_cycles<
         // SMP mutation between scanning and draining aborts safely.
         let mut verified = true;
         for &i in &dead_indices {
-            let local_refs = 1 + if i == 0 { dying_root_refs } else { 0 };
-            let gen_ok = match &nodes[i].body {
-                SocketBody::Pair { read_queue, .. } => read_queue.lock().generation == gens[i],
-                _ => true,
-            };
+            let local_refs = 1usize;
+            let gen_ok = nodes[i].check_gc_gen(gens[i]);
             if !gen_ok || Arc::strong_count(&nodes[i]) != local_refs + in_r[i] {
                 verified = false;
                 break;
@@ -1092,11 +1782,7 @@ fn collect_unreachable_cycles<
         let mut drained_sockets: Vec<Arc<SharedSocket<Net, File, Data, Watch>>> = Vec::new();
         let mut drained_others: Vec<FileDescriptor<File, Net, Data, Watch>> = Vec::new();
         for &i in &dead_indices {
-            if let SocketBody::Pair { read_queue, .. } = &nodes[i].body {
-                read_queue
-                    .lock()
-                    .drain_for_gc(&mut drained_sockets, &mut drained_others);
-            }
+            nodes[i].drain_inflight_for_gc(&mut drained_sockets, &mut drained_others);
         }
         drop(drained_others);
         drop(nodes);
@@ -1106,7 +1792,7 @@ fn collect_unreachable_cycles<
         for sock in drained_sockets {
             let inflight = sock.inflight_count.load(Ordering::Acquire);
             if inflight > 0 && Arc::strong_count(&sock).saturating_sub(1) == inflight {
-                worklist.push_back((sock, 0));
+                worklist.push_back(sock);
             }
         }
     }
@@ -1116,26 +1802,14 @@ enum SocketBody<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatc
     Tcp(Mutex<TcpSocket<Net>>),
     Udp(Mutex<UdpSocket<Net>>),
     Pair {
-        reader: ByteReader,
-        writer: ByteWriter,
-        carry: Mutex<StreamCarry>,
-        recv_lock: RawMutex,
-        /// Per-direction receive queue strongly owned only by this end so
-        /// sending one end over itself does not create a peer-queue cycle.
-        read_queue: Arc<Mutex<PairQueue<File, Net, Data, Watch>>>,
-        /// Weak handle to the peer end's `read_queue`; upgrades fail with
-        /// `PairSendError::Closed` once the peer end drops.
-        write_queue: Weak<Mutex<PairQueue<File, Net, Data, Watch>>>,
-        local_passcred: Arc<AtomicBool>,
-        peer_passcred: Arc<AtomicBool>,
-        peer_credentials: UnixCredentials,
+        end: Arc<UnixPairEnd<Net, File, Data, Watch>>,
         options: Mutex<SocketOptions>,
     },
     Netlink(Mutex<NetlinkSocket>),
     Packet(Mutex<PacketSocket<Net>>),
     Icmp(Mutex<IcmpSocket<Net>>),
     Vsock(Mutex<VsockSocket<Net>>),
-    Unix(Mutex<UnixSocket<Net>>),
+    Unix(Mutex<UnixSocketState<Net, File, Data, Watch>>),
     RawIp {
         family: SocketFamily,
         protocol: i32,
@@ -1179,6 +1853,131 @@ impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher>
             body,
         })
     }
+
+    fn visit_inflight_sockets_and_gen(
+        &self,
+        targets: &mut Vec<SharedSocketArc<Net, File, Data, Watch>>,
+    ) -> u64 {
+        match &self.body {
+            SocketBody::Pair { end, .. } => {
+                let guard = end.read_queue.lock();
+                guard.visit_inflight_sockets(|target| {
+                    targets.push(Arc::clone(target));
+                });
+                guard.generation
+            }
+            SocketBody::Unix(unix) => {
+                enum UnixGcTarget<
+                    Net: SocketNetwork,
+                    File: Clone,
+                    Data: Clone,
+                    Watch: InotifyWatcher,
+                > {
+                    Pair(Arc<Mutex<PairQueue<File, Net, Data, Watch>>>),
+                    Dgram(Arc<UnixDgramMailbox<Net, File, Data, Watch>>),
+                    Listener(Arc<UnixListenerState<Net, File, Data, Watch>>),
+                    None,
+                }
+                let handle = match &*unix.lock() {
+                    UnixSocketState::Connected { end, .. } => {
+                        UnixGcTarget::Pair(Arc::clone(&end.read_queue))
+                    }
+                    UnixSocketState::Dgram { mailbox, .. } => {
+                        UnixGcTarget::Dgram(Arc::clone(&mailbox.mailbox))
+                    }
+                    UnixSocketState::Listening { listener, .. } => {
+                        UnixGcTarget::Listener(Arc::clone(&listener.state))
+                    }
+                    _ => UnixGcTarget::None,
+                };
+                match handle {
+                    UnixGcTarget::Pair(queue) => {
+                        let guard = queue.lock();
+                        guard.visit_inflight_sockets(|target| {
+                            targets.push(Arc::clone(target));
+                        });
+                        guard.generation
+                    }
+                    UnixGcTarget::Dgram(mailbox) => {
+                        let guard = mailbox.inner.lock();
+                        guard.visit_inflight_sockets(|target| {
+                            targets.push(Arc::clone(target));
+                        });
+                        guard.generation
+                    }
+                    UnixGcTarget::Listener(listener) => {
+                        listener.visit_inflight_sockets_and_gen(targets)
+                    }
+                    UnixGcTarget::None => 0,
+                }
+            }
+            _ => 0,
+        }
+    }
+
+    fn check_gc_gen(&self, expected: u64) -> bool {
+        match &self.body {
+            SocketBody::Pair { end, .. } => end.read_queue.lock().generation == expected,
+            SocketBody::Unix(unix) => {
+                let (pair_q, dgram_m, listener_s) = match &*unix.lock() {
+                    UnixSocketState::Connected { end, .. } => {
+                        (Some(Arc::clone(&end.read_queue)), None, None)
+                    }
+                    UnixSocketState::Dgram { mailbox, .. } => {
+                        (None, Some(Arc::clone(&mailbox.mailbox)), None)
+                    }
+                    UnixSocketState::Listening { listener, .. } => {
+                        (None, None, Some(Arc::clone(&listener.state)))
+                    }
+                    _ => (None, None, None),
+                };
+                if let Some(q) = pair_q {
+                    q.lock().generation == expected
+                } else if let Some(m) = dgram_m {
+                    m.inner.lock().generation == expected
+                } else if let Some(l) = listener_s {
+                    l.check_gc_gen(expected)
+                } else {
+                    true
+                }
+            }
+            _ => true,
+        }
+    }
+
+    fn drain_inflight_for_gc(
+        &self,
+        sockets: &mut Vec<SharedSocketArc<Net, File, Data, Watch>>,
+        others: &mut Vec<FileDescriptor<File, Net, Data, Watch>>,
+    ) {
+        match &self.body {
+            SocketBody::Pair { end, .. } => {
+                end.read_queue.lock().drain_for_gc(sockets, others);
+            }
+            SocketBody::Unix(unix) => {
+                let (pair_q, dgram_m, listener_s) = match &*unix.lock() {
+                    UnixSocketState::Connected { end, .. } => {
+                        (Some(Arc::clone(&end.read_queue)), None, None)
+                    }
+                    UnixSocketState::Dgram { mailbox, .. } => {
+                        (None, Some(Arc::clone(&mailbox.mailbox)), None)
+                    }
+                    UnixSocketState::Listening { listener, .. } => {
+                        (None, None, Some(Arc::clone(&listener.state)))
+                    }
+                    _ => (None, None, None),
+                };
+                if let Some(q) = pair_q {
+                    q.lock().drain_for_gc(sockets, others);
+                } else if let Some(m) = dgram_m {
+                    m.inner.lock().drain_for_gc(sockets, others);
+                } else if let Some(l) = listener_s {
+                    l.drain_for_gc(sockets, others);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Shared open socket description held in a descriptor entry.
@@ -1190,15 +1989,14 @@ impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher>
 ///
 /// - **Lock-free**: immutable metadata, channel-end clones, and atomic status
 ///   words (`same_description`, `kind`, `protocol`, `is_tcp`, `is_udp`,
-///   `is_pair`, `pair_ends`, `pair_writer`, `pair_peer_credentials`,
-///   `pair_should_attach_creds`, `is_nonblocking`, `set_nonblocking`,
+///   `is_pair`, `is_unix`, `is_nonblocking`, `set_nonblocking`,
 ///   `take_pending_error`, `set_pending_error`, `is_shutdown_read`,
 ///   `mark_shutdown_read`, `is_shutdown_write`, `mark_shutdown_write`).
 /// - **Synchronous `spin::Mutex`** (short critical section, never held across
 ///   `.await`, never nesting two queue locks): state and option reads/transitions
 ///   (`tcp_state`, `udp_state`, `with_tcp_mut`, `with_udp_mut`, `options`,
 ///   `set_flag`, `set_size`, `set_time`, `handle`, `family`, `pair_read_probe`,
-///   `pair_queue`, and `carry` updates).
+///   `pair_queue`, `unix_bind`, `unix_listen`, and `carry` updates).
 /// - **Async [`helios_sync::RawMutex`]**: `recv_pair` / `recv_pair_with_ancillary`
 ///   serialize concurrent socket-pair readers across duplicates (`try_lock` when
 ///   non-blocking, `lock().await` when blocking) and acquire spin locks only
@@ -1208,10 +2006,10 @@ pub struct Socket<
     File: Clone = Infallible,
     Data: Clone = u64,
     Watch: InotifyWatcher = NoInotify,
->(Arc<SharedSocket<Net, File, Data, Watch>>);
+>(Option<Arc<SharedSocket<Net, File, Data, Watch>>>);
 
-// SAFETY: `Socket` owns an `Arc<SharedSocket<Net, File, Data, Watch>>`. Every
-// field of `SharedSocket` is `Send + Sync` when `Net: SocketNetwork`,
+// SAFETY: `Socket` owns an `Option<Arc<SharedSocket<Net, File, Data, Watch>>>`.
+// Every field of `SharedSocket` is `Send + Sync` when `Net: SocketNetwork`,
 // `File: Clone + Send + Sync`, `Data: Clone + Send + Sync`, and
 // `Watch: InotifyWatcher`: all mutable state is synchronized behind
 // `spin::Mutex`, `helios_sync::RawMutex`, or atomics, and every handle type on
@@ -1242,7 +2040,7 @@ impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher> Clone
     for Socket<Net, File, Data, Watch>
 {
     fn clone(&self) -> Self {
-        Self(Arc::clone(&self.0))
+        Self(Some(Arc::clone(self.shared())))
     }
 }
 
@@ -1250,9 +2048,11 @@ impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher> Drop
     for Socket<Net, File, Data, Watch>
 {
     fn drop(&mut self) {
-        let inflight = self.0.inflight_count.load(Ordering::Acquire);
-        if inflight > 0 && Arc::strong_count(&self.0).saturating_sub(1) == inflight {
-            collect_unreachable_cycles(Arc::clone(&self.0), 1);
+        if let Some(inner) = self.0.take() {
+            let inflight = inner.inflight_count.load(Ordering::Acquire);
+            if inflight > 0 && Arc::strong_count(&inner).saturating_sub(1) == inflight {
+                collect_unreachable_cycles(inner);
+            }
         }
     }
 }
@@ -1355,6 +2155,29 @@ fn take_or_peek_carry(carry: &mut StreamCarry, max_bytes: usize, peek: bool) -> 
 impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher>
     Socket<Net, File, Data, Watch>
 {
+    fn from_shared(shared: Arc<SharedSocket<Net, File, Data, Watch>>) -> Self {
+        Self(Some(shared))
+    }
+
+    fn shared(&self) -> &Arc<SharedSocket<Net, File, Data, Watch>> {
+        self.0.as_ref().expect("live socket")
+    }
+
+    fn into_raw_arc(mut self) -> Arc<SharedSocket<Net, File, Data, Watch>> {
+        self.0.take().expect("live socket")
+    }
+
+    fn pair_end(&self) -> Option<Arc<UnixPairEnd<Net, File, Data, Watch>>> {
+        match &self.shared().body {
+            SocketBody::Pair { end, .. } => Some(Arc::clone(end)),
+            SocketBody::Unix(unix) => match &*unix.lock() {
+                UnixSocketState::Connected { end, .. } => Some(Arc::clone(end)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// A TCP socket with no endpoint yet.
     pub fn tcp(family: SocketFamily) -> Self {
         Self::from_tcp(TcpSocket::Unconnected {
@@ -1373,7 +2196,7 @@ impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher>
 
     /// Wraps an existing TCP socket state in a shared open description.
     pub fn from_tcp(tcp: TcpSocket<Net>) -> Self {
-        Self(SharedSocket::new(
+        Self::from_shared(SharedSocket::new(
             SocketKind::Stream,
             Some(TransportProtocol::Tcp),
             SocketBody::Tcp(Mutex::new(tcp)),
@@ -1382,92 +2205,899 @@ impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher>
 
     /// Wraps an existing UDP socket state in a shared open description.
     pub fn from_udp(udp: UdpSocket<Net>) -> Self {
-        Self(SharedSocket::new(
+        Self::from_shared(SharedSocket::new(
             SocketKind::Datagram,
             Some(TransportProtocol::Udp),
             SocketBody::Udp(Mutex::new(udp)),
         ))
     }
 
-    /// An unbound Unix-domain socket (e.g. `socket(AF_UNIX, SOCK_STREAM, 0)`
-    /// before `connect`, or `SOCK_DGRAM` for `if_nametoindex` / `SIOCGIF*`).
+    /// An unbound Unix-domain socket (`socket(AF_UNIX, SOCK_STREAM | SOCK_DGRAM | SOCK_SEQPACKET, 0)`).
     pub fn unix_unbound(kind: SocketKind) -> Self {
-        Self(SharedSocket::new(
+        let state = if kind == SocketKind::Datagram {
+            UnixSocketState::Dgram {
+                mailbox: Arc::new(OwnedUnixDgramMailbox::new()),
+                local_binding: None,
+                peer: None,
+                options: SocketOptions::for_network::<Net>(),
+            }
+        } else {
+            UnixSocketState::Unbound {
+                options: SocketOptions::for_network::<Net>(),
+            }
+        };
+        Self::from_shared(SharedSocket::new(
             kind,
             None,
-            SocketBody::Unix(Mutex::new(UnixSocket::Unbound {
-                options: SocketOptions::for_network::<Net>(),
-            })),
+            SocketBody::Unix(Mutex::new(state)),
         ))
     }
 
-    /// Whether this socket is an unbound `AF_UNIX` socket.
+    /// Whether this socket is any `AF_UNIX` socket (anonymous pair or named/abstract).
+    pub fn is_unix(&self) -> bool {
+        matches!(
+            self.shared().body,
+            SocketBody::Pair { .. } | SocketBody::Unix(_)
+        )
+    }
+
+    /// Whether this socket is a `SocketBody::Unix` socket (created via `socket(AF_UNIX, ...)`).
+    pub fn is_unix_domain(&self) -> bool {
+        matches!(self.shared().body, SocketBody::Unix(_))
+    }
+
+    /// Whether this socket is an unbound `AF_UNIX` stream/seqpacket socket.
     pub fn is_unix_unbound(&self) -> bool {
-        match &self.0.body {
-            SocketBody::Unix(unix) => matches!(&*unix.lock(), UnixSocket::Unbound { .. }),
+        match &self.shared().body {
+            SocketBody::Unix(unix) => matches!(&*unix.lock(), UnixSocketState::Unbound { .. }),
+            _ => false,
+        }
+    }
+
+    /// Whether this socket already holds a bound local `AF_UNIX` address or is
+    /// already connected/listening.
+    pub fn is_unix_bound_or_connected(&self) -> bool {
+        match &self.shared().body {
+            SocketBody::Pair { .. } => true,
+            SocketBody::Unix(unix) => match &*unix.lock() {
+                UnixSocketState::Unbound { .. } => false,
+                UnixSocketState::Dgram { local_binding, .. } => local_binding.is_some(),
+                UnixSocketState::Bound { .. }
+                | UnixSocketState::Listening { .. }
+                | UnixSocketState::Connected { .. }
+                | UnixSocketState::Bridge { .. } => true,
+            },
+            _ => false,
+        }
+    }
+
+    /// Whether this socket is a listening `AF_UNIX` stream/seqpacket socket.
+    pub fn is_unix_listening(&self) -> bool {
+        match &self.shared().body {
+            SocketBody::Unix(unix) => matches!(&*unix.lock(), UnixSocketState::Listening { .. }),
+            _ => false,
+        }
+    }
+
+    /// Whether this socket is a `SOCK_DGRAM` `AF_UNIX` socket created via `socket(AF_UNIX, SOCK_DGRAM, 0)`.
+    pub fn is_unix_dgram(&self) -> bool {
+        match &self.shared().body {
+            SocketBody::Unix(unix) => matches!(&*unix.lock(), UnixSocketState::Dgram { .. }),
             _ => false,
         }
     }
 
     /// Whether this socket is connected to a cross-ABI `AF_UNIX` bridge.
     pub fn is_unix_bridge(&self) -> bool {
-        match &self.0.body {
-            SocketBody::Unix(unix) => matches!(&*unix.lock(), UnixSocket::Bridge { .. }),
+        match &self.shared().body {
+            SocketBody::Unix(unix) => matches!(&*unix.lock(), UnixSocketState::Bridge { .. }),
             _ => false,
         }
     }
 
-    /// Snapshot of the `AF_UNIX` socket state, or `None` if this is not a
-    /// `SocketBody::Unix` socket.
-    pub fn unix_state(&self) -> Option<UnixSocket<Net>> {
-        match &self.0.body {
-            SocketBody::Unix(unix) => Some(unix.lock().clone()),
-            _ => None,
-        }
-    }
-
-    /// Runs `f` synchronously against the `AF_UNIX` socket state under the
-    /// short socket lock. Never `.await` inside `f`.
-    pub fn with_unix_mut<R>(&self, f: impl FnOnce(&mut UnixSocket<Net>) -> R) -> Option<R> {
-        match &self.0.body {
-            SocketBody::Unix(unix) => Some(f(&mut unix.lock())),
-            _ => None,
+    /// Whether this socket has a connected `UnixPair` transport (either a
+    /// `socketpair` or a connected/accepted named `AF_UNIX` stream/seqpacket socket).
+    pub fn has_pair_transport(&self) -> bool {
+        match &self.shared().body {
+            SocketBody::Pair { .. } => true,
+            SocketBody::Unix(unix) => matches!(&*unix.lock(), UnixSocketState::Connected { .. }),
+            _ => false,
         }
     }
 
     /// Returns the connected cross-ABI bridge handle if this socket is in
-    /// [`UnixSocket::Bridge`].
+    /// the bridge state.
     pub fn unix_bridge_stream(&self) -> Option<Arc<OwnedUnixBridge<Net>>> {
-        match &self.0.body {
+        match &self.shared().body {
             SocketBody::Unix(unix) => match &*unix.lock() {
-                UnixSocket::Bridge { stream, .. } => Some(Arc::clone(stream)),
-                UnixSocket::Unbound { .. } => None,
+                UnixSocketState::Bridge { stream, .. } => Some(Arc::clone(stream)),
+                _ => None,
             },
             _ => None,
         }
     }
 
-    /// Peer credentials for `SO_PEERCRED` on either an `AF_UNIX` pair or a
-    /// connected cross-ABI `AF_UNIX` bridge socket.
-    pub fn unix_peer_credentials(&self) -> Option<UnixCredentials> {
-        match &self.0.body {
-            SocketBody::Pair {
-                peer_credentials, ..
-            } => Some(*peer_credentials),
+    /// Bound local `AF_UNIX` address for `getsockname`, or `None` if unbound / unnamed pair.
+    pub fn unix_local_address(&self) -> Option<UnixAddress> {
+        match &self.shared().body {
             SocketBody::Unix(unix) => match &*unix.lock() {
-                UnixSocket::Bridge {
-                    peer_credentials, ..
-                } => Some(*peer_credentials),
-                UnixSocket::Unbound { .. } => None,
+                UnixSocketState::Bound { binding, .. }
+                | UnixSocketState::Listening { binding, .. } => Some(binding.address.clone()),
+                UnixSocketState::Connected { local_addr, .. } => local_addr.clone(),
+                UnixSocketState::Dgram { local_binding, .. }
+                | UnixSocketState::Bridge { local_binding, .. } => {
+                    local_binding.as_ref().map(|b| b.address.clone())
+                }
+                UnixSocketState::Unbound { .. } => None,
             },
             _ => None,
         }
+    }
+
+    /// Connected peer `AF_UNIX` address for `getpeername`.
+    ///
+    /// Returns `None` when not connected (`ENOTCONN`), `Some(None)` when
+    /// connected to an unnamed peer (socketpair or unbound client), and
+    /// `Some(Some(addr))` when the peer has a bound address.
+    pub fn unix_peer_address(&self) -> Option<Option<UnixAddress>> {
+        match &self.shared().body {
+            SocketBody::Pair { .. } => Some(None),
+            SocketBody::Unix(unix) => match &*unix.lock() {
+                UnixSocketState::Connected { peer_addr, .. } => Some(peer_addr.clone()),
+                UnixSocketState::Bridge { peer_path, .. } => {
+                    Some(Some(UnixAddress::Pathname(peer_path.as_bytes().to_vec())))
+                }
+                UnixSocketState::Dgram {
+                    peer: Some(peer), ..
+                } => Some(Some(peer.address.clone())),
+                UnixSocketState::Unbound { .. }
+                | UnixSocketState::Bound { .. }
+                | UnixSocketState::Listening { .. }
+                | UnixSocketState::Dgram { peer: None, .. } => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Peer credentials for `SO_PEERCRED` on an `AF_UNIX` pair, connected
+    /// stream/seqpacket socket, connected datagram socket, or cross-ABI bridge.
+    pub fn unix_peer_credentials(&self) -> Option<UnixCredentials> {
+        match &self.shared().body {
+            SocketBody::Pair { end, .. } => Some(end.peer_credentials),
+            SocketBody::Unix(unix) => match &*unix.lock() {
+                UnixSocketState::Connected { end, .. } => Some(end.peer_credentials),
+                UnixSocketState::Bridge {
+                    peer_credentials, ..
+                } => Some(*peer_credentials),
+                UnixSocketState::Dgram {
+                    peer: Some(peer), ..
+                } => Some(peer.peer_credentials),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Binds an unbound `AF_UNIX` socket to `key` and `address` in `registry`.
+    pub fn unix_bind(
+        &self,
+        registry: &UnixSocketRegistry<Net, File, Data, Watch>,
+        key: UnixSocketKey,
+        address: UnixAddress,
+        creds: UnixCredentials,
+    ) -> Result<(), UnixBindError> {
+        let SocketBody::Unix(unix) = &self.shared().body else {
+            return Err(UnixBindError::AlreadyBound);
+        };
+        let mut guard = unix.lock();
+        match &mut *guard {
+            UnixSocketState::Unbound { options } => {
+                let options = *options;
+                let binding = registry.register(
+                    key,
+                    address,
+                    UnixRegistryTarget::BoundOnly { kind: self.kind() },
+                )?;
+                *guard = UnixSocketState::Bound { binding, options };
+                Ok(())
+            }
+            UnixSocketState::Dgram {
+                mailbox,
+                local_binding,
+                ..
+            } => {
+                if local_binding.is_some() {
+                    return Err(UnixBindError::AlreadyBound);
+                }
+                *mailbox.mailbox.owner_credentials.lock() = creds;
+                let binding = registry.register(
+                    key,
+                    address,
+                    UnixRegistryTarget::Datagram(Arc::downgrade(&mailbox.mailbox)),
+                )?;
+                *local_binding = Some(binding);
+                Ok(())
+            }
+            _ => Err(UnixBindError::AlreadyBound),
+        }
+    }
+
+    /// Binds an unbound `AF_UNIX` socket to a freshly allocated 5-hex-digit
+    /// abstract-namespace address (`\0xxxxx`, Linux `addrlen == 2` autobind).
+    pub fn unix_autobind(
+        &self,
+        registry: &UnixSocketRegistry<Net, File, Data, Watch>,
+        creds: UnixCredentials,
+    ) -> Result<UnixAddress, UnixBindError> {
+        let SocketBody::Unix(unix) = &self.shared().body else {
+            return Err(UnixBindError::AlreadyBound);
+        };
+        let mut guard = unix.lock();
+        match &mut *guard {
+            UnixSocketState::Unbound { options } => {
+                let options = *options;
+                let binding = registry
+                    .register_autobind(UnixRegistryTarget::BoundOnly { kind: self.kind() })?;
+                let address = binding.address.clone();
+                *guard = UnixSocketState::Bound { binding, options };
+                Ok(address)
+            }
+            UnixSocketState::Dgram {
+                mailbox,
+                local_binding,
+                ..
+            } => {
+                if local_binding.is_some() {
+                    return Err(UnixBindError::AlreadyBound);
+                }
+                *mailbox.mailbox.owner_credentials.lock() = creds;
+                let binding = registry.register_autobind(UnixRegistryTarget::Datagram(
+                    Arc::downgrade(&mailbox.mailbox),
+                ))?;
+                let address = binding.address.clone();
+                *local_binding = Some(binding);
+                Ok(address)
+            }
+            _ => Err(UnixBindError::AlreadyBound),
+        }
+    }
+
+    /// Transitions a bound `SOCK_STREAM` / `SOCK_SEQPACKET` `AF_UNIX` socket
+    /// to listening state (or updates backlog if already listening).
+    pub fn unix_listen(
+        &self,
+        backlog: usize,
+        creds: UnixCredentials,
+    ) -> Result<(), UnixListenError> {
+        if self.is_pair() {
+            return Err(if self.kind() == SocketKind::Datagram {
+                UnixListenError::UnsupportedKind
+            } else {
+                UnixListenError::AlreadyConnected
+            });
+        }
+        let SocketBody::Unix(unix) = &self.shared().body else {
+            return Err(UnixListenError::NotUnix);
+        };
+        let mut guard = unix.lock();
+        match &mut *guard {
+            UnixSocketState::Dgram { .. } => Err(UnixListenError::UnsupportedKind),
+            UnixSocketState::Unbound { .. } => Err(UnixListenError::NotBound),
+            UnixSocketState::Connected { .. } | UnixSocketState::Bridge { .. } => {
+                Err(UnixListenError::AlreadyConnected)
+            }
+            UnixSocketState::Listening { listener, .. } => {
+                listener.state.set_backlog(backlog);
+                Ok(())
+            }
+            UnixSocketState::Bound { binding, options } => {
+                let binding = Arc::clone(binding);
+                let options = *options;
+                let state = UnixListenerState::new(
+                    self.kind(),
+                    binding.address.clone(),
+                    creds,
+                    options.flag(SocketFlag::PassCred),
+                    backlog,
+                );
+                binding.registry.set_listener(
+                    &binding.key,
+                    binding.binding_id,
+                    Arc::downgrade(&state),
+                );
+                let listener = Arc::new(OwnedUnixListener { state });
+                *guard = UnixSocketState::Listening {
+                    listener,
+                    binding,
+                    options,
+                };
+                Ok(())
+            }
+        }
+    }
+
+    /// Accepts one pending connection on a listening `AF_UNIX` socket.
+    pub async fn unix_accept(
+        &self,
+        nonblocking: bool,
+    ) -> Result<UnixAccepted<Net, File, Data, Watch>, UnixAcceptError> {
+        if self.kind() == SocketKind::Datagram {
+            return Err(UnixAcceptError::UnsupportedKind);
+        }
+        let SocketBody::Unix(unix) = &self.shared().body else {
+            return Err(UnixAcceptError::NotListening);
+        };
+        let listener = {
+            let guard = unix.lock();
+            match &*guard {
+                UnixSocketState::Listening { listener, .. } => Arc::clone(&listener.state),
+                _ => return Err(UnixAcceptError::NotListening),
+            }
+        };
+        loop {
+            let mut waiter = listener.accept_notify.waiter();
+            let popped = {
+                let mut guard = listener.inner.lock();
+                if let Some(pending) = guard.pending.pop_front() {
+                    guard.generation = guard.generation.wrapping_add(1);
+                    Ok(Some(pending))
+                } else if guard.closed || self.is_shutdown_read() {
+                    Err(UnixAcceptError::Shutdown)
+                } else {
+                    Ok(None)
+                }
+            }?;
+            if let Some(pending) = popped {
+                listener.space_notify.notify_one();
+                let mut options = self.options();
+                options.set_flag(
+                    SocketFlag::PassCred,
+                    pending.server_end.local_passcred.load(Ordering::Acquire),
+                );
+                let peer_addr = pending.client_addr.clone();
+                let accepted = Self::from_shared(SharedSocket::new(
+                    listener.kind,
+                    None,
+                    SocketBody::Unix(Mutex::new(UnixSocketState::Connected {
+                        end: pending.server_end,
+                        _local_binding: None,
+                        local_addr: Some(listener.address.clone()),
+                        peer_addr: pending.client_addr,
+                        options,
+                    })),
+                ));
+                return Ok(UnixAccepted {
+                    socket: accepted,
+                    peer_addr,
+                });
+            }
+            if nonblocking {
+                return Err(UnixAcceptError::WouldBlock);
+            }
+            core::future::poll_fn(|cx| listener.accept_notify.poll_notified(cx, &mut waiter)).await;
+        }
+    }
+
+    /// Transitions an unbound/bound `AF_UNIX` stream socket to a cross-ABI
+    /// bridge connection.
+    pub fn unix_connect_bridge(
+        &self,
+        stream: Arc<OwnedUnixBridge<Net>>,
+        peer_path: String,
+        peer_credentials: UnixCredentials,
+    ) -> Result<(), UnixConnectError> {
+        let SocketBody::Unix(unix) = &self.shared().body else {
+            return Err(UnixConnectError::InvalidState);
+        };
+        let mut guard = unix.lock();
+        match &*guard {
+            UnixSocketState::Unbound { options } => {
+                let options = *options;
+                *guard = UnixSocketState::Bridge {
+                    stream,
+                    local_binding: None,
+                    peer_path,
+                    peer_credentials,
+                    options,
+                };
+                Ok(())
+            }
+            UnixSocketState::Bound { binding, options } => {
+                let binding = Arc::clone(binding);
+                let options = *options;
+                *guard = UnixSocketState::Bridge {
+                    stream,
+                    local_binding: Some(binding),
+                    peer_path,
+                    peer_credentials,
+                    options,
+                };
+                Ok(())
+            }
+            UnixSocketState::Connected { .. } | UnixSocketState::Bridge { .. } => {
+                Err(UnixConnectError::AlreadyConnected)
+            }
+            UnixSocketState::Listening { .. } | UnixSocketState::Dgram { .. } => {
+                Err(UnixConnectError::InvalidState)
+            }
+        }
+    }
+
+    /// Dissolves a `SOCK_DGRAM` `AF_UNIX` socket's default peer (`connect(AF_UNSPEC)`).
+    pub fn unix_dgram_disconnect(&self) -> bool {
+        let SocketBody::Unix(unix) = &self.shared().body else {
+            return false;
+        };
+        let mut guard = unix.lock();
+        if let UnixSocketState::Dgram { peer, .. } = &mut *guard {
+            *peer = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Connects an `AF_UNIX` socket (`SOCK_STREAM`, `SOCK_SEQPACKET`, or
+    /// `SOCK_DGRAM`) to `key` in `registry`.
+    pub async fn unix_connect(
+        &self,
+        registry: &UnixSocketRegistry<Net, File, Data, Watch>,
+        key: &UnixSocketKey,
+        creds: UnixCredentials,
+        nonblocking: bool,
+    ) -> Result<(), UnixConnectError> {
+        if self.is_pair() {
+            return Err(UnixConnectError::AlreadyConnected);
+        }
+        let SocketBody::Unix(unix) = &self.shared().body else {
+            return Err(UnixConnectError::InvalidState);
+        };
+
+        if self.kind() == SocketKind::Datagram {
+            let Some((peer_addr, found)) = registry.lookup(key) else {
+                return Err(UnixConnectError::Refused);
+            };
+            let UnixLookupResult::Datagram(mailbox) = found else {
+                return Err(UnixConnectError::WrongType);
+            };
+            let peer_credentials = *mailbox.owner_credentials.lock();
+            let mut guard = unix.lock();
+            let UnixSocketState::Dgram { peer, .. } = &mut *guard else {
+                return Err(UnixConnectError::InvalidState);
+            };
+            *peer = Some(UnixDgramPeer {
+                mailbox: Arc::downgrade(&mailbox),
+                address: peer_addr,
+                peer_credentials,
+            });
+            return Ok(());
+        }
+
+        // Stream / SeqPacket: inspect initial client state before looking up target.
+        let (client_passcred, client_addr) = {
+            let guard = unix.lock();
+            match &*guard {
+                UnixSocketState::Unbound { options } => (options.flag(SocketFlag::PassCred), None),
+                UnixSocketState::Bound { binding, options } => (
+                    options.flag(SocketFlag::PassCred),
+                    Some(binding.address.clone()),
+                ),
+                UnixSocketState::Connected { .. } | UnixSocketState::Bridge { .. } => {
+                    return Err(UnixConnectError::AlreadyConnected);
+                }
+                UnixSocketState::Listening { .. } | UnixSocketState::Dgram { .. } => {
+                    return Err(UnixConnectError::InvalidState);
+                }
+            }
+        };
+
+        let Some((peer_addr, found)) = registry.lookup(key) else {
+            return Err(UnixConnectError::Refused);
+        };
+        let listener = match found {
+            UnixLookupResult::Listening(listener) => {
+                if listener.kind != self.kind() {
+                    return Err(UnixConnectError::WrongType);
+                }
+                listener
+            }
+            UnixLookupResult::BoundOnly { kind } => {
+                return Err(if kind != self.kind() {
+                    UnixConnectError::WrongType
+                } else {
+                    UnixConnectError::Refused
+                });
+            }
+            UnixLookupResult::Datagram(_) => return Err(UnixConnectError::WrongType),
+        };
+
+        let client_end = loop {
+            let mut waiter = listener.space_notify.waiter();
+            let enqueued = {
+                let mut guard = listener.inner.lock();
+                if guard.closed {
+                    return Err(UnixConnectError::Refused);
+                }
+                if guard.pending.len() < guard.backlog {
+                    let (client_end, server_end) = make_pair_ends(
+                        self.kind(),
+                        listener.owner_credentials,
+                        creds,
+                        client_passcred,
+                        listener.passcred.load(Ordering::Acquire),
+                    );
+                    guard.pending.push_back(PendingUnixConnection {
+                        server_end,
+                        client_addr: client_addr.clone(),
+                    });
+                    guard.generation = guard.generation.wrapping_add(1);
+                    Some(client_end)
+                } else {
+                    None
+                }
+            };
+            if let Some(client_end) = enqueued {
+                listener.accept_notify.notify_all();
+                break client_end;
+            }
+            if nonblocking {
+                return Err(UnixConnectError::WouldBlock);
+            }
+            core::future::poll_fn(|cx| listener.space_notify.poll_notified(cx, &mut waiter)).await;
+        };
+
+        let mut guard = unix.lock();
+        match &*guard {
+            UnixSocketState::Unbound { options } => {
+                let options = *options;
+                client_end
+                    .local_passcred
+                    .store(options.flag(SocketFlag::PassCred), Ordering::Release);
+                *guard = UnixSocketState::Connected {
+                    end: client_end,
+                    _local_binding: None,
+                    local_addr: None,
+                    peer_addr: Some(peer_addr),
+                    options,
+                };
+                Ok(())
+            }
+            UnixSocketState::Bound { binding, options } => {
+                let binding = Arc::clone(binding);
+                let local_addr = Some(binding.address.clone());
+                let options = *options;
+                client_end
+                    .local_passcred
+                    .store(options.flag(SocketFlag::PassCred), Ordering::Release);
+                *guard = UnixSocketState::Connected {
+                    end: client_end,
+                    _local_binding: Some(binding),
+                    local_addr,
+                    peer_addr: Some(peer_addr),
+                    options,
+                };
+                Ok(())
+            }
+            UnixSocketState::Connected { .. } | UnixSocketState::Bridge { .. } => {
+                Err(UnixConnectError::AlreadyConnected)
+            }
+            UnixSocketState::Listening { .. } | UnixSocketState::Dgram { .. } => {
+                Err(UnixConnectError::InvalidState)
+            }
+        }
+    }
+
+    /// Sends one datagram with optional ancillary data from a `SOCK_DGRAM`
+    /// `AF_UNIX` socket to either an explicit registry `dest_key` or the
+    /// socket's connected default peer.
+    pub async fn send_unix_dgram(
+        &self,
+        registry: Option<&UnixSocketRegistry<Net, File, Data, Watch>>,
+        dest_key: Option<&UnixSocketKey>,
+        data: Vec<u8>,
+        mut ancillary: UnixAncillary<File, Net, Data, Watch>,
+        sender_creds: UnixCredentials,
+        nonblocking: bool,
+    ) -> Result<usize, UnixDgramSendError> {
+        if ancillary.rights.len() > SCM_MAX_FD {
+            return Err(UnixDgramSendError::TooManyRights);
+        }
+        let len = data.len();
+        if len > BYTE_CHANNEL_CAPACITY_BYTES {
+            return Err(UnixDgramSendError::MessageTooLarge);
+        }
+        let new_fds = ancillary.rights.len();
+
+        let SocketBody::Unix(unix) = &self.shared().body else {
+            return Err(UnixDgramSendError::NotDgram);
+        };
+        let (sender_addr, local_passcred, connected_target) = {
+            let guard = unix.lock();
+            let UnixSocketState::Dgram {
+                local_binding,
+                peer,
+                options,
+                ..
+            } = &*guard
+            else {
+                return Err(UnixDgramSendError::NotDgram);
+            };
+            if dest_key.is_some() && peer.is_some() {
+                return Err(UnixDgramSendError::AlreadyConnected);
+            }
+            let connected_target = if dest_key.is_none() {
+                let Some(peer) = peer.as_ref() else {
+                    return Err(UnixDgramSendError::NotConnected);
+                };
+                let Some(target) = peer.mailbox.upgrade() else {
+                    return Err(UnixDgramSendError::Refused);
+                };
+                Some(target)
+            } else {
+                None
+            };
+            (
+                local_binding.as_ref().map(|b| b.address.clone()),
+                options.flag(SocketFlag::PassCred),
+                connected_target,
+            )
+        };
+
+        let target_mailbox = if let Some(target) = connected_target {
+            target
+        } else {
+            let key = dest_key.expect("dest_key present when not using connected peer");
+            let Some(reg) = registry else {
+                return Err(UnixDgramSendError::Refused);
+            };
+            match reg.lookup(key) {
+                Some((_, UnixLookupResult::Datagram(mailbox))) => mailbox,
+                Some((_, UnixLookupResult::Listening(_) | UnixLookupResult::BoundOnly { .. })) => {
+                    return Err(UnixDgramSendError::WrongType);
+                }
+                None => return Err(UnixDgramSendError::Refused),
+            }
+        };
+
+        if ancillary.creds.is_none()
+            && (local_passcred || target_mailbox.passcred.load(Ordering::Acquire))
+        {
+            ancillary.creds = Some(sender_creds);
+        }
+
+        let bytes = Bytes::from(data);
+        let mut pending = Some((bytes, ancillary, sender_addr));
+        loop {
+            let mut waiter = target_mailbox.space_notify.waiter();
+            let delivered = {
+                let mut guard = target_mailbox.inner.lock();
+                if guard.closed {
+                    return Err(UnixDgramSendError::Refused);
+                }
+                if guard.has_room(len, new_fds) {
+                    let (bytes, anc, src_addr) =
+                        pending.take().expect("pending datagram present once");
+                    let inflight = InflightAncillary::from_passed(anc);
+                    guard.messages.push_back(UnixDgramMessage {
+                        data: bytes,
+                        ancillary: inflight,
+                        sender_addr: src_addr,
+                    });
+                    guard.queued_bytes = guard.queued_bytes.saturating_add(len);
+                    guard.inflight_fds = guard.inflight_fds.saturating_add(new_fds);
+                    guard.generation = guard.generation.wrapping_add(1);
+                    true
+                } else {
+                    false
+                }
+            };
+            if delivered {
+                target_mailbox.read_notify.notify_all();
+                return Ok(len);
+            }
+            if nonblocking {
+                return Err(UnixDgramSendError::WouldBlock);
+            }
+            core::future::poll_fn(|cx| target_mailbox.space_notify.poll_notified(cx, &mut waiter))
+                .await;
+        }
+    }
+
+    /// Receives one datagram with optional sender address and ancillary data
+    /// from a `SOCK_DGRAM` `AF_UNIX` socket.
+    pub async fn recv_unix_dgram(
+        &self,
+        max_bytes: usize,
+        nonblocking: bool,
+        peek: bool,
+    ) -> Result<UnixDgramRecv<File, Net, Data, Watch>, PairRecvError> {
+        let SocketBody::Unix(unix) = &self.shared().body else {
+            return Err(PairRecvError::NotPair);
+        };
+        let mailbox = {
+            let guard = unix.lock();
+            let UnixSocketState::Dgram { mailbox, .. } = &*guard else {
+                return Err(PairRecvError::NotPair);
+            };
+            Arc::clone(&mailbox.mailbox)
+        };
+        loop {
+            let mut waiter = mailbox.read_notify.waiter();
+            let mut notify_space = false;
+            let got = {
+                let mut guard = mailbox.inner.lock();
+                if peek {
+                    guard.messages.front().map(|msg| {
+                        let full_len = msg.data.len();
+                        let take = max_bytes.min(full_len);
+                        let data = if take < full_len {
+                            msg.data.slice(..take)
+                        } else {
+                            msg.data.clone()
+                        };
+                        UnixDgramRecv {
+                            data,
+                            full_len,
+                            truncated: full_len > max_bytes,
+                            eof: false,
+                            sender_addr: msg.sender_addr.clone(),
+                            ancillary: msg.ancillary.clone_as_passed(),
+                        }
+                    })
+                } else if let Some(msg) = guard.messages.pop_front() {
+                    let full_len = msg.data.len();
+                    let fd_count = msg.ancillary.rights.len();
+                    guard.queued_bytes = guard.queued_bytes.saturating_sub(full_len);
+                    guard.inflight_fds = guard.inflight_fds.saturating_sub(fd_count);
+                    guard.generation = guard.generation.wrapping_add(1);
+                    notify_space = true;
+                    let take = max_bytes.min(full_len);
+                    let data = if take < full_len {
+                        msg.data.slice(..take)
+                    } else {
+                        msg.data
+                    };
+                    Some(UnixDgramRecv {
+                        data,
+                        full_len,
+                        truncated: full_len > max_bytes,
+                        eof: false,
+                        sender_addr: msg.sender_addr,
+                        ancillary: msg.ancillary.into_passed(),
+                    })
+                } else {
+                    None
+                }
+            };
+            if notify_space {
+                mailbox.space_notify.notify_all();
+            }
+            if let Some(recv) = got {
+                return Ok(recv);
+            }
+            if self.is_shutdown_read() {
+                return Ok(UnixDgramRecv {
+                    data: Bytes::new(),
+                    full_len: 0,
+                    truncated: false,
+                    eof: true,
+                    sender_addr: None,
+                    ancillary: UnixAncillary::new(),
+                });
+            }
+            if nonblocking {
+                return Err(PairRecvError::WouldBlock);
+            }
+            core::future::poll_fn(|cx| mailbox.read_notify.poll_notified(cx, &mut waiter)).await;
+        }
+    }
+
+    /// Readiness probe for a listening `AF_UNIX` socket: `(has_pending, is_shutdown)`.
+    pub fn unix_listener_ready(&self) -> Option<(bool, bool)> {
+        let SocketBody::Unix(unix) = &self.shared().body else {
+            return None;
+        };
+        let guard = unix.lock();
+        let UnixSocketState::Listening { listener, .. } = &*guard else {
+            return None;
+        };
+        Some((
+            listener.state.has_pending(),
+            listener.state.is_closed() || self.is_shutdown_read(),
+        ))
+    }
+
+    /// Wakeup `Notify` for a listening `AF_UNIX` socket's accept queue.
+    pub fn unix_accept_notify(&self) -> Option<Arc<Notify>> {
+        let SocketBody::Unix(unix) = &self.shared().body else {
+            return None;
+        };
+        let guard = unix.lock();
+        let UnixSocketState::Listening { listener, .. } = &*guard else {
+            return None;
+        };
+        Some(Arc::clone(&listener.state.accept_notify))
+    }
+
+    /// Readiness probe for a `SOCK_DGRAM` `AF_UNIX` socket: `(readable, writable)`.
+    pub fn unix_dgram_ready(&self) -> Option<(bool, bool)> {
+        let SocketBody::Unix(unix) = &self.shared().body else {
+            return None;
+        };
+        let guard = unix.lock();
+        let UnixSocketState::Dgram { mailbox, peer, .. } = &*guard else {
+            return None;
+        };
+        let readable = mailbox.mailbox.has_messages() || self.is_shutdown_read();
+        let writable = !self.is_shutdown_write()
+            && match peer {
+                Some(p) => p.mailbox.upgrade().is_none_or(|m| m.is_writable()),
+                None => true,
+            };
+        Some((readable, writable))
+    }
+
+    /// Wakeup `Notify` handles for a `SOCK_DGRAM` `AF_UNIX` socket:
+    /// `(read_notify, optional peer space_notify)`.
+    pub fn unix_dgram_notifies(&self) -> Option<(Arc<Notify>, Option<Arc<Notify>>)> {
+        let SocketBody::Unix(unix) = &self.shared().body else {
+            return None;
+        };
+        let guard = unix.lock();
+        let UnixSocketState::Dgram { mailbox, peer, .. } = &*guard else {
+            return None;
+        };
+        let read_notify = Arc::clone(&mailbox.mailbox.read_notify);
+        let write_notify = peer
+            .as_ref()
+            .and_then(|p| p.mailbox.upgrade())
+            .map(|m| Arc::clone(&m.space_notify));
+        Some((read_notify, write_notify))
+    }
+
+    /// Shuts down a listening or datagram `AF_UNIX` socket locally.
+    /// Returns `true` if handled, `false` if this socket is not a listening or
+    /// datagram `AF_UNIX` socket.
+    pub fn unix_shutdown_local(&self, shut_rd: bool, shut_wr: bool) -> bool {
+        let SocketBody::Unix(unix) = &self.shared().body else {
+            return false;
+        };
+        let (listener, mailbox) = {
+            let guard = unix.lock();
+            match &*guard {
+                UnixSocketState::Listening { listener, .. } => {
+                    (Some(Arc::clone(&listener.state)), None)
+                }
+                UnixSocketState::Dgram {
+                    mailbox,
+                    local_binding,
+                    peer,
+                    ..
+                } if local_binding.is_some() || peer.is_some() => {
+                    (None, Some(Arc::clone(&mailbox.mailbox)))
+                }
+                _ => return false,
+            }
+        };
+        if shut_rd {
+            self.mark_shutdown_read();
+            if let Some(listener) = listener {
+                listener.close();
+            }
+            if let Some(mailbox) = mailbox {
+                mailbox.read_notify.notify_all();
+            }
+        }
+        if shut_wr {
+            self.mark_shutdown_write();
+        }
+        true
     }
 
     /// A raw IP control socket (`socket(AF_INET|AF_INET6, SOCK_RAW, proto)`),
     /// used by `udhcpc` and similar tools for `SIOCGIF*` interface queries.
     pub fn raw_ip(family: SocketFamily, protocol: i32) -> Self {
-        Self(SharedSocket::new(
+        Self::from_shared(SharedSocket::new(
             SocketKind::Raw,
             None,
             SocketBody::RawIp {
@@ -1480,7 +3110,7 @@ impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher>
 
     /// Raw IP protocol number if this is a `RawIp` socket.
     pub fn raw_ip_protocol(&self) -> Option<i32> {
-        match self.0.body {
+        match self.shared().body {
             SocketBody::RawIp { protocol, .. } => Some(protocol),
             _ => None,
         }
@@ -1494,60 +3124,23 @@ impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher>
     /// Two connected ends of an `AF_UNIX` socket pair, recording the creator's
     /// credentials for `SO_PEERCRED` (`net/unix/af_unix.c:unix_socketpair`).
     pub fn pair_with_credentials(kind: SocketKind, creds: UnixCredentials) -> (Self, Self) {
-        let (left_writer, right_reader) = byte_channel();
-        let (right_writer, left_reader) = byte_channel();
-        let left_read_queue = Arc::new(Mutex::new(PairQueue::new(kind)));
-        let right_read_queue = Arc::new(Mutex::new(PairQueue::new(kind)));
-        let left_passcred = Arc::new(AtomicBool::new(false));
-        let right_passcred = Arc::new(AtomicBool::new(false));
-        let end = |reader,
-                   writer,
-                   read_queue: Arc<Mutex<PairQueue<File, Net, Data, Watch>>>,
-                   write_queue: Weak<Mutex<PairQueue<File, Net, Data, Watch>>>,
-                   local_passcred: Arc<AtomicBool>,
-                   peer_passcred: Arc<AtomicBool>| {
-            Self(SharedSocket::new(
+        let (left_end, right_end) = make_pair_ends(kind, creds, creds, false, false);
+        let wrap = |end| {
+            Self::from_shared(SharedSocket::new(
                 kind,
                 None,
                 SocketBody::Pair {
-                    reader,
-                    writer,
-                    carry: Mutex::new(StreamCarry::new()),
-                    recv_lock: RawMutex::new(),
-                    read_queue,
-                    write_queue,
-                    local_passcred,
-                    peer_passcred,
-                    peer_credentials: creds,
+                    end,
                     options: Mutex::new(SocketOptions::for_network::<Net>()),
                 },
             ))
         };
-        let left_write_queue = Arc::downgrade(&right_read_queue);
-        let right_write_queue = Arc::downgrade(&left_read_queue);
-        (
-            end(
-                left_reader,
-                left_writer,
-                left_read_queue,
-                left_write_queue,
-                Arc::clone(&left_passcred),
-                Arc::clone(&right_passcred),
-            ),
-            end(
-                right_reader,
-                right_writer,
-                right_read_queue,
-                right_write_queue,
-                right_passcred,
-                left_passcred,
-            ),
-        )
+        (wrap(left_end), wrap(right_end))
     }
 
     /// A netlink socket (`AF_NETLINK`) speaking `protocol` (e.g. `NETLINK_ROUTE`).
     pub fn netlink(kind: SocketKind, protocol: u32) -> Self {
-        Self(SharedSocket::new(
+        Self::from_shared(SharedSocket::new(
             kind,
             None,
             SocketBody::Netlink(Mutex::new(NetlinkSocket {
@@ -1562,7 +3155,7 @@ impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher>
 
     /// A link-layer packet socket (`AF_PACKET`) backed by a host tap handle.
     pub fn packet(kind: SocketKind, handle: Arc<OwnedPacketSocket<Net>>, protocol: u16) -> Self {
-        Self(SharedSocket::new(
+        Self::from_shared(SharedSocket::new(
             kind,
             None,
             SocketBody::Packet(Mutex::new(PacketSocket {
@@ -1582,7 +3175,7 @@ impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher>
         handle: Arc<OwnedIcmpSocket<Net>>,
         local_id: u16,
     ) -> Self {
-        Self(SharedSocket::new(
+        Self::from_shared(SharedSocket::new(
             if is_raw {
                 SocketKind::Raw
             } else {
@@ -1605,12 +3198,12 @@ impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher>
 
     /// Whether this socket is an ICMP / ICMPv6 echo socket.
     pub fn is_icmp(&self) -> bool {
-        matches!(self.0.body, SocketBody::Icmp(_))
+        matches!(self.shared().body, SocketBody::Icmp(_))
     }
 
     /// Snapshot of the ICMP socket state, or `None` if not an ICMP socket.
     pub fn icmp_state(&self) -> Option<IcmpSocket<Net>> {
-        match &self.0.body {
+        match &self.shared().body {
             SocketBody::Icmp(icmp) => Some(icmp.lock().clone()),
             _ => None,
         }
@@ -1618,7 +3211,7 @@ impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher>
 
     /// Runs `f` synchronously against the ICMP socket state under the short lock.
     pub fn with_icmp_mut<R>(&self, f: impl FnOnce(&mut IcmpSocket<Net>) -> R) -> Option<R> {
-        match &self.0.body {
+        match &self.shared().body {
             SocketBody::Icmp(icmp) => Some(f(&mut icmp.lock())),
             _ => None,
         }
@@ -1626,7 +3219,7 @@ impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher>
 
     /// Wraps an existing vsock socket state in a shared open description.
     pub fn from_vsock(vsock: VsockSocket<Net>) -> Self {
-        Self(SharedSocket::new(
+        Self::from_shared(SharedSocket::new(
             SocketKind::Stream,
             None,
             SocketBody::Vsock(Mutex::new(vsock)),
@@ -1635,12 +3228,12 @@ impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher>
 
     /// Whether this socket is a vsock stream socket (`AF_VSOCK`).
     pub fn is_vsock(&self) -> bool {
-        matches!(self.0.body, SocketBody::Vsock(_))
+        matches!(self.shared().body, SocketBody::Vsock(_))
     }
 
     /// Snapshot of the vsock socket state, or `None` if not a vsock socket.
     pub fn vsock_state(&self) -> Option<VsockSocket<Net>> {
-        match &self.0.body {
+        match &self.shared().body {
             SocketBody::Vsock(vsock) => Some(vsock.lock().clone()),
             _ => None,
         }
@@ -1649,7 +3242,7 @@ impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher>
     /// Runs `f` synchronously against the vsock socket state under the short
     /// socket lock. Never `.await` inside `f`.
     pub fn with_vsock_mut<R>(&self, f: impl FnOnce(&mut VsockSocket<Net>) -> R) -> Option<R> {
-        match &self.0.body {
+        match &self.shared().body {
             SocketBody::Vsock(vsock) => Some(f(&mut vsock.lock())),
             _ => None,
         }
@@ -1657,17 +3250,17 @@ impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher>
 
     /// Whether this socket is a netlink socket.
     pub fn is_netlink(&self) -> bool {
-        matches!(self.0.body, SocketBody::Netlink(_))
+        matches!(self.shared().body, SocketBody::Netlink(_))
     }
 
     /// Whether this socket is a link-layer packet socket.
     pub fn is_packet(&self) -> bool {
-        matches!(self.0.body, SocketBody::Packet(_))
+        matches!(self.shared().body, SocketBody::Packet(_))
     }
 
     /// Snapshot of the netlink socket state, or `None` if not netlink.
     pub fn netlink_state(&self) -> Option<NetlinkSocket> {
-        match &self.0.body {
+        match &self.shared().body {
             SocketBody::Netlink(nl) => Some(nl.lock().clone()),
             _ => None,
         }
@@ -1675,7 +3268,7 @@ impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher>
 
     /// Runs `f` with mutable access to the netlink socket state.
     pub fn with_netlink_mut<R>(&self, f: impl FnOnce(&mut NetlinkSocket) -> R) -> Option<R> {
-        match &self.0.body {
+        match &self.shared().body {
             SocketBody::Netlink(nl) => Some(f(&mut nl.lock())),
             _ => None,
         }
@@ -1683,7 +3276,7 @@ impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher>
 
     /// Snapshot of the packet socket state, or `None` if not a packet socket.
     pub fn packet_state(&self) -> Option<PacketSocket<Net>> {
-        match &self.0.body {
+        match &self.shared().body {
             SocketBody::Packet(pkt) => Some(pkt.lock().clone()),
             _ => None,
         }
@@ -1691,7 +3284,7 @@ impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher>
 
     /// Runs `f` with mutable access to the packet socket state.
     pub fn with_packet_mut<R>(&self, f: impl FnOnce(&mut PacketSocket<Net>) -> R) -> Option<R> {
-        match &self.0.body {
+        match &self.shared().body {
             SocketBody::Packet(pkt) => Some(f(&mut pkt.lock())),
             _ => None,
         }
@@ -1699,82 +3292,118 @@ impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher>
 
     /// Whether `O_NONBLOCK` / `SOCK_NONBLOCK` is set on this open description.
     pub fn is_nonblocking(&self) -> bool {
-        self.0.nonblocking.load(Ordering::Acquire)
+        self.shared().nonblocking.load(Ordering::Acquire)
     }
 
     /// Sets or clears `O_NONBLOCK` on this open description.
     pub fn set_nonblocking(&self, nonblocking: bool) {
-        self.0.nonblocking.store(nonblocking, Ordering::Release);
+        self.shared()
+            .nonblocking
+            .store(nonblocking, Ordering::Release);
     }
 
     /// Reads the latched asynchronous socket error (`SO_ERROR`) without clearing it.
     pub fn pending_error(&self) -> i32 {
-        self.0.pending_error.load(Ordering::Acquire)
+        self.shared().pending_error.load(Ordering::Acquire)
     }
 
     /// Reads and clears the latched asynchronous socket error (`SO_ERROR`).
     pub fn take_pending_error(&self) -> i32 {
-        self.0.pending_error.swap(0, Ordering::AcqRel)
+        self.shared().pending_error.swap(0, Ordering::AcqRel)
     }
 
     /// Latches an asynchronous socket error (`SO_ERROR`) for a later read.
     pub fn set_pending_error(&self, errno: i32) {
-        self.0.pending_error.store(errno, Ordering::Release);
-        self.0.read_edge_epoch.fetch_add(1, Ordering::Release);
-        self.0.write_edge_epoch.fetch_add(1, Ordering::Release);
+        let shared = self.shared();
+        shared.pending_error.store(errno, Ordering::Release);
+        shared.read_edge_epoch.fetch_add(1, Ordering::Release);
+        shared.write_edge_epoch.fetch_add(1, Ordering::Release);
     }
 
     /// Whether the receive half has been shut down locally (`SHUT_RD`).
     pub fn is_shutdown_read(&self) -> bool {
-        self.0.shutdown_read.load(Ordering::Acquire)
+        self.shared().shutdown_read.load(Ordering::Acquire)
     }
 
     /// Marks the receive half as locally shut down (`SHUT_RD`).
     pub fn mark_shutdown_read(&self) {
-        self.0.shutdown_read.store(true, Ordering::Release);
-        self.0.read_edge_epoch.fetch_add(1, Ordering::Release);
+        let shared = self.shared();
+        shared.shutdown_read.store(true, Ordering::Release);
+        shared.read_edge_epoch.fetch_add(1, Ordering::Release);
     }
 
     /// Whether the send half has been shut down locally (`SHUT_WR`).
     pub fn is_shutdown_write(&self) -> bool {
-        self.0.shutdown_write.load(Ordering::Acquire)
+        self.shared().shutdown_write.load(Ordering::Acquire)
     }
 
     /// Marks the send half as locally shut down (`SHUT_WR`).
     pub fn mark_shutdown_write(&self) {
-        self.0.shutdown_write.store(true, Ordering::Release);
-        self.0.write_edge_epoch.fetch_add(1, Ordering::Release);
+        let shared = self.shared();
+        shared.shutdown_write.store(true, Ordering::Release);
+        shared.write_edge_epoch.fetch_add(1, Ordering::Release);
     }
 
     /// Records that a non-blocking receive drained the socket to `EAGAIN`,
     /// ensuring edge-triggered watchers observe subsequent arrivals even if
     /// new data lands before the next `epoll_wait`.
     pub fn note_read_drained(&self) {
-        self.0.read_edge_epoch.fetch_add(1, Ordering::Release);
+        self.shared()
+            .read_edge_epoch
+            .fetch_add(1, Ordering::Release);
     }
 
     /// Records that a non-blocking send hit `EAGAIN`, ensuring edge-triggered
     /// watchers observe subsequent writability even if buffer space frees
     /// before the next `epoll_wait`.
     pub fn note_write_blocked(&self) {
-        self.0.write_edge_epoch.fetch_add(1, Ordering::Release);
+        self.shared()
+            .write_edge_epoch
+            .fetch_add(1, Ordering::Release);
     }
 
     /// Monotonic per-direction readiness counters for edge-triggered epoll.
     pub fn readiness_epoch(&self) -> ReadinessEpoch {
-        let extra_read = self.0.read_edge_epoch.load(Ordering::Acquire);
-        let extra_write = self.0.write_edge_epoch.load(Ordering::Acquire);
-        match &self.0.body {
-            SocketBody::Pair { reader, writer, .. } => ReadinessEpoch {
-                read: reader.read_generation().wrapping_add(extra_read),
-                write: writer.write_generation().wrapping_add(extra_write),
+        let shared = self.shared();
+        let extra_read = shared.read_edge_epoch.load(Ordering::Acquire);
+        let extra_write = shared.write_edge_epoch.load(Ordering::Acquire);
+        match &shared.body {
+            SocketBody::Pair { end, .. } => ReadinessEpoch {
+                read: end.reader.read_generation().wrapping_add(extra_read),
+                write: end.writer.write_generation().wrapping_add(extra_write),
             },
             SocketBody::Unix(unix) => match &*unix.lock() {
-                UnixSocket::Bridge { stream, .. } => ReadinessEpoch {
+                UnixSocketState::Connected { end, .. } => ReadinessEpoch {
+                    read: end.reader.read_generation().wrapping_add(extra_read),
+                    write: end.writer.write_generation().wrapping_add(extra_write),
+                },
+                UnixSocketState::Listening { listener, .. } => ReadinessEpoch {
+                    read: listener
+                        .state
+                        .accept_notify
+                        .generation()
+                        .wrapping_add(extra_read),
+                    write: extra_write,
+                },
+                UnixSocketState::Dgram { mailbox, peer, .. } => {
+                    let write_gen = peer
+                        .as_ref()
+                        .and_then(|p| p.mailbox.upgrade())
+                        .map_or(0, |m| m.space_notify.generation());
+                    ReadinessEpoch {
+                        read: mailbox
+                            .mailbox
+                            .read_notify
+                            .generation()
+                            .wrapping_add(extra_read),
+                        write: write_gen.wrapping_add(extra_write),
+                    }
+                }
+                UnixSocketState::Bridge { stream, .. } => ReadinessEpoch {
                     read: stream.read_notify().generation().wrapping_add(extra_read),
                     write: stream.write_notify().generation().wrapping_add(extra_write),
                 },
-                UnixSocket::Unbound { .. } => ReadinessEpoch {
+                UnixSocketState::Unbound { .. } | UnixSocketState::Bound { .. } => ReadinessEpoch {
                     read: extra_read,
                     write: extra_write,
                 },
@@ -1788,7 +3417,7 @@ impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher>
 
     /// The IP address family of this socket, or `None` for non-IP sockets.
     pub fn family(&self) -> Option<SocketFamily> {
-        match &self.0.body {
+        match &self.shared().body {
             SocketBody::Tcp(tcp) => Some(tcp.lock().family()),
             SocketBody::Udp(udp) => Some(udp.lock().family()),
             SocketBody::Icmp(icmp) => Some(icmp.lock().family),
@@ -1803,27 +3432,27 @@ impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher>
 
     /// Whether `self` and `other` refer to the same open socket description.
     pub fn same_description(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        Arc::ptr_eq(self.shared(), other.shared())
     }
 
     /// Whether this socket is a TCP socket.
     pub fn is_tcp(&self) -> bool {
-        matches!(self.0.body, SocketBody::Tcp(_))
+        matches!(self.shared().body, SocketBody::Tcp(_))
     }
 
     /// Whether this socket is a UDP socket.
     pub fn is_udp(&self) -> bool {
-        matches!(self.0.body, SocketBody::Udp(_))
+        matches!(self.shared().body, SocketBody::Udp(_))
     }
 
-    /// Whether this socket is a socket pair.
+    /// Whether this socket is an anonymous socket pair (`socketpair`).
     pub fn is_pair(&self) -> bool {
-        matches!(self.0.body, SocketBody::Pair { .. })
+        matches!(self.shared().body, SocketBody::Pair { .. })
     }
 
     /// Snapshot of the TCP socket state, or `None` if this is not a TCP socket.
     pub fn tcp_state(&self) -> Option<TcpSocket<Net>> {
-        match &self.0.body {
+        match &self.shared().body {
             SocketBody::Tcp(tcp) => Some(tcp.lock().clone()),
             _ => None,
         }
@@ -1831,7 +3460,7 @@ impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher>
 
     /// Snapshot of the UDP socket state, or `None` if this is not a UDP socket.
     pub fn udp_state(&self) -> Option<UdpSocket<Net>> {
-        match &self.0.body {
+        match &self.shared().body {
             SocketBody::Udp(udp) => Some(udp.lock().clone()),
             _ => None,
         }
@@ -1840,7 +3469,7 @@ impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher>
     /// Runs `f` synchronously against the TCP socket state under the short
     /// socket lock. Never `.await` inside `f`.
     pub fn with_tcp_mut<R>(&self, f: impl FnOnce(&mut TcpSocket<Net>) -> R) -> Option<R> {
-        match &self.0.body {
+        match &self.shared().body {
             SocketBody::Tcp(tcp) => Some(f(&mut tcp.lock())),
             _ => None,
         }
@@ -1849,90 +3478,68 @@ impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher>
     /// Runs `f` synchronously against the UDP socket state under the short
     /// socket lock. Never `.await` inside `f`.
     pub fn with_udp_mut<R>(&self, f: impl FnOnce(&mut UdpSocket<Net>) -> R) -> Option<R> {
-        match &self.0.body {
+        match &self.shared().body {
             SocketBody::Udp(udp) => Some(f(&mut udp.lock())),
             _ => None,
         }
     }
 
-    /// The pair's channel ends, or `None` if this is not a socket pair.
+    /// The pair's channel ends, or `None` if this socket does not have a
+    /// connected `UnixPair` transport.
     pub fn pair_ends(&self) -> Option<(ByteReader, ByteWriter)> {
-        match &self.0.body {
-            SocketBody::Pair { reader, writer, .. } => Some((reader.clone(), writer.clone())),
-            _ => None,
-        }
+        let end = self.pair_end()?;
+        Some((end.reader.clone(), end.writer.clone()))
     }
 
-    /// The pair's writer end, or `None` if this is not a socket pair.
+    /// The pair's writer end, or `None` if this socket does not have a
+    /// connected `UnixPair` transport.
     pub fn pair_writer(&self) -> Option<ByteWriter> {
-        match &self.0.body {
-            SocketBody::Pair { writer, .. } => Some(writer.clone()),
-            _ => None,
-        }
+        let end = self.pair_end()?;
+        Some(end.writer.clone())
     }
 
     /// Synchronous probe of a socket pair's reader and currently buffered
     /// `carry` byte count (or queued packet indicator for `Datagram` /
     /// `SeqPacket` pairs, including zero-length messages).
     pub fn pair_read_probe(&self) -> Option<(ByteReader, usize)> {
-        match &self.0.body {
-            SocketBody::Pair {
-                reader,
-                carry,
-                read_queue,
-                ..
-            } => {
-                let buffered = if self.0.kind.is_packet_oriented() {
-                    read_queue.lock().front_record_probe_len()
-                } else {
-                    carry.lock().bytes.len()
-                };
-                Some((reader.clone(), buffered))
-            }
-            _ => None,
-        }
+        let end = self.pair_end()?;
+        let buffered = if self.shared().kind.is_packet_oriented() {
+            end.read_queue.lock().front_record_probe_len()
+        } else {
+            end.carry.lock().bytes.len()
+        };
+        Some((end.reader.clone(), buffered))
     }
 
     /// Peer credentials recorded when this `AF_UNIX` pair was created
     /// (`SO_PEERCRED`), or `None` if this is not a connected `AF_UNIX` pair.
     pub fn pair_peer_credentials(&self) -> Option<UnixCredentials> {
-        match &self.0.body {
-            SocketBody::Pair {
-                peer_credentials, ..
-            } => Some(*peer_credentials),
-            _ => None,
-        }
+        let end = self.pair_end()?;
+        Some(end.peer_credentials)
     }
 
     /// Whether sending on this `AF_UNIX` pair should implicitly attach the
     /// sender's credentials (because either end has `SO_PASSCRED` enabled,
     /// matching Linux `net/unix/af_unix.c:maybe_add_creds`).
     pub fn pair_should_attach_creds(&self) -> bool {
-        match &self.0.body {
-            SocketBody::Pair {
-                local_passcred,
-                peer_passcred,
-                ..
-            } => local_passcred.load(Ordering::Acquire) || peer_passcred.load(Ordering::Acquire),
-            _ => false,
-        }
+        let Some(end) = self.pair_end() else {
+            return false;
+        };
+        end.local_passcred.load(Ordering::Acquire) || end.peer_passcred.load(Ordering::Acquire)
     }
 
     /// True if the next unread byte of a `SocketKind::Stream` pair begins an
     /// ancillary-data mark (used by `MSG_WAITALL` to stop before merging across
     /// an ancillary boundary).
     pub fn pair_next_has_ancillary(&self) -> bool {
-        let SocketBody::Pair {
-            carry, read_queue, ..
-        } = &self.0.body
-        else {
+        let Some(end) = self.pair_end() else {
             return false;
         };
-        if self.0.kind.is_packet_oriented() {
+        if self.shared().kind.is_packet_oriented() {
             return true;
         }
-        let carry_guard = carry.lock();
-        let queue_guard = read_queue.lock();
+        let carry_guard = end.carry.lock();
+        let queue_guard = end.read_queue.lock();
         let PairQueueKind::StreamMarks(marks) = &queue_guard.kind else {
             return false;
         };
@@ -1950,21 +3557,16 @@ impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher>
     /// message (both byte channel and bounded ancillary queue have room), or
     /// when the peer has closed.
     pub fn pair_is_writable(&self) -> bool {
-        let SocketBody::Pair {
-            writer,
-            write_queue,
-            ..
-        } = &self.0.body
-        else {
+        let Some(end) = self.pair_end() else {
             return false;
         };
-        if writer.is_reader_closed() {
+        if end.writer.is_reader_closed() {
             return true;
         }
-        let Some(queue) = write_queue.upgrade() else {
+        let Some(queue) = end.write_queue.upgrade() else {
             return true;
         };
-        writer.is_writable() && queue.lock().has_room(0)
+        end.writer.is_writable() && queue.lock().has_room(0)
     }
 
     /// Sends bytes to the peer end of a socket pair without ancillary data,
@@ -1986,21 +3588,18 @@ impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher>
         ancillary: UnixAncillary<File, Net, Data, Watch>,
         nonblocking: bool,
     ) -> Result<usize, PairSendError> {
-        let SocketBody::Pair {
-            writer,
-            write_queue,
-            ..
-        } = &self.0.body
-        else {
+        let Some(end) = self.pair_end() else {
             return Err(PairSendError::NotPair);
         };
+        let writer = &end.writer;
+        let write_queue = &end.write_queue;
         if ancillary.rights.len() > SCM_MAX_FD {
             return Err(PairSendError::TooManyRights);
         }
         let len = data.len();
         let new_fds = ancillary.rights.len();
 
-        if !self.0.kind.is_packet_oriented() {
+        if !self.shared().kind.is_packet_oriented() {
             // Linux `net/unix/af_unix.c:unix_stream_sendmsg`: zero-byte stream
             // send queues neither bytes nor ancillary data.
             if len == 0 {
@@ -2162,18 +3761,15 @@ impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher>
         nonblocking: bool,
         peek: bool,
     ) -> Result<PairRecv<File, Net, Data, Watch>, PairRecvError> {
-        let SocketBody::Pair {
-            reader,
-            carry,
-            recv_lock,
-            read_queue,
-            ..
-        } = &self.0.body
-        else {
+        let Some(end) = self.pair_end() else {
             return Err(PairRecvError::NotPair);
         };
+        let reader = &end.reader;
+        let carry = &end.carry;
+        let recv_lock = &end.recv_lock;
+        let read_queue = &end.read_queue;
 
-        if !self.0.kind.is_packet_oriented() && max_bytes == 0 {
+        if !self.shared().kind.is_packet_oriented() && max_bytes == 0 {
             return Ok(PairRecv::empty(false));
         }
 
@@ -2186,7 +3782,7 @@ impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher>
             recv_lock.lock().await
         };
 
-        if self.0.kind.is_packet_oriented() {
+        if self.shared().kind.is_packet_oriented() {
             loop {
                 let mut wait = reader.wait_state();
                 let mut should_notify_writable = false;
@@ -2372,7 +3968,7 @@ impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher>
     }
 
     pub fn options(&self) -> SocketOptions {
-        match &self.0.body {
+        match &self.shared().body {
             SocketBody::Tcp(tcp) => *tcp.lock().options(),
             SocketBody::Udp(udp) => *udp.lock().options(),
             SocketBody::Pair { options, .. } | SocketBody::RawIp { options, .. } => *options.lock(),
@@ -2385,7 +3981,7 @@ impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher>
     }
 
     fn with_options_mut<R>(&self, f: impl FnOnce(&mut SocketOptions) -> R) -> R {
-        match &self.0.body {
+        match &self.shared().body {
             SocketBody::Tcp(tcp) => f(tcp.lock().options_mut()),
             SocketBody::Udp(udp) => f(udp.lock().options_mut()),
             SocketBody::Pair { options, .. } | SocketBody::RawIp { options, .. } => {
@@ -2400,18 +3996,18 @@ impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher>
     }
 
     pub fn kind(&self) -> SocketKind {
-        self.0.kind
+        self.shared().kind
     }
 
     /// The IP transport the socket speaks; a socket pair speaks none.
     pub fn protocol(&self) -> Option<TransportProtocol> {
-        self.0.protocol
+        self.shared().protocol
     }
 
     /// The network endpoint the socket owns, or `None` before it has
     /// connected, listened or bound, and for a socket pair.
     pub fn handle(&self) -> Option<SocketHandle<Net>> {
-        match &self.0.body {
+        match &self.shared().body {
             SocketBody::Tcp(tcp) => match &*tcp.lock() {
                 TcpSocket::Connected { stream, .. } | TcpSocket::Connecting { stream, .. } => {
                     Some(SocketHandle::TcpStream(stream.id()))
@@ -2458,10 +4054,25 @@ impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher>
             return Err(SocketOptionError::Unsupported);
         }
         self.with_options_mut(|options| options.set_flag(flag, value));
-        if flag == SocketFlag::PassCred
-            && let SocketBody::Pair { local_passcred, .. } = &self.0.body
-        {
-            local_passcred.store(value, Ordering::Release);
+        if flag == SocketFlag::PassCred {
+            match &self.shared().body {
+                SocketBody::Pair { end, .. } => {
+                    end.local_passcred.store(value, Ordering::Release);
+                }
+                SocketBody::Unix(unix) => match &*unix.lock() {
+                    UnixSocketState::Connected { end, .. } => {
+                        end.local_passcred.store(value, Ordering::Release);
+                    }
+                    UnixSocketState::Listening { listener, .. } => {
+                        listener.state.passcred.store(value, Ordering::Release);
+                    }
+                    UnixSocketState::Dgram { mailbox, .. } => {
+                        mailbox.mailbox.passcred.store(value, Ordering::Release);
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
         }
         Ok(())
     }
@@ -3321,6 +4932,489 @@ mod tests {
                 0,
                 "dropping feeder x_r must reclaim downstream cycle"
             );
+        }
+    }
+
+    #[test]
+    fn unix_named_stream_and_seqpacket_bind_listen_accept_connect_backlog() {
+        use core::future::Future;
+        use core::task::{Context, Poll, Waker};
+
+        let registry = UnixSocketRegistry::<NoNetwork, u32, u64>::new();
+        let server_creds = UnixCredentials {
+            pid: 100,
+            uid: 1000,
+            gid: 1000,
+        };
+        let client_creds = UnixCredentials {
+            pid: 200,
+            uid: 2000,
+            gid: 2000,
+        };
+
+        // Unbound listen fails with NotBound; dgram listen fails with UnsupportedKind.
+        let srv = Socket::<NoNetwork, u32, u64>::unix_unbound(SocketKind::Stream);
+        assert_eq!(
+            srv.unix_listen(4, server_creds),
+            Err(UnixListenError::NotBound)
+        );
+        let dgram = Socket::<NoNetwork, u32, u64>::unix_unbound(SocketKind::Datagram);
+        assert_eq!(
+            dgram.unix_listen(4, server_creds),
+            Err(UnixListenError::UnsupportedKind)
+        );
+
+        let key = UnixSocketKey::Inode {
+            device: 7,
+            inode: 42,
+        };
+        let srv_addr = UnixAddress::Pathname(b"/tmp/test.sock".to_vec());
+        assert_eq!(
+            srv.unix_bind(&registry, key.clone(), srv_addr.clone(), server_creds),
+            Ok(())
+        );
+        // Double bind on same socket -> AlreadyBound.
+        assert_eq!(
+            srv.unix_bind(
+                &registry,
+                UnixSocketKey::Abstract(b"other".to_vec()),
+                UnixAddress::Abstract(b"other".to_vec()),
+                server_creds,
+            ),
+            Err(UnixBindError::AlreadyBound)
+        );
+        // Duplicate bind on same key -> AddressInUse.
+        let dup_srv = Socket::<NoNetwork, u32, u64>::unix_unbound(SocketKind::Stream);
+        assert_eq!(
+            dup_srv.unix_bind(&registry, key.clone(), srv_addr.clone(), server_creds),
+            Err(UnixBindError::AddressInUse)
+        );
+
+        // Connect before listen -> Refused (same kind) or WrongType (different kind).
+        let c0 = Socket::<NoNetwork, u32, u64>::unix_unbound(SocketKind::Stream);
+        assert_eq!(
+            futures_lite::future::block_on(c0.unix_connect(&registry, &key, client_creds, true)),
+            Err(UnixConnectError::Refused)
+        );
+        let c_seq = Socket::<NoNetwork, u32, u64>::unix_unbound(SocketKind::SeqPacket);
+        assert_eq!(
+            futures_lite::future::block_on(c_seq.unix_connect(&registry, &key, client_creds, true)),
+            Err(UnixConnectError::WrongType)
+        );
+
+        // Enable SO_PASSCRED on listener before listen(), listen with backlog=1.
+        srv.set_flag(SocketFlag::PassCred, true).unwrap();
+        assert_eq!(srv.unix_listen(1, server_creds), Ok(()));
+        assert!(srv.is_unix_listening());
+        assert_eq!(srv.unix_local_address(), Some(srv_addr.clone()));
+        assert_eq!(srv.unix_listener_ready(), Some((false, false)));
+
+        // Nonblocking accept on empty queue -> WouldBlock.
+        assert!(matches!(
+            futures_lite::future::block_on(srv.unix_accept(true)),
+            Err(UnixAcceptError::WouldBlock)
+        ));
+
+        // Wrong kind connect to listening socket -> WrongType.
+        assert_eq!(
+            futures_lite::future::block_on(c_seq.unix_connect(&registry, &key, client_creds, true)),
+            Err(UnixConnectError::WrongType)
+        );
+
+        // Bound client with SO_PASSCRED connects to fill backlog=1.
+        let cli1 = Socket::<NoNetwork, u32, u64>::unix_unbound(SocketKind::Stream);
+        let cli1_addr = UnixAddress::Abstract(b"cli1".to_vec());
+        assert_eq!(
+            cli1.unix_bind(
+                &registry,
+                UnixSocketKey::Abstract(b"cli1".to_vec()),
+                cli1_addr.clone(),
+                client_creds,
+            ),
+            Ok(())
+        );
+        cli1.set_flag(SocketFlag::PassCred, true).unwrap();
+        assert_eq!(
+            futures_lite::future::block_on(cli1.unix_connect(&registry, &key, client_creds, true)),
+            Ok(())
+        );
+        assert_eq!(srv.unix_listener_ready(), Some((true, false)));
+        assert_eq!(cli1.unix_peer_credentials(), Some(server_creds));
+        assert_eq!(cli1.unix_peer_address(), Some(Some(srv_addr.clone())));
+        assert_eq!(cli1.unix_local_address(), Some(cli1_addr.clone()));
+
+        // Backlog full: nonblocking connect -> WouldBlock; blocking connect waits until accept.
+        let cli2 = Socket::<NoNetwork, u32, u64>::unix_unbound(SocketKind::Stream);
+        assert_eq!(
+            futures_lite::future::block_on(cli2.unix_connect(&registry, &key, client_creds, true)),
+            Err(UnixConnectError::WouldBlock)
+        );
+        let accepted1 = {
+            let mut blocking_connect =
+                core::pin::pin!(cli2.unix_connect(&registry, &key, client_creds, false));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(matches!(
+                blocking_connect.as_mut().poll(&mut cx),
+                Poll::Pending
+            ));
+
+            // Accept first connection -> wakes blocking_connect!
+            let accepted1 = futures_lite::future::block_on(srv.unix_accept(true)).unwrap();
+            assert_eq!(accepted1.peer_addr, Some(cli1_addr));
+            assert_eq!(accepted1.socket.unix_peer_credentials(), Some(client_creds));
+            assert_eq!(
+                accepted1.socket.unix_local_address(),
+                Some(srv_addr.clone())
+            );
+            assert!(accepted1.socket.options().flag(SocketFlag::PassCred));
+            assert_eq!(blocking_connect.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
+            accepted1
+        };
+
+        // Verify SO_PASSCRED propagation and data exchange on accepted stream.
+        assert!(cli1.pair_should_attach_creds());
+        assert!(accepted1.socket.pair_should_attach_creds());
+        assert_eq!(
+            futures_lite::future::block_on(cli1.send_pair_with_ancillary(
+                b"hello".to_vec(),
+                UnixAncillary {
+                    rights: Vec::new(),
+                    creds: Some(client_creds),
+                },
+                true,
+            )),
+            Ok(5)
+        );
+        let rx = futures_lite::future::block_on(
+            accepted1.socket.recv_pair_with_ancillary(16, true, false),
+        )
+        .unwrap();
+        assert_eq!(&rx.data[..], b"hello");
+        assert_eq!(rx.ancillary.creds, Some(client_creds));
+
+        // Blocking connect when backlog is full wakes with Refused if listener drops.
+        let cli3 = Socket::<NoNetwork, u32, u64>::unix_unbound(SocketKind::Stream);
+        {
+            let mut blocking3 =
+                core::pin::pin!(cli3.unix_connect(&registry, &key, client_creds, false));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(matches!(blocking3.as_mut().poll(&mut cx), Poll::Pending));
+            drop(srv);
+            assert_eq!(
+                blocking3.as_mut().poll(&mut cx),
+                Poll::Ready(Err(UnixConnectError::Refused))
+            );
+        }
+        drop(accepted1);
+        drop(cli1);
+        drop(cli2);
+        drop(cli3);
+        assert!(registry.is_empty(), "all bindings cleaned up on drop");
+
+        // Named SOCK_SEQPACKET preserves packet boundaries and zero-len records.
+        let sp_srv = Socket::<NoNetwork, u32, u64>::unix_unbound(SocketKind::SeqPacket);
+        let sp_key = UnixSocketKey::Abstract(b"seq-srv".to_vec());
+        let sp_addr = UnixAddress::Abstract(b"seq-srv".to_vec());
+        assert_eq!(
+            sp_srv.unix_bind(&registry, sp_key.clone(), sp_addr.clone(), server_creds),
+            Ok(())
+        );
+        assert_eq!(sp_srv.unix_listen(2, server_creds), Ok(()));
+        let sp_cli = Socket::<NoNetwork, u32, u64>::unix_unbound(SocketKind::SeqPacket);
+        assert_eq!(
+            futures_lite::future::block_on(sp_cli.unix_connect(
+                &registry,
+                &sp_key,
+                client_creds,
+                true
+            )),
+            Ok(())
+        );
+        let sp_acc = futures_lite::future::block_on(sp_srv.unix_accept(true)).unwrap();
+        assert_eq!(sp_acc.peer_addr, None);
+        assert_eq!(
+            futures_lite::future::block_on(sp_cli.send_pair(b"alpha".to_vec(), true)),
+            Ok(5)
+        );
+        assert_eq!(
+            futures_lite::future::block_on(sp_cli.send_pair(Vec::new(), true)),
+            Ok(0)
+        );
+        let m1 =
+            futures_lite::future::block_on(sp_acc.socket.recv_pair_with_ancillary(3, true, false))
+                .unwrap();
+        assert_eq!(&m1.data[..], b"alp");
+        assert_eq!(m1.full_len, 5);
+        assert!(m1.truncated);
+        let m2 =
+            futures_lite::future::block_on(sp_acc.socket.recv_pair_with_ancillary(8, true, false))
+                .unwrap();
+        assert!(m2.data.is_empty());
+        assert!(!m2.eof);
+    }
+
+    #[test]
+    fn unix_autobind_allocates_unique_five_hex_digit_names_and_cleans_up() {
+        let registry = UnixSocketRegistry::<NoNetwork, u32, u64>::new();
+        let creds = UnixCredentials {
+            pid: 1,
+            uid: 0,
+            gid: 0,
+        };
+        let s1 = Socket::<NoNetwork, u32, u64>::unix_unbound(SocketKind::Stream);
+        let s2 = Socket::<NoNetwork, u32, u64>::unix_unbound(SocketKind::Datagram);
+        let a1 = s1.unix_autobind(&registry, creds).unwrap();
+        let a2 = s2.unix_autobind(&registry, creds).unwrap();
+        assert_ne!(a1, a2);
+        let UnixAddress::Abstract(n1) = &a1 else {
+            panic!("expected abstract autobind address");
+        };
+        let UnixAddress::Abstract(n2) = &a2 else {
+            panic!("expected abstract autobind address");
+        };
+        assert_eq!(n1.len(), 5);
+        assert_eq!(n2.len(), 5);
+        assert!(n1.iter().all(u8::is_ascii_hexdigit));
+        assert!(n2.iter().all(u8::is_ascii_hexdigit));
+        assert_eq!(
+            s1.unix_autobind(&registry, creds),
+            Err(UnixBindError::AlreadyBound)
+        );
+        assert_eq!(registry.len(), 2);
+        drop(s1);
+        drop(s2);
+        assert!(registry.is_empty());
+    }
+
+    #[test]
+    fn unix_dgram_named_sendto_recvfrom_connect_and_ancillary() {
+        use crate::{FileDescriptorEntry, MemfdHandle, OpenFile};
+
+        let registry = UnixSocketRegistry::<NoNetwork, u32, u64>::new();
+        let srv_creds = UnixCredentials {
+            pid: 10,
+            uid: 100,
+            gid: 100,
+        };
+        let cli_creds = UnixCredentials {
+            pid: 20,
+            uid: 200,
+            gid: 200,
+        };
+
+        let srv = Socket::<NoNetwork, u32, u64>::unix_unbound(SocketKind::Datagram);
+        let srv_key = UnixSocketKey::Inode {
+            device: 1,
+            inode: 99,
+        };
+        let srv_addr = UnixAddress::Pathname(b"/tmp/dgram.sock".to_vec());
+        assert_eq!(
+            srv.unix_bind(&registry, srv_key.clone(), srv_addr.clone(), srv_creds),
+            Ok(())
+        );
+        srv.set_flag(SocketFlag::PassCred, true).unwrap();
+
+        let cli = Socket::<NoNetwork, u32, u64>::unix_unbound(SocketKind::Datagram);
+        let cli_addr = cli.unix_autobind(&registry, cli_creds).unwrap();
+
+        let memfd = MemfdHandle::new();
+        let entry = FileDescriptorEntry::<u32, NoNetwork, u64>::new(
+            FileDescriptor::File(OpenFile::with_memfd_hold(1, memfd.acquire_hold())),
+            false,
+        );
+        assert_eq!(
+            futures_lite::future::block_on(cli.send_unix_dgram(
+                Some(&registry),
+                Some(&srv_key),
+                b"ping-dgram".to_vec(),
+                UnixAncillary {
+                    rights: alloc::vec![entry.to_passed()],
+                    creds: None,
+                },
+                cli_creds,
+                true,
+            )),
+            Ok(10)
+        );
+        drop(entry);
+        assert_eq!(memfd.live_holds(), 1);
+
+        // Peek truncates without consuming.
+        let peeked = futures_lite::future::block_on(srv.recv_unix_dgram(4, true, true)).unwrap();
+        assert_eq!(&peeked.data[..], b"ping");
+        assert_eq!(peeked.full_len, 10);
+        assert!(peeked.truncated);
+        assert_eq!(peeked.sender_addr, Some(cli_addr.clone()));
+        assert_eq!(peeked.ancillary.creds, Some(cli_creds));
+        assert_eq!(peeked.ancillary.rights.len(), 1);
+        drop(peeked);
+        assert_eq!(memfd.live_holds(), 1);
+
+        // Consume delivers full payload, sender addr, creds, and fd.
+        let got = futures_lite::future::block_on(srv.recv_unix_dgram(32, true, false)).unwrap();
+        assert_eq!(&got.data[..], b"ping-dgram");
+        assert!(!got.truncated);
+        assert_eq!(got.sender_addr, Some(cli_addr));
+        assert_eq!(got.ancillary.creds, Some(cli_creds));
+        assert_eq!(got.ancillary.rights.len(), 1);
+        drop(got);
+        assert_eq!(memfd.live_holds(), 0);
+
+        // Connected dgram supports default peer, rejects explicit dest with AlreadyConnected,
+        // and connect(AF_UNSPEC) dissolves it.
+        assert_eq!(
+            futures_lite::future::block_on(cli.unix_connect(&registry, &srv_key, cli_creds, true)),
+            Ok(())
+        );
+        assert_eq!(cli.unix_peer_address(), Some(Some(srv_addr)));
+        assert_eq!(cli.unix_peer_credentials(), Some(srv_creds));
+        assert_eq!(
+            futures_lite::future::block_on(cli.send_unix_dgram(
+                Some(&registry),
+                Some(&srv_key),
+                b"x".to_vec(),
+                UnixAncillary::new(),
+                cli_creds,
+                true,
+            )),
+            Err(UnixDgramSendError::AlreadyConnected)
+        );
+        assert_eq!(
+            futures_lite::future::block_on(cli.send_unix_dgram(
+                Some(&registry),
+                None,
+                b"via-connect".to_vec(),
+                UnixAncillary::new(),
+                cli_creds,
+                true,
+            )),
+            Ok(11)
+        );
+        let got2 = futures_lite::future::block_on(srv.recv_unix_dgram(32, true, false)).unwrap();
+        assert_eq!(&got2.data[..], b"via-connect");
+
+        // Closing server makes connected send return Refused.
+        drop(srv);
+        assert_eq!(
+            futures_lite::future::block_on(cli.send_unix_dgram(
+                Some(&registry),
+                None,
+                b"gone".to_vec(),
+                UnixAncillary::new(),
+                cli_creds,
+                true,
+            )),
+            Err(UnixDgramSendError::Refused)
+        );
+        assert!(cli.unix_dgram_disconnect());
+        assert_eq!(cli.unix_peer_address(), None);
+        assert_eq!(
+            futures_lite::future::block_on(cli.send_unix_dgram(
+                Some(&registry),
+                None,
+                b"no-peer".to_vec(),
+                UnixAncillary::new(),
+                cli_creds,
+                true,
+            )),
+            Err(UnixDgramSendError::NotConnected)
+        );
+    }
+
+    #[test]
+    fn unix_named_socket_cycle_collector_reclaims_dgram_and_pending_accept_cycles() {
+        use crate::{FileDescriptorEntry, MemfdHandle, OpenFile};
+
+        let make_memfd_passed = |handle: &MemfdHandle| {
+            FileDescriptorEntry::<u32, NoNetwork, u64>::new(
+                FileDescriptor::File(OpenFile::with_memfd_hold(1, handle.acquire_hold())),
+                false,
+            )
+            .to_passed()
+        };
+        let make_sock_passed = |sock: &Socket<NoNetwork, u32, u64>| {
+            FileDescriptorEntry::<u32, NoNetwork, u64>::new(
+                FileDescriptor::Socket(sock.clone()),
+                false,
+            )
+            .to_passed()
+        };
+
+        let registry = UnixSocketRegistry::<NoNetwork, u32, u64>::new();
+        let creds = UnixCredentials {
+            pid: 1,
+            uid: 0,
+            gid: 0,
+        };
+
+        // 1. Named SOCK_DGRAM self-cycle.
+        {
+            let m = MemfdHandle::new();
+            let dgram = Socket::<NoNetwork, u32, u64>::unix_unbound(SocketKind::Datagram);
+            let key = UnixSocketKey::Abstract(b"dgram-cycle".to_vec());
+            dgram
+                .unix_bind(
+                    &registry,
+                    key.clone(),
+                    UnixAddress::Abstract(b"dgram-cycle".to_vec()),
+                    creds,
+                )
+                .unwrap();
+            assert_eq!(
+                futures_lite::future::block_on(dgram.send_unix_dgram(
+                    Some(&registry),
+                    Some(&key),
+                    b"self".to_vec(),
+                    UnixAncillary {
+                        rights: alloc::vec![make_sock_passed(&dgram), make_memfd_passed(&m)],
+                        creds: None,
+                    },
+                    creds,
+                    true,
+                )),
+                Ok(4)
+            );
+            assert_eq!(m.live_holds(), 1);
+            drop(dgram);
+            assert_eq!(m.live_holds(), 0, "dgram self-cycle must not leak memfd");
+            assert!(registry.is_empty(), "dgram binding must be removed");
+        }
+
+        // 2. Listening socket holding itself in a pending unaccepted connection's queue.
+        {
+            let m = MemfdHandle::new();
+            let srv = Socket::<NoNetwork, u32, u64>::unix_unbound(SocketKind::SeqPacket);
+            let key = UnixSocketKey::Abstract(b"listen-cycle".to_vec());
+            srv.unix_bind(
+                &registry,
+                key.clone(),
+                UnixAddress::Abstract(b"listen-cycle".to_vec()),
+                creds,
+            )
+            .unwrap();
+            srv.unix_listen(4, creds).unwrap();
+            let cli = Socket::<NoNetwork, u32, u64>::unix_unbound(SocketKind::SeqPacket);
+            futures_lite::future::block_on(cli.unix_connect(&registry, &key, creds, true)).unwrap();
+            assert_eq!(
+                futures_lite::future::block_on(cli.send_pair_with_ancillary(
+                    b"trap".to_vec(),
+                    UnixAncillary {
+                        rights: alloc::vec![make_sock_passed(&srv), make_memfd_passed(&m)],
+                        creds: None,
+                    },
+                    true,
+                )),
+                Ok(4)
+            );
+            assert_eq!(m.live_holds(), 1);
+            drop(cli);
+            drop(srv);
+            assert_eq!(
+                m.live_holds(),
+                0,
+                "unaccepted pending-connection cycle must not leak memfd"
+            );
+            assert!(registry.is_empty(), "listener binding must be removed");
         }
     }
 

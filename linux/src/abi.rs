@@ -50,6 +50,9 @@ pub enum Operation {
     Chdir,
     Fchdir,
     Chroot,
+    Mount,
+    Umount2,
+    PivotRoot,
     CopyFileRange,
     Splice,
     Tee,
@@ -167,6 +170,8 @@ pub enum Operation {
     ClockNanosleep,
     Clone,
     Clone3,
+    Unshare,
+    Setns,
     /// x86-64 only: aarch64 uses `clone(SIGCHLD, 0, ...)`.
     Fork,
     /// x86-64 only: aarch64 uses `clone(CLONE_VM | CLONE_VFORK | SIGCHLD, 0, ...)`.
@@ -190,6 +195,7 @@ pub enum Operation {
     SetTidAddress,
     Prctl,
     ArchPrctl,
+    Seccomp,
     Exit,
     ExitGroup,
     ClockGettime,
@@ -410,11 +416,14 @@ impl Abi {
                 145 => Operation::SchedGetscheduler,
                 146 => Operation::SchedGetPriorityMax,
                 147 => Operation::SchedGetPriorityMin,
+                155 => Operation::PivotRoot,
                 157 => Operation::Prctl,
                 158 => Operation::ArchPrctl,
                 160 => Operation::Setrlimit,
                 161 => Operation::Chroot,
                 162 => Operation::Sync,
+                165 => Operation::Mount,
+                166 => Operation::Umount2,
                 170 => Operation::Sethostname,
                 171 => Operation::Setdomainname,
                 186 => Operation::Gettid,
@@ -467,6 +476,7 @@ impl Abi {
                 269 => Operation::Faccessat,
                 270 => Operation::Pselect6,
                 271 => Operation::Ppoll,
+                272 => Operation::Unshare,
                 273 => Operation::SetRobustList,
                 274 => Operation::GetRobustList,
                 275 => Operation::Splice,
@@ -492,7 +502,9 @@ impl Abi {
                 302 => Operation::Prlimit64,
                 306 => Operation::Syncfs,
                 307 => Operation::Sendmmsg,
+                308 => Operation::Setns,
                 316 => Operation::Renameat2,
+                317 => Operation::Seccomp,
                 318 => Operation::Getrandom,
                 319 => Operation::MemfdCreate,
                 322 => Operation::Execveat,
@@ -548,6 +560,9 @@ impl Abi {
                 36 => Operation::Symlinkat,
                 37 => Operation::Linkat,
                 38 => Operation::Renameat,
+                39 => Operation::Umount2,
+                40 => Operation::Mount,
+                41 => Operation::PivotRoot,
                 43 => Operation::Statfs,
                 44 => Operation::Fstatfs,
                 45 => Operation::Truncate,
@@ -597,6 +612,7 @@ impl Abi {
                 94 => Operation::ExitGroup,
                 95 => Operation::Waitid,
                 96 => Operation::SetTidAddress,
+                97 => Operation::Unshare,
                 98 => Operation::Futex,
                 99 => Operation::SetRobustList,
                 100 => Operation::GetRobustList,
@@ -695,8 +711,10 @@ impl Abi {
                 260 => Operation::Wait4,
                 261 => Operation::Prlimit64,
                 267 => Operation::Syncfs,
+                268 => Operation::Setns,
                 269 => Operation::Sendmmsg,
                 276 => Operation::Renameat2,
+                277 => Operation::Seccomp,
                 278 => Operation::Getrandom,
                 279 => Operation::MemfdCreate,
                 281 => Operation::Execveat,
@@ -851,6 +869,15 @@ impl Abi {
         match self {
             Self::X86_64 => 62,
             Self::Aarch64 => 183,
+        }
+    }
+
+    /// `AUDIT_ARCH_*` identifier for `struct seccomp_data.arch` and `SIGSYS`
+    /// `siginfo_t.si_arch` (`include/uapi/linux/audit.h`).
+    pub const fn audit_arch(self) -> u32 {
+        match self {
+            Self::X86_64 => crate::seccomp::AUDIT_ARCH_X86_64,
+            Self::Aarch64 => crate::seccomp::AUDIT_ARCH_AARCH64,
         }
     }
 

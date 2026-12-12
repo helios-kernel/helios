@@ -9,10 +9,12 @@ autobins = false
 futures-lite = { version = "2.7.0", default-features = false, features = ["std"] }
 helios-api = { path = "../../api", default-features = false, features = [
     "channel",
+    "gpu",
     "input",
     "ipc",
     "programs",
     "surface",
+    "sync",
     "task",
 ] }
 thiserror = { version = "2.0.21", default-features = false }

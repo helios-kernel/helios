@@ -26,6 +26,7 @@ mod icmp;
 mod inotify;
 mod io;
 mod memory;
+mod namespace;
 mod netlink;
 mod packet;
 pub mod permissions;
@@ -39,6 +40,7 @@ mod thread;
 mod tty;
 
 pub use crate::abi::{Abi, Operation};
+pub use crate::seccomp::SeccompTrap;
 pub use crate::signal_frame::SignalFrameError;
 pub use drm::{
     DMA_BUF_IOCTL_EXPORT_SYNC_FILE, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, DMA_BUF_IOCTL_SYNC,
@@ -79,6 +81,7 @@ pub use fs::{
     FileAccess, FileStat, Filesystem, FsOpError, FsStat, LinkOptions, OVERLAYFS_SUPER_MAGIC,
     OpenOutcome, OpenRequest, PIPEFS_MAGIC, PROC_SUPER_MAGIC, SOCKFS_MAGIC, ST_NODEV, ST_NOEXEC,
     ST_NOSUID, ST_RDONLY, ST_VALID, SYSFS_MAGIC, TMPFS_MAGIC, TimeUpdate, V9FS_MAGIC, XattrSetMode,
+    fs_op_errno,
 };
 pub use icmp::{IPPROTO_ICMP, IPPROTO_ICMPV6, IcmpDatagram};
 pub use inotify::{
@@ -90,6 +93,15 @@ pub use inotify::{
 };
 pub use io::Clock;
 pub use memory::{FileVmaLookup, ProcMapsSnapshot, ProcVmaSummary, VmaBacking, VmaMeta};
+pub use namespace::{
+    EUSERS, IdMap, IdMapExtent, MAX_PIDNS_DEPTH, MAX_USERNS_DEPTH, MNT_DETACH, MNT_EXPIRE,
+    MNT_FORCE, MS_BIND, MS_DIRSYNC, MS_LAZYTIME, MS_MANDLOCK, MS_MGC_MSK, MS_MGC_VAL, MS_MOVE,
+    MS_NOATIME, MS_NODEV, MS_NODIRATIME, MS_NOEXEC, MS_NOSUID, MS_NOSYMFOLLOW, MS_PRIVATE,
+    MS_PROPAGATION_MASK, MS_RDONLY, MS_REC, MS_RELATIME, MS_REMOUNT, MS_SHARED, MS_SILENT,
+    MS_SLAVE, MS_STRICTATIME, MS_SYNCHRONOUS, MS_UNBINDABLE, NSFS_MAGIC, OVERFLOW_ID,
+    SUPPORTED_CLONE_NEW_FLAGS, SetgroupsPolicy, SetnsOutcome, UID_GID_MAP_MAX_EXTENTS,
+    UMOUNT_NOFOLLOW, UserNamespace, apply_new_userns_caps,
+};
 pub use netlink::{AF_NETLINK, NETLINK_ROUTE};
 pub use packet::AF_PACKET;
 pub use process::{
@@ -109,8 +121,8 @@ pub use socket::{
     EALREADY, ECONNABORTED, ECONNREFUSED, ECONNRESET, EDESTADDRREQ, EHOSTUNREACH, EINPROGRESS,
     EISCONN, EMSGSIZE, ENETDOWN, ENETUNREACH, ENOENT, ENOPROTOOPT, ENOTCONN, ENOTSOCK, EOPNOTSUPP,
     EPIPE, EPROTONOSUPPORT, EPROTOTYPE, ETIMEDOUT, IpAddr, Ipv4InterfaceAddress, Ipv4RouteEntry,
-    Network, PacketFrameData, SocketAddr, SocketReady, UdpPktInfo, UdpRecvError, UdpRecvPacket,
-    UdpSendInfo, UnixBridge,
+    Network, PacketFrameData, ResourceUnixRegistry, SocketAddr, SocketReady, UdpPktInfo,
+    UdpRecvError, UdpRecvPacket, UdpSendInfo, UnixBridge,
 };
 pub use system::{
     CAP_CHOWN, CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FOWNER, CAP_FSETID, CAP_FULL_SET,
@@ -553,6 +565,11 @@ pub trait Thread<R: Resources = NoBacking> {
     fn stack_pointer(&self) -> u64 {
         0
     }
+    /// Current user instruction pointer (post-syscall PC), exposed to
+    /// `struct seccomp_data.instruction_pointer` and `SIGSYS` `si_call_addr`.
+    fn program_counter(&self) -> u64 {
+        0
+    }
     /// Duplicates the calling thread's user context with `state` and starts
     /// `child` on its own task with syscall result `0`.
     fn spawn_thread(&mut self, child: Process<R>, state: SpawnedThread) -> Result<(), SpawnError>;
@@ -594,9 +611,13 @@ pub enum SyscallOutcome {
     /// `execve` / `execveat`: the host prepared the replacement image via
     /// [`Thread::prepare_exec`] and must now commit the exec transition.
     Exec,
+    /// `SECCOMP_RET_TRAP`: the syscall was skipped and the host must deliver
+    /// `SIGSYS` (`SYS_SECCOMP`) with `force_sig_seccomp` semantics while
+    /// preserving the original syscall registers.
+    SeccompTrap(SeccompTrap),
 }
 
-/// How an `exit` or `exit_group` system call ends execution.
+/// How an `exit`, `exit_group`, or fatal seccomp action ends execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Exit {
     /// `exit(2)`: ends the calling thread alone; ends the process with this
@@ -604,12 +625,20 @@ pub enum Exit {
     Thread(u8),
     /// `exit_group(2)`: condemns every thread of the process with this status.
     Group(u8),
+    /// `SECCOMP_MODE_STRICT` (`SIGKILL`) or `SECCOMP_RET_KILL_THREAD`
+    /// (`SIGSYS`): kills the calling thread alone; ends the process as
+    /// signaled only when no sibling thread remains.
+    KillThread(Signal),
+    /// `SECCOMP_RET_KILL_PROCESS` (`SIGSYS`): condemns every thread of the
+    /// process as signaled.
+    KillProcess(Signal),
 }
 
 impl Exit {
     pub const fn status(self) -> u8 {
         match self {
             Self::Thread(status) | Self::Group(status) => status,
+            Self::KillThread(sig) | Self::KillProcess(sig) => 128u8.saturating_add(sig.raw()),
         }
     }
 }
@@ -768,6 +797,12 @@ struct ProcessShared<R: Resources> {
     identity: ProcessIdentity,
     memory_id: ProcessMemoryIdentity,
     pids: PidNamespace,
+    /// PID namespace assigned to future children (`unshare(CLONE_NEWPID)` /
+    /// `setns(CLONE_NEWPID)`, `include/linux/nsproxy.h`).
+    pid_ns_for_children: spin::Mutex<PidNamespace>,
+    /// This process's `(PidNamespace, pid)` chain from its own PID namespace up
+    /// to the root container PID namespace (`[self_ns, parent_ns, ..., root_ns]`).
+    pid_chain: Vec<(PidNamespace, NonZeroU32)>,
     futex: FutexTable,
     descriptors: Arc<spin::Mutex<Descriptors<R>>>,
     cwd: Arc<spin::Mutex<String>>,
@@ -813,7 +848,9 @@ pub struct Process<R: Resources> {
     tid: NonZeroU32,
     signals: Arc<ThreadSignalSlot>,
     credentials: Arc<spin::Mutex<Credentials>>,
+    user_ns: Arc<spin::Mutex<UserNamespace>>,
     sched: Arc<spin::Mutex<thread::ThreadSchedState>>,
+    seccomp: Arc<crate::seccomp::ThreadSeccomp>,
     clear_child_tid: u64,
     robust_list: Arc<AtomicU64>,
     exited: bool,
@@ -901,6 +938,12 @@ impl<R: Resources> Process<R> {
             .pids
             .clone()
             .unwrap_or_else(|| PidNamespace::standalone(id));
+        let user_ns = Arc::new(spin::Mutex::new(
+            start
+                .user_ns
+                .clone()
+                .unwrap_or_else(|| pids.user_ns().clone()),
+        ));
         let credentials = Arc::new(spin::Mutex::new(start.credentials.clone()));
         let memory_id = ProcessMemoryIdentity::new(start.memory_id.unwrap_or(u64::from(id.get())));
         let initial_cwd = start
@@ -918,6 +961,7 @@ impl<R: Resources> Process<R> {
             }
         }
         let robust_list = Arc::new(AtomicU64::new(0));
+        let seccomp = crate::seccomp::ThreadSeccomp::disabled();
         let process_signals = ProcessSignals::new(id);
         let thread_signals = process_signals.register_thread(id, SignalSet::EMPTY);
         let sched = Arc::new(spin::Mutex::new(thread::ThreadSchedState::default()));
@@ -925,19 +969,24 @@ impl<R: Resources> Process<R> {
             id,
             process_signals.clone(),
             credentials.clone(),
+            user_ns.clone(),
             sched.clone(),
         );
         pids.register_thread(
             id,
             thread_signals.clone(),
             credentials.clone(),
+            user_ns.clone(),
             sched.clone(),
         );
+        let pid_chain = alloc::vec![(pids.clone(), id)];
         let lifecycle = Arc::new(GroupLifecycle {
             threads: spin::Mutex::new(thread::ThreadGroup::new(
                 id,
                 pids.clone(),
                 robust_list.clone(),
+                seccomp.clone(),
+                credentials.clone(),
             )),
             changed: Notify::new(),
         });
@@ -946,7 +995,9 @@ impl<R: Resources> Process<R> {
                 abi,
                 identity: ProcessIdentity::new(id.into()),
                 memory_id,
+                pid_ns_for_children: spin::Mutex::new(pids.clone()),
                 pids,
+                pid_chain,
                 futex,
                 descriptors: Arc::new(spin::Mutex::new(descriptors)),
                 cwd: Arc::new(spin::Mutex::new(initial_cwd)),
@@ -967,10 +1018,69 @@ impl<R: Resources> Process<R> {
             tid: id,
             signals: thread_signals,
             credentials,
+            user_ns,
             sched,
+            seccomp,
             clear_child_tid: 0,
             robust_list,
             exited: false,
+        }
+    }
+
+    /// Current user namespace of this thread.
+    pub fn user_ns(&self) -> UserNamespace {
+        self.user_ns.lock().clone()
+    }
+
+    /// Shared handle to this thread's live [`UserNamespace`].
+    pub fn user_ns_handle(&self) -> Arc<spin::Mutex<UserNamespace>> {
+        self.user_ns.clone()
+    }
+
+    /// This process's active [`PidNamespace`].
+    pub fn pid_namespace(&self) -> &PidNamespace {
+        &self.shared.pids
+    }
+
+    /// The [`PidNamespace`] that will be used for future child processes
+    /// (changed by `unshare(CLONE_NEWPID)` and `setns(CLONE_NEWPID)`).
+    pub fn pid_ns_for_children(&self) -> PidNamespace {
+        self.shared.pid_ns_for_children.lock().clone()
+    }
+
+    /// This process's `(PidNamespace, pid)` chain from its own namespace up to
+    /// the root container PID namespace.
+    pub fn pid_chain(&self) -> &[(PidNamespace, NonZeroU32)] {
+        &self.shared.pid_chain
+    }
+
+    /// Translates this process's PID in namespace `ns_id`, if it belongs to
+    /// `ns_id` or a descendant of `ns_id`.
+    pub fn pid_in_namespace(&self, ns_id: u64) -> Option<NonZeroU32> {
+        self.shared
+            .pid_chain
+            .iter()
+            .find(|(ns, _)| ns.id() == ns_id)
+            .map(|(_, pid)| *pid)
+    }
+
+    pub(super) fn unshare_files(&mut self) {
+        if Arc::strong_count(&self.shared.descriptors) > 1 {
+            let cloned = Arc::new(spin::Mutex::new(self.shared.descriptors.lock().clone()));
+            if let Some(shared) = Arc::get_mut(&mut self.shared) {
+                shared.descriptors = cloned;
+            }
+        }
+    }
+
+    pub(super) fn unshare_fs(&mut self) {
+        if Arc::strong_count(&self.shared.root) > 1 || Arc::strong_count(&self.shared.cwd) > 1 {
+            let new_cwd = Arc::new(spin::Mutex::new(self.shared.cwd.lock().clone()));
+            let new_root = Arc::new(spin::Mutex::new(self.shared.root.lock().clone()));
+            if let Some(shared) = Arc::get_mut(&mut self.shared) {
+                shared.cwd = new_cwd;
+                shared.root = new_root;
+            }
         }
     }
 
@@ -1098,6 +1208,31 @@ impl<R: Resources> Process<R> {
             sigreturn_trampoline,
         )
         .await
+    }
+
+    /// Delivers a synchronous `SIGSYS` (`SYS_SECCOMP`) signal generated by
+    /// `SECCOMP_RET_TRAP` using Linux `force_sig_seccomp` semantics.
+    pub async fn deliver_seccomp_trap<C: UserContext, M: UserMemory>(
+        &self,
+        trap: SeccompTrap,
+        context: &mut C,
+        memory: &mut M,
+        sigreturn_trampoline: u64,
+    ) -> SignalDelivery {
+        signal::deliver_seccomp_trap_signal(
+            self.shared.abi,
+            &self.signals,
+            trap,
+            context,
+            memory,
+            sigreturn_trampoline,
+        )
+        .await
+    }
+
+    /// Current seccomp mode of this thread (`SECCOMP_MODE_*`).
+    pub fn seccomp_mode(&self) -> crate::seccomp::SeccompMode {
+        self.seccomp.mode()
     }
 
     /// Looks up the tracked file or shared-anonymous VMA covering `address`,
@@ -1295,6 +1430,7 @@ impl<R: Resources> Process<R> {
                 pid,
                 self.signals.clone(),
                 self.credentials.clone(),
+                self.user_ns.clone(),
                 self.sched.clone(),
             );
             self.shared
@@ -1349,6 +1485,8 @@ impl<R: Resources> Process<R> {
                 pid,
                 self.shared.pids.clone(),
                 robust_list.clone(),
+                self.seccomp.clone(),
+                self.credentials.clone(),
             )),
             changed: Notify::new(),
         });
@@ -1363,6 +1501,8 @@ impl<R: Resources> Process<R> {
             identity: self.shared.identity,
             memory_id: fresh_memory_id,
             pids: self.shared.pids.clone(),
+            pid_ns_for_children: spin::Mutex::new(self.shared.pid_ns_for_children.lock().clone()),
+            pid_chain: self.shared.pid_chain.clone(),
             futex: self.shared.futex.clone(),
             descriptors: Arc::new(spin::Mutex::new(surviving)),
             cwd: Arc::new(spin::Mutex::new(self.shared.cwd.lock().clone())),
@@ -1504,6 +1644,47 @@ pub async fn dispatch<
 ) -> ControlFlow<Exit, SyscallOutcome> {
     let abi = process.shared.abi;
     let arguments = call.arguments;
+    // Evaluate seccomp before decoding or dispatching any syscall (including
+    // `Operation::Unknown`), matching Linux v6.12 `syscall_trace_enter`.
+    // Skip reading `thread.program_counter()` on the lock-free disabled fast path.
+    if !process.seccomp.is_disabled() {
+        match process.seccomp.evaluate_syscall(
+            abi,
+            call.number,
+            arguments,
+            thread.program_counter(),
+            process.pid().get(),
+            process.tid().get(),
+        ) {
+            crate::seccomp::SeccompDecision::Allow => {}
+            crate::seccomp::SeccompDecision::Return(value) => {
+                return ControlFlow::Continue(SyscallOutcome::Return(value));
+            }
+            crate::seccomp::SeccompDecision::Trap(trap) => {
+                return ControlFlow::Continue(SyscallOutcome::SeccompTrap(trap));
+            }
+            crate::seccomp::SeccompDecision::KillThread(signal) => {
+                memory::flush_all_shared_mappings(process, memory, output).await;
+                futex::exit_thread(process, memory).await;
+                let exit = Exit::KillThread(signal);
+                if process.finish_syscall_exit(exit) {
+                    let now_secs = (output.realtime_nanos() / 1_000_000_000) as i64;
+                    process.cleanup_ipc_on_exit(now_secs, output);
+                }
+                return ControlFlow::Break(exit);
+            }
+            crate::seccomp::SeccompDecision::KillProcess(signal) => {
+                memory::flush_all_shared_mappings(process, memory, output).await;
+                futex::exit_thread(process, memory).await;
+                let exit = Exit::KillProcess(signal);
+                if process.finish_syscall_exit(exit) {
+                    let now_secs = (output.realtime_nanos() / 1_000_000_000) as i64;
+                    process.cleanup_ipc_on_exit(now_secs, output);
+                }
+                return ControlFlow::Break(exit);
+            }
+        }
+    }
     let operation = abi.operation(call.number);
     let outcome = match operation {
         Operation::Exit
@@ -1569,6 +1750,9 @@ pub async fn dispatch<
         | Operation::Sync
         | Operation::Syncfs
         | Operation::Chroot
+        | Operation::Mount
+        | Operation::Umount2
+        | Operation::PivotRoot
         | Operation::CopyFileRange
         | Operation::Splice
         | Operation::Tee => dispatch_fs_extra(operation, process, arguments, memory, output).await,
@@ -1670,6 +1854,7 @@ pub async fn dispatch<
         | Operation::Membarrier
         | Operation::Prctl
         | Operation::ArchPrctl
+        | Operation::Seccomp
         | Operation::ClockGettime
         | Operation::ClockGetres
         | Operation::ClockSettime
@@ -1692,8 +1877,10 @@ pub async fn dispatch<
         }
         Operation::Kill => {
             let creds = process.credentials.lock().clone();
+            let user_ns = process.user_ns();
             SyscallOutcome::Return(signal::kill(
                 &process.shared.pids,
+                &user_ns,
                 process.pid(),
                 process.shared.signals.pgid(),
                 &creds,
@@ -1702,8 +1889,10 @@ pub async fn dispatch<
         }
         Operation::Tkill => {
             let creds = process.credentials.lock().clone();
+            let user_ns = process.user_ns();
             SyscallOutcome::Return(signal::tkill(
                 &process.shared.pids,
+                &user_ns,
                 process.pid(),
                 &creds,
                 arguments,
@@ -1711,8 +1900,10 @@ pub async fn dispatch<
         }
         Operation::Tgkill => {
             let creds = process.credentials.lock().clone();
+            let user_ns = process.user_ns();
             SyscallOutcome::Return(signal::tgkill(
                 &process.shared.pids,
+                &user_ns,
                 process.pid(),
                 &creds,
                 arguments,
@@ -1730,7 +1921,7 @@ pub async fn dispatch<
             if let Some(entry) = closed {
                 let is_memfd = matches!(&entry.descriptor, Descriptor::<R>::File(open) if output.memfd_handle(open.node()).is_some());
                 let is_unix_pair =
-                    matches!(&entry.descriptor, Descriptor::<R>::Socket(sock) if sock.is_pair());
+                    matches!(&entry.descriptor, Descriptor::<R>::Socket(sock) if sock.is_unix());
                 fs_extra::release_posix_locks_for_entry(process, &entry, output);
                 drop(entry);
                 if is_memfd {
@@ -1777,7 +1968,7 @@ pub async fn dispatch<
                 if matches!(&entry.descriptor, Descriptor::<R>::File(open) if output.memfd_handle(open.node()).is_some())
                 {
                     touched_memfd = true;
-                } else if matches!(&entry.descriptor, Descriptor::<R>::Socket(sock) if sock.is_pair())
+                } else if matches!(&entry.descriptor, Descriptor::<R>::Socket(sock) if sock.is_unix())
                 {
                     overwritten_unix_pair = true;
                 }
@@ -1966,22 +2157,37 @@ pub async fn dispatch<
                     .await
             }
         }
-        Operation::Getuid | Operation::Geteuid | Operation::Getgid | Operation::Getegid => {
-            SyscallOutcome::Return(process.credentials.lock().id(operation))
+        Operation::Unshare => {
+            SyscallOutcome::Return(namespace::unshare(process, arguments, output))
         }
-        Operation::Setuid => SyscallOutcome::Return(process.credentials.lock().setuid(arguments)),
-        Operation::Setgid => SyscallOutcome::Return(process.credentials.lock().setgid(arguments)),
+        Operation::Setns => SyscallOutcome::Return(namespace::setns(process, arguments, output)),
+        Operation::Getuid | Operation::Geteuid | Operation::Getgid | Operation::Getegid => {
+            let user_ns = process.user_ns();
+            SyscallOutcome::Return(process.credentials.lock().id(operation, &user_ns))
+        }
+        Operation::Setuid => {
+            let user_ns = process.user_ns();
+            SyscallOutcome::Return(process.credentials.lock().setuid(&user_ns, arguments))
+        }
+        Operation::Setgid => {
+            let user_ns = process.user_ns();
+            SyscallOutcome::Return(process.credentials.lock().setgid(&user_ns, arguments))
+        }
         Operation::Setreuid => {
-            SyscallOutcome::Return(process.credentials.lock().setreuid(arguments))
+            let user_ns = process.user_ns();
+            SyscallOutcome::Return(process.credentials.lock().setreuid(&user_ns, arguments))
         }
         Operation::Setregid => {
-            SyscallOutcome::Return(process.credentials.lock().setregid(arguments))
+            let user_ns = process.user_ns();
+            SyscallOutcome::Return(process.credentials.lock().setregid(&user_ns, arguments))
         }
         Operation::Setresuid => {
-            SyscallOutcome::Return(process.credentials.lock().setresuid(arguments))
+            let user_ns = process.user_ns();
+            SyscallOutcome::Return(process.credentials.lock().setresuid(&user_ns, arguments))
         }
         Operation::Setresgid => {
-            SyscallOutcome::Return(process.credentials.lock().setresgid(arguments))
+            let user_ns = process.user_ns();
+            SyscallOutcome::Return(process.credentials.lock().setresgid(&user_ns, arguments))
         }
         Operation::Umask => SyscallOutcome::Return(process.umask(arguments)),
         Operation::Getpriority => SyscallOutcome::Return(process.getpriority(arguments)),
@@ -2140,6 +2346,7 @@ async fn dispatch_system_sched<
         Operation::ArchPrctl => {
             SyscallOutcome::Return(arch_prctl(abi, arguments, memory, thread).await)
         }
+        Operation::Seccomp => SyscallOutcome::Return(process.seccomp(arguments, memory).await),
         Operation::Ioctl => {
             SyscallOutcome::Return(tty::ioctl::<R, _, _>(process, arguments, memory, output).await)
         }
@@ -2150,11 +2357,9 @@ async fn dispatch_system_sched<
             SyscallOutcome::Return(system::clock_getres(arguments, memory).await)
         }
         Operation::ClockSettime => {
-            let has_cap = process
-                .credentials
-                .lock()
-                .capabilities
-                .has_effective(CAP_SYS_TIME);
+            let creds = process.credentials.lock().clone();
+            let user_ns = process.user_ns();
+            let has_cap = user_ns.root_capable(&creds, CAP_SYS_TIME);
             SyscallOutcome::Return(system::clock_settime(arguments, has_cap, memory, output).await)
         }
         Operation::Gettimeofday => {
@@ -2165,11 +2370,9 @@ async fn dispatch_system_sched<
             SyscallOutcome::Return(system::uname(abi, arguments, memory, output).await)
         }
         Operation::Sethostname | Operation::Setdomainname => {
-            let has_cap = process
-                .credentials
-                .lock()
-                .capabilities
-                .has_effective(CAP_SYS_ADMIN);
+            let creds = process.credentials.lock().clone();
+            let user_ns = process.user_ns();
+            let has_cap = output.can_set_uts(&creds, &user_ns);
             SyscallOutcome::Return(
                 system::set_uts_name(operation, has_cap, arguments, memory, output).await,
             )
@@ -2179,14 +2382,23 @@ async fn dispatch_system_sched<
         }
         Operation::Getgroups => {
             let creds = process.credentials.lock().clone();
-            SyscallOutcome::Return(creds.getgroups(arguments, memory).await)
+            let user_ns = process.user_ns();
+            SyscallOutcome::Return(creds.getgroups(&user_ns, arguments, memory).await)
         }
         Operation::Getresuid | Operation::Getresgid => {
             let credentials = process.credentials.lock().clone();
-            SyscallOutcome::Return(credentials.resolve(operation, arguments, memory).await)
+            let user_ns = process.user_ns();
+            SyscallOutcome::Return(
+                credentials
+                    .resolve(operation, &user_ns, arguments, memory)
+                    .await,
+            )
         }
         Operation::Setgroups => {
-            SyscallOutcome::Return(system::setgroups(&process.credentials, arguments, memory).await)
+            let user_ns = process.user_ns();
+            SyscallOutcome::Return(
+                system::setgroups(&process.credentials, &user_ns, arguments, memory).await,
+            )
         }
         Operation::Capget => SyscallOutcome::Return(process.capget(arguments, memory).await),
         Operation::Capset => SyscallOutcome::Return(process.capset(arguments, memory).await),
@@ -2455,6 +2667,15 @@ async fn dispatch_fs_extra<
         Operation::Chroot => SyscallOutcome::Return(
             fs_extra::chroot::<R, _, _>(process, arguments, memory, output).await,
         ),
+        Operation::Mount => SyscallOutcome::Return(
+            namespace::mount::<R, _, _>(process, arguments, memory, output).await,
+        ),
+        Operation::Umount2 => SyscallOutcome::Return(
+            namespace::umount2::<R, _, _>(process, arguments, memory, output).await,
+        ),
+        Operation::PivotRoot => SyscallOutcome::Return(
+            namespace::pivot_root::<R, _, _>(process, arguments, memory, output).await,
+        ),
         Operation::CopyFileRange => SyscallOutcome::Return(
             fs_extra::copy_file_range::<R, _, _>(process, arguments, memory, output).await,
         ),
@@ -2664,18 +2885,32 @@ async fn dispatch_socket<
     output: &mut O,
 ) -> SyscallOutcome {
     match operation {
-        Operation::Bind => SyscallOutcome::Return(
-            socket::bind::<R, _, _>(
+        Operation::Bind => {
+            let cwd = process.shared.cwd.lock().clone();
+            let umask = process.shared.attributes.lock().umask;
+            let creds = process.credentials.lock().clone();
+            SyscallOutcome::Return(
+                socket::bind::<R, _, _>(
+                    &process.shared.descriptors,
+                    &cwd,
+                    umask,
+                    &creds,
+                    arguments,
+                    socket_context(process),
+                    memory,
+                    output,
+                )
+                .await,
+            )
+        }
+        Operation::Listen => SyscallOutcome::Return(
+            socket::listen::<R, _>(
                 &process.shared.descriptors,
                 arguments,
                 socket_context(process),
-                memory,
                 output,
             )
             .await,
-        ),
-        Operation::Listen => SyscallOutcome::Return(
-            socket::listen::<R, _>(&process.shared.descriptors, arguments, output).await,
         ),
         Operation::Accept | Operation::Accept4 => {
             match process
@@ -2700,12 +2935,16 @@ async fn dispatch_socket<
         }
         Operation::Connect => {
             let cwd = process.shared.cwd.lock().clone();
+            let creds = process.credentials.lock().clone();
+            let ctx = socket_context(process);
             match process
                 .signals
                 .interruptible(socket::connect::<R, _, _>(
                     &process.shared.descriptors,
                     &cwd,
+                    &creds,
                     arguments,
+                    ctx,
                     memory,
                     output,
                 ))
@@ -2724,11 +2963,15 @@ async fn dispatch_socket<
                 .await,
         ),
         Operation::Sendto => {
+            let cwd = process.shared.cwd.lock().clone();
+            let creds = process.credentials.lock().clone();
             let ctx = socket_context(process);
             match process
                 .signals
                 .interruptible(socket::sendto::<R, _, _>(
                     &process.shared.descriptors,
+                    &cwd,
+                    &creds,
                     arguments,
                     ctx,
                     memory,
@@ -2756,11 +2999,15 @@ async fn dispatch_socket<
             }
         }
         Operation::Sendmsg => {
+            let cwd = process.shared.cwd.lock().clone();
+            let creds = process.credentials.lock().clone();
             let ctx = socket_context(process);
             match process
                 .signals
                 .interruptible(socket::sendmsg::<R, _, _>(
                     &process.shared.descriptors,
+                    &cwd,
+                    &creds,
                     arguments,
                     ctx,
                     memory,
@@ -2796,16 +3043,22 @@ async fn dispatch_socket<
                 signal::WaitOutcome::Interrupted => SyscallOutcome::RestartSys,
             }
         }
-        Operation::Sendmmsg => SyscallOutcome::Return(
-            socket::sendmmsg::<R, _, _>(
-                &process.shared.descriptors,
-                arguments,
-                socket_context(process),
-                memory,
-                output,
+        Operation::Sendmmsg => {
+            let cwd = process.shared.cwd.lock().clone();
+            let creds = process.credentials.lock().clone();
+            SyscallOutcome::Return(
+                socket::sendmmsg::<R, _, _>(
+                    &process.shared.descriptors,
+                    &cwd,
+                    &creds,
+                    arguments,
+                    socket_context(process),
+                    memory,
+                    output,
+                )
+                .await,
             )
-            .await,
-        ),
+        }
         Operation::Recvmmsg => {
             let ctx = socket_context(process);
             let (res, fds_touched) = socket::recvmmsg::<R, _, _>(
