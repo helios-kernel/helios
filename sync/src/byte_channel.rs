@@ -85,9 +85,10 @@ use core::task::{Context, Poll, Waker};
 use bytes::Bytes;
 use crossbeam_utils::CachePadded;
 use heapless::Vec as HeapVec;
-use triomphe::Arc;
 
-use crate::sync_prim::{AtomicBool, AtomicU64, AtomicUsize, Ordering, SpinMutex as Mutex, fence};
+use crate::sync_prim::{
+    AtomicBool, AtomicU64, AtomicUsize, ChannelArc as Arc, Ordering, SpinMutex as Mutex, fence,
+};
 
 /// Maximum bytes buffered in one channel before backpressure parks writers.
 ///
