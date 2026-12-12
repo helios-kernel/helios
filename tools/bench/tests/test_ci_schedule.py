@@ -331,11 +331,13 @@ def test_sync_surface_selects_miri_sync_without_triggering_on_unrelated_crates(c
     assert "sync" in sync_changed
     sync_lanes = json.loads(select_lanes(ci_jobs, tmp_path, sync_changed)["lanes"])
     assert "miri-sync" in sync_lanes
+    assert "loom-sync" in sync_lanes
 
     kernel_changed = changed_surfaces(ci_jobs, ["kernel/src/lib.rs"])
     assert "sync" not in kernel_changed
     kernel_lanes = json.loads(select_lanes(ci_jobs, tmp_path, kernel_changed)["lanes"])
     assert "miri-sync" not in kernel_lanes
+    assert "loom-sync" not in kernel_lanes
 
 
 def test_helios_cli_producer_covers_every_selected_consumer_and_consumers_only_download(ci_jobs, tmp_path):

@@ -27,5 +27,8 @@ triomphe = { version = "0.1.17", default-features = false, optional = true }
 futures = { version = "0.3.34", default-features = false, features = ["alloc"] }
 futures-lite = "2.7.0"
 
+[target.'cfg(loom)'.dependencies]
+loom = { version = "0.7.3", features = ["futures"] }
+
 [lints]
 workspace = true

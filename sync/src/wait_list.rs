@@ -18,11 +18,11 @@
 use core::cell::UnsafeCell;
 use core::marker::PhantomPinned;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicU8, Ordering};
 use core::task::Waker;
 
 use helios_hal::critical_section::with_local_interrupts_masked;
-use spin::Mutex as SpinMutex;
+
+use crate::sync_prim::{AtomicU8, Ordering, SpinMutex};
 
 /// Maximum wakers popped per lock acquisition into a stack batch so wake paths
 /// never allocate and hold per-object locks for bounded O(1) time.
@@ -54,7 +54,15 @@ pub(crate) struct IrqSafeMutex<T> {
 }
 
 impl<T> IrqSafeMutex<T> {
+    #[cfg(not(loom))]
     pub(crate) const fn new(value: T) -> Self {
+        Self {
+            value: SpinMutex::new(value),
+        }
+    }
+
+    #[cfg(loom)]
+    pub(crate) fn new(value: T) -> Self {
         Self {
             value: SpinMutex::new(value),
         }
@@ -91,7 +99,22 @@ unsafe impl Send for WaitNode {}
 unsafe impl Sync for WaitNode {}
 
 impl WaitNode {
+    #[cfg(not(loom))]
     pub(crate) const fn new() -> Self {
+        Self {
+            state: AtomicU8::new(STATE_IDLE),
+            inner: UnsafeCell::new(WaitNodeInner {
+                prev: None,
+                next: None,
+                waker: None,
+                tag: 0,
+            }),
+            _pinned: PhantomPinned,
+        }
+    }
+
+    #[cfg(loom)]
+    pub(crate) fn new() -> Self {
         Self {
             state: AtomicU8::new(STATE_IDLE),
             inner: UnsafeCell::new(WaitNodeInner {
@@ -284,6 +307,27 @@ impl WaitList {
     ///
     /// Every node linked in `self` must be alive.
     pub(crate) unsafe fn pop_front(&mut self, next_state: u8) -> Option<Waker> {
+        // SAFETY: caller guarantees every linked node in `self` is alive.
+        let deferred = unsafe { self.pop_front_deferred() }?;
+        // SAFETY: `deferred` was just popped under the lock and stays alive
+        // until its `Release` state transition completes.
+        unsafe { deferred.commit(next_state) }
+    }
+
+    /// Unlinks the head node while leaving its `state` at [`STATE_PARKED`] so
+    /// the caller can publish lock-ownership state updates before releasing the
+    /// waiter via [`DeferredWake::commit`].
+    ///
+    /// While `state` remains [`STATE_PARKED`], a concurrent `poll` or `Drop`
+    /// on the waiter must acquire the list lock before touching or freeing the
+    /// node, keeping the popped [`WaitNode`] alive until `commit` runs under
+    /// that same lock.
+    ///
+    /// # Safety
+    ///
+    /// Every node linked in `self` must be alive, and the caller must call
+    /// [`DeferredWake::commit`] before releasing the lock owning `self`.
+    pub(crate) unsafe fn pop_front_deferred(&mut self) -> Option<DeferredWake> {
         let head = self.head?;
         // SAFETY: `head` is linked in `self`, hence alive and locked.
         let inner = unsafe { node_inner(head) };
@@ -301,16 +345,13 @@ impl WaitList {
         }
         self.len -= 1;
 
-        // SAFETY: `head` stays alive until this `Release` store publishes that
-        // the list has finished touching it.
-        let state = unsafe { node_state(head) };
-        state.store(next_state, Ordering::Release);
         #[cfg(debug_assertions)]
         // SAFETY: `self` is locked and every remaining linked node is alive.
         unsafe {
             self.assert_invariants();
         }
-        waker
+
+        Some(DeferredWake { node: head, waker })
     }
 
     /// Verifies structural doubly-linked list invariants in debug builds
@@ -357,6 +398,31 @@ impl WaitList {
         }
         debug_assert_eq!(count, self.len, "WaitList length does not match node count");
         debug_assert_eq!(prev, self.tail, "WaitList tail does not match last node");
+    }
+}
+
+/// A node unlinked by [`WaitList::pop_front_deferred`] whose terminal state
+/// store is deferred until the caller finishes updating lock ownership state.
+pub(crate) struct DeferredWake {
+    node: NonNull<WaitNode>,
+    waker: Option<Waker>,
+}
+
+impl DeferredWake {
+    /// Publishes `next_state` with `Release` ordering as the final access to
+    /// the popped [`WaitNode`] and returns its stored [`Waker`].
+    ///
+    /// # Safety
+    ///
+    /// The caller must still hold the list lock that popped `self`, so the
+    /// node is guaranteed to remain alive until this `Release` store completes.
+    #[inline]
+    pub(crate) unsafe fn commit(self, next_state: u8) -> Option<Waker> {
+        // SAFETY: `self.node` stays alive until this `Release` store publishes
+        // that the list has finished touching it.
+        let state = unsafe { node_state(self.node) };
+        state.store(next_state, Ordering::Release);
+        self.waker
     }
 }
 

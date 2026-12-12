@@ -67,27 +67,27 @@
 //!   during cleanup.
 //! - Wakeup safety (no lost wakeups) rests on a Dekker-style handshake
 //!   between [`ByteSignal::poll_notified`] and the notifiers. A waiter
-//!   compares the generation with its sample, registers its waker, then
-//!   compares *again* before reporting `Pending`. A notifier advances the
-//!   generation first and only then looks at the waiter count. Both the
-//!   generation and the waiter count are stored and loaded `SeqCst` so that
-//!   the store-then-load pairs on the two sides cannot be reordered: if the
-//!   notifier's count load misses a registration, its generation store is
-//!   ordered before the waiter's second load, and the waiter returns `Ready`
-//!   instead of parking.
+//!   compares the generation with its sample, registers its waker (publishing
+//!   `waiters` with `Release`), executes a `SeqCst` fence, then compares the
+//!   generation *again* (`Acquire`) before reporting `Pending`. A notifier
+//!   advances the generation (`AcqRel`), executes a `SeqCst` fence, and only
+//!   then reads `waiters` (`Acquire`). Because the two `SeqCst` fences are
+//!   totally ordered, if the notifier's count load misses a registration, its
+//!   generation increment is ordered before the waiter's second load, and the
+//!   waiter returns `Ready` instead of parking.
 
 extern crate alloc;
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
 
 use bytes::Bytes;
 use crossbeam_utils::CachePadded;
 use heapless::Vec as HeapVec;
-use spin::Mutex;
 use triomphe::Arc;
+
+use crate::sync_prim::{AtomicBool, AtomicU64, AtomicUsize, Ordering, SpinMutex as Mutex, fence};
 
 /// Maximum bytes buffered in one channel before backpressure parks writers.
 ///
@@ -231,7 +231,16 @@ enum QueuePush {
 }
 
 impl ByteQueue {
+    #[cfg(not(loom))]
     const fn new() -> Self {
+        Self {
+            buffered: AtomicUsize::new(0),
+            ring: Mutex::new(ByteRing::new()),
+        }
+    }
+
+    #[cfg(loom)]
+    fn new() -> Self {
         Self {
             buffered: AtomicUsize::new(0),
             ring: Mutex::new(ByteRing::new()),
@@ -675,7 +684,18 @@ struct ByteSignal {
 }
 
 impl ByteSignal {
+    #[cfg(not(loom))]
     const fn new() -> Self {
+        Self {
+            generation: AtomicU64::new(0),
+            waiters: AtomicUsize::new(0),
+            drain_epoch: AtomicU64::new(0),
+            wakers: Mutex::new(WakerSet::new()),
+        }
+    }
+
+    #[cfg(loom)]
+    fn new() -> Self {
         Self {
             generation: AtomicU64::new(0),
             waiters: AtomicUsize::new(0),
@@ -686,7 +706,7 @@ impl ByteSignal {
 
     /// Samples the generation a new wait is armed at.
     fn arm(&self) -> u64 {
-        self.generation.load(Ordering::SeqCst)
+        self.generation.load(Ordering::Acquire)
     }
 
     /// Release every wait armed before this call and wake every parked
@@ -707,7 +727,7 @@ impl ByteSignal {
             }
             local_overflow = wakers.overflow.take();
             wakers.len = 0;
-            self.waiters.store(0, Ordering::SeqCst);
+            self.waiters.store(0, Ordering::Release);
             self.drain_epoch.fetch_add(1, Ordering::Release);
         }
         for waker in local_inline {
@@ -722,12 +742,13 @@ impl ByteSignal {
 
     /// Advance the generation and report whether anyone is parked.
     ///
-    /// The `SeqCst` pair is load-bearing: see the module's wakeup-safety
-    /// note. A `Release` store followed by an `Acquire` load may be
-    /// reordered, and that reordering is exactly a lost wakeup.
+    /// The `SeqCst` fence is load-bearing: see the module's wakeup-safety
+    /// note. Without it, the generation update and the `waiters` load could
+    /// be reordered across the Dekker handshake and lose a wakeup.
     fn advance(&self) -> bool {
-        self.generation.fetch_add(1, Ordering::SeqCst);
-        self.waiters.load(Ordering::SeqCst) != 0
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        fence(Ordering::SeqCst);
+        self.waiters.load(Ordering::Acquire) != 0
     }
 
     fn poll_notified(&self, cx: &mut Context<'_>, wait: &mut SignalWait) -> Poll<()> {
@@ -735,6 +756,7 @@ impl ByteSignal {
             return Poll::Ready(());
         }
         self.register_waker(wait, cx.waker());
+        fence(Ordering::SeqCst);
         if self.complete_if_advanced(wait) {
             Poll::Ready(())
         } else {
@@ -746,7 +768,7 @@ impl ByteSignal {
     /// re-arming it at the current generation so the caller's next test
     /// of the channel is covered by the next broadcast.
     fn complete_if_advanced(&self, wait: &mut SignalWait) -> bool {
-        let generation = self.generation.load(Ordering::SeqCst);
+        let generation = self.generation.load(Ordering::Acquire);
         if generation == wait.observed {
             return false;
         }
@@ -769,7 +791,7 @@ impl ByteSignal {
             id,
             waker: waker.clone(),
         });
-        self.waiters.store(wakers.len, Ordering::SeqCst);
+        self.waiters.store(wakers.len, Ordering::Release);
         wait.registered = Some((id, epoch));
     }
 
@@ -785,7 +807,7 @@ impl ByteSignal {
             return;
         }
         wakers.remove(id);
-        self.waiters.store(wakers.len, Ordering::SeqCst);
+        self.waiters.store(wakers.len, Ordering::Release);
     }
 }
 

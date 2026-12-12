@@ -26,15 +26,25 @@ mod byte_channel;
 pub use byte_channel::*;
 
 #[cfg(feature = "runtime")]
+mod sync_prim;
+
+#[cfg(feature = "runtime")]
 mod wait_list;
 
 #[cfg(all(test, feature = "runtime"))]
 mod test_interrupt_mask {
     use core::cell::Cell;
 
+    #[cfg(not(loom))]
     std::thread_local! {
         static LOCAL_DEPTH: Cell<usize> = const { Cell::new(0) };
         static LOCAL_MASK_CALLS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[cfg(loom)]
+    loom::thread_local! {
+        static LOCAL_DEPTH: Cell<usize> = Cell::new(0);
+        static LOCAL_MASK_CALLS: Cell<usize> = Cell::new(0);
     }
 
     pub(crate) struct CountingInterruptMask;
