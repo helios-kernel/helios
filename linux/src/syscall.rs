@@ -6,7 +6,7 @@ use core::convert::Infallible;
 use core::future::Future;
 use core::num::NonZeroU32;
 use core::ops::ControlFlow;
-use core::sync::atomic::AtomicU64;
+use core::sync::atomic::{AtomicU32, AtomicU64};
 use core::task::{Context, Poll};
 use helios_hal::native::{UserContext, UserFault};
 use helios_hal::vmm::PageFlags;
@@ -104,8 +104,15 @@ pub use system::{
     CAP_KILL, CAP_LAST_CAP, CAP_MKNOD, CAP_NET_ADMIN, CAP_NET_BIND_SERVICE, CAP_NET_BROADCAST,
     CAP_NET_RAW, CAP_SETFCAP, CAP_SETGID, CAP_SETPCAP, CAP_SETUID, CAP_SYS_ADMIN, CAP_SYS_CHROOT,
     CAP_SYS_NICE, CAP_SYS_RESOURCE, CAP_SYS_TIME, CAP_SYSLOG, CpuUsage, Credentials,
-    CredentialsError, Ids, LinuxCapabilities, MemoryTotals, NGROUPS_MAX, NR_OPEN_DEFAULT, RELEASE,
-    RLIM_INFINITY, Resource, Rlimit, Start, System, UTS_FIELD_MAX, UtsField, UtsNameError,
+    CredentialsError, Ids, LinuxCapabilities, MEMBARRIER_CMD_FLAG_CPU,
+    MEMBARRIER_CMD_GET_REGISTRATIONS, MEMBARRIER_CMD_GLOBAL, MEMBARRIER_CMD_GLOBAL_EXPEDITED,
+    MEMBARRIER_CMD_PRIVATE_EXPEDITED, MEMBARRIER_CMD_PRIVATE_EXPEDITED_RSEQ,
+    MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE, MEMBARRIER_CMD_QUERY,
+    MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED,
+    MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_RSEQ,
+    MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE, MemoryTotals, NGROUPS_MAX,
+    NR_OPEN_DEFAULT, RELEASE, RLIM_INFINITY, Resource, Rlimit, Start, System, UTS_FIELD_MAX,
+    UtsField, UtsNameError,
 };
 pub use thread::{PidNamespace, PidNamespaceTelemetry};
 pub use tty::{Termios, TermiosAction, Tty, TtyError, TtyStream, Winsize};
@@ -473,6 +480,13 @@ pub trait VirtualMemory: UserMemory {
     ) -> Result<u64, MapError> {
         Err(MapError::Address)
     }
+
+    /// Issues a synchronous cross-processor memory and instruction-stream
+    /// serializing barrier to every other processor currently executing a slice
+    /// of this address space (backing `MEMBARRIER_CMD_PRIVATE_EXPEDITED*`).
+    fn serialize_active_slices(&self) {
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// Initial stack and TLS overrides for a cloned thread.
@@ -737,6 +751,10 @@ struct ProcessShared<R: Resources> {
     attributes: spin::Mutex<system::Attributes>,
     children_usage: spin::Mutex<system::CpuUsage>,
     program_break: Arc<spin::Mutex<memory::ProgramBreak>>,
+    /// Per-`mm` `membarrier(2)` registration flags (`include/linux/sched/mm.h`
+    /// `mm->membarrier_state`): shared across `CLONE_VM` threads, copied on
+    /// `fork`, and cleared on `execve`.
+    membarrier_state: Arc<AtomicU32>,
     signals: Arc<ProcessSignals>,
     threads: Arc<GroupLifecycle>,
     vfork_done: spin::Mutex<Option<Arc<VforkDone>>>,
@@ -905,6 +923,7 @@ impl<R: Resources> Process<R> {
                 attributes: spin::Mutex::new(system::Attributes::new(start, open_files)),
                 children_usage: spin::Mutex::new(system::CpuUsage::default()),
                 program_break: Arc::new(spin::Mutex::new(memory::ProgramBreak::new(program_break))),
+                membarrier_state: Arc::new(AtomicU32::new(0)),
                 signals: process_signals,
                 threads: lifecycle,
                 vfork_done: spin::Mutex::new(None),
@@ -1294,6 +1313,7 @@ impl<R: Resources> Process<R> {
             program_break: Arc::new(spin::Mutex::new(memory::ProgramBreak::new(
                 new_program_break,
             ))),
+            membarrier_state: Arc::new(AtomicU32::new(0)),
             signals: self.shared.signals.clone(),
             threads: lifecycle,
             vfork_done: spin::Mutex::new(None),
@@ -1583,6 +1603,7 @@ pub async fn dispatch<
         | Operation::Times
         | Operation::Getrusage
         | Operation::Syslog
+        | Operation::Membarrier
         | Operation::Prctl
         | Operation::ArchPrctl
         | Operation::ClockGettime
@@ -2030,6 +2051,9 @@ async fn dispatch_system_sched<
         Operation::Syslog => SyscallOutcome::Return(
             system::syslog::<R, _, _>(process, arguments, memory, output).await,
         ),
+        Operation::Membarrier => SyscallOutcome::Return(system::membarrier::<R, _, _>(
+            process, arguments, memory, output,
+        )),
         Operation::Prctl => SyscallOutcome::Return(process.prctl(arguments, memory).await),
         Operation::ArchPrctl => {
             SyscallOutcome::Return(arch_prctl(abi, arguments, memory, thread).await)

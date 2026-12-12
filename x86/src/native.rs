@@ -296,6 +296,10 @@ unsafe impl UserTranslation for X86Tables {
         let previous = entry.fetch_and(!PageTableFlags::ACCESSED.bits(), Ordering::AcqRel);
         previous & PageTableFlags::ACCESSED.bits() != 0
     }
+
+    fn serialize_processors(&self, processor_mask: u64) {
+        smp::serialize_processors(processor_mask);
+    }
 }
 
 impl X86Tables {

@@ -3823,6 +3823,9 @@ pub struct LinuxContainer<S: Storage> {
     /// Shared with `DevFs` and `SysFs`: true once the kernel reports a 3D GPU
     /// AND this container's `ProcessAuthority` permits `DeviceClassRights::GPU`.
     drm_render_enabled: TriompheArc<AtomicBool>,
+    /// Per-processor active-slice tracker covering every native Linux thread
+    /// running inside this container (isolated from all other containers).
+    active_slices: crate::memory::ActiveSliceTracker,
 }
 
 fn attach_default_pseudo_mounts<S: Storage>(
@@ -4063,6 +4066,7 @@ impl<S: Storage> LinuxContainer<S> {
             sysv_shm,
             shared_files,
             drm_render_enabled,
+            active_slices: crate::memory::ActiveSliceTracker::for_machine(),
         })
     }
 
@@ -4194,6 +4198,7 @@ impl<S: Storage> LinuxContainer<S> {
             sysv_shm,
             shared_files,
             drm_render_enabled,
+            active_slices: crate::memory::ActiveSliceTracker::for_machine(),
         }
     }
 
@@ -4306,6 +4311,7 @@ impl<S: Storage> LinuxContainer<S> {
             sysv_shm,
             shared_files,
             drm_render_enabled,
+            active_slices: crate::memory::ActiveSliceTracker::for_machine(),
         })
     }
 
@@ -4321,6 +4327,18 @@ impl<S: Storage> LinuxContainer<S> {
 
     pub const fn id(&self) -> ContainerId {
         self.id
+    }
+
+    /// Records that the executing processor is running a native user slice
+    /// inside this container until the returned guard is dropped.
+    pub fn enter_slice(&self) -> crate::memory::ActiveSliceGuard<'_> {
+        self.active_slices.enter()
+    }
+
+    /// Bitmask of processors currently executing a native user slice inside
+    /// this container.
+    pub fn active_slice_mask(&self) -> u64 {
+        self.active_slices.active_mask()
     }
 
     /// Container-wide page cache for coherent file-backed `MAP_SHARED` mappings.

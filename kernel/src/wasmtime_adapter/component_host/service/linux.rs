@@ -1320,6 +1320,9 @@ impl<Space: UserSpace> VirtualMemory for LinuxMemory<'_, Space> {
         };
         self.attach_object_range(address, &object, object_offset, attach_len)
     }
+    fn serialize_active_slices(&self) {
+        self.space.serialize_active_slices();
+    }
 
     fn set_guard_pages(
         &mut self,
@@ -4757,6 +4760,11 @@ where
         self.shared.container.set_domainname(name);
         Ok(())
     }
+
+    fn serialize_container_slices(&self) {
+        let mask = self.shared.container.active_slice_mask();
+        self.shared.space.serialize_processors(mask);
+    }
 }
 
 fn linux_to_network_ip(ip: syscall::IpAddr) -> crate::NetworkIpAddress {
@@ -7261,7 +7269,9 @@ where
         }
         shared.record_activity();
         let slice_began = shared.cpu.now().ticks();
+        let container_slice = shared.container.enter_slice();
         let stop = context.resume(&shared.space);
+        drop(container_slice);
         let elapsed = shared.cpu.now().ticks().saturating_sub(slice_began);
         platform.thread_cpu_ticks += elapsed;
         shared
