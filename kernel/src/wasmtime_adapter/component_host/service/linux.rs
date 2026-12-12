@@ -28,6 +28,8 @@
 //!   fatal fault, OOM, a signal or a kill wakes every parked sibling at once
 //!   and stops running slices at the next timer preemption.
 
+#![cfg_attr(not(test), forbid(unsafe_code))]
+
 use super::*;
 use crate::{
     ComponentFsNodeKind, DiagnosticsControlCap, GpuOpenCap, Ipv4Cidr as KernelIpv4Cidr,
@@ -5543,13 +5545,7 @@ where
         }
         let cap = (max_bytes as usize).min(65_536);
         let mut storage = alloc::vec![0u8; cap];
-        let ranges = [(0usize, storage.len())];
-        // SAFETY: `storage` is a live, exclusively owned heap buffer that stays
-        // in place for the duration of `tcp_peek_into`, and no page of it can
-        // be swapped out (`residency = None`).
-        let mut buffer = unsafe {
-            crate::RegisteredTcpReadBuffer::new(storage.as_mut_ptr() as usize, &ranges, None)
-        };
+        let mut buffer = crate::RegisteredTcpReadBuffer::from_slice(&mut storage);
         match service
             .tcp_peek_into(stream, &mut buffer, timeout_nanos)
             .await
