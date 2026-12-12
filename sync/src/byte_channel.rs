@@ -1664,11 +1664,22 @@ mod tests {
     #[test]
     fn ring_grows_lazily_and_wraps_without_reordering_or_losing_bytes() {
         let (writer, reader) = byte_channel();
-        let pattern: Vec<u8> = "中文日本語한국어-ring-wrap-"
-            .bytes()
-            .cycle()
-            .take(BYTE_CHANNEL_CAPACITY_BYTES * 3 + 123)
-            .collect();
+        let target_len = if cfg!(miri) {
+            super::BYTE_CHANNEL_HEAP_INITIAL_BYTES * 3 + 123
+        } else {
+            BYTE_CHANNEL_CAPACITY_BYTES * 3 + 123
+        };
+        let seed = "中文日本語한국어-ring-wrap-".as_bytes();
+        let mut pattern = Vec::with_capacity(target_len);
+        while pattern.len() < target_len {
+            let remaining = target_len - pattern.len();
+            if pattern.is_empty() {
+                pattern.extend_from_slice(&seed[..remaining.min(seed.len())]);
+            } else {
+                let copy = pattern.len().min(remaining);
+                pattern.extend_from_within(..copy);
+            }
+        }
         let mut sent = 0usize;
         let mut received = Vec::with_capacity(pattern.len());
         let mut scratch = [0u8; 7919];
@@ -1950,9 +1961,25 @@ mod tests {
     #[test]
     fn byte_channel_write_larger_than_ring_capacity_streams_without_deadlock() {
         let (writer, reader) = byte_channel();
-        let payload: Vec<u8> = (0..(BYTE_CHANNEL_CAPACITY_BYTES * 2 + 37))
-            .map(|i| (i % 251) as u8)
-            .collect();
+        let target_len = if cfg!(miri) {
+            BYTE_CHANNEL_CAPACITY_BYTES + 4096 + 37
+        } else {
+            BYTE_CHANNEL_CAPACITY_BYTES * 2 + 37
+        };
+        let mut seed = [0u8; 251];
+        for (i, byte) in seed.iter_mut().enumerate() {
+            *byte = i as u8;
+        }
+        let mut payload = Vec::with_capacity(target_len);
+        while payload.len() < target_len {
+            let remaining = target_len - payload.len();
+            if payload.is_empty() {
+                payload.extend_from_slice(&seed[..remaining.min(seed.len())]);
+            } else {
+                let copy = payload.len().min(remaining);
+                payload.extend_from_within(..copy);
+            }
+        }
         let expected = payload.clone();
 
         std::thread::scope(|scope| {

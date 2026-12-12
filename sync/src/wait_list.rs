@@ -103,6 +103,15 @@ impl WaitNode {
             _pinned: PhantomPinned,
         }
     }
+
+    /// Returns a non-null pointer to this pinned node while preserving
+    /// interior-mutability provenance over its `UnsafeCell` and atomic fields.
+    #[inline]
+    pub(crate) fn ptr(&self) -> NonNull<WaitNode> {
+        let raw = (&raw const *self).cast_mut();
+        // SAFETY: `self` is a valid reference, so its address is non-null.
+        unsafe { NonNull::new_unchecked(raw) }
+    }
 }
 
 /// Intrusive FIFO doubly-linked list of parked [`WaitNode`]s.
@@ -192,6 +201,11 @@ impl WaitList {
         self.len += 1;
 
         state.store(STATE_PARKED, Ordering::Release);
+        #[cfg(debug_assertions)]
+        // SAFETY: `self` is locked and every linked node is alive.
+        unsafe {
+            self.assert_invariants();
+        }
         displaced
     }
 
@@ -254,6 +268,11 @@ impl WaitList {
         // SAFETY: `node` is still alive while unlinking under the lock.
         let state = unsafe { node_state(node) };
         state.store(STATE_IDLE, Ordering::Release);
+        #[cfg(debug_assertions)]
+        // SAFETY: `self` is locked and every remaining linked node is alive.
+        unsafe {
+            self.assert_invariants();
+        }
         waker
     }
 
@@ -286,7 +305,58 @@ impl WaitList {
         // the list has finished touching it.
         let state = unsafe { node_state(head) };
         state.store(next_state, Ordering::Release);
+        #[cfg(debug_assertions)]
+        // SAFETY: `self` is locked and every remaining linked node is alive.
+        unsafe {
+            self.assert_invariants();
+        }
         waker
+    }
+
+    /// Verifies structural doubly-linked list invariants in debug builds
+    /// (including Miri and unit test runs).
+    ///
+    /// # Safety
+    ///
+    /// The caller must hold the lock owning `self` and every linked node must
+    /// be alive.
+    #[cfg(debug_assertions)]
+    unsafe fn assert_invariants(&self) {
+        if self.len == 0 {
+            debug_assert!(self.head.is_none(), "empty WaitList has non-null head");
+            debug_assert!(self.tail.is_none(), "empty WaitList has non-null tail");
+            return;
+        }
+        debug_assert!(self.head.is_some(), "non-empty WaitList has null head");
+        debug_assert!(self.tail.is_some(), "non-empty WaitList has null tail");
+
+        let mut count = 0usize;
+        let mut prev = None;
+        let mut cur = self.head;
+        while let Some(node) = cur {
+            count += 1;
+            debug_assert!(
+                count <= self.len,
+                "WaitList cycle or length undercount detected"
+            );
+            // SAFETY: caller holds the owning lock and every linked node is alive.
+            let state = unsafe { node_state(node) };
+            debug_assert_eq!(
+                state.load(Ordering::Relaxed),
+                STATE_PARKED,
+                "linked WaitNode is not in STATE_PARKED"
+            );
+            // SAFETY: caller holds the owning lock and every linked node is alive.
+            let inner = unsafe { node_inner(node) };
+            debug_assert_eq!(
+                inner.prev, prev,
+                "WaitList back-link does not match predecessor"
+            );
+            prev = Some(node);
+            cur = inner.next;
+        }
+        debug_assert_eq!(count, self.len, "WaitList length does not match node count");
+        debug_assert_eq!(prev, self.tail, "WaitList tail does not match last node");
     }
 }
 
@@ -296,10 +366,12 @@ impl WaitList {
 /// alive and properly aligned.
 #[inline]
 unsafe fn node_inner<'a>(node: NonNull<WaitNode>) -> &'a mut WaitNodeInner {
-    // SAFETY: caller guarantees `node` is alive and properly aligned.
-    let cell = unsafe { &(*node.as_ptr()).inner };
+    let raw = node.as_ptr();
+    // SAFETY: caller guarantees `node` is alive and properly aligned; projecting
+    // via `&raw const` avoids forming an intermediate reference to the whole `WaitNode`.
+    let cell = unsafe { &raw const (*raw).inner };
     // SAFETY: caller holds the owning list's lock, giving exclusive mutable access.
-    unsafe { &mut *cell.get() }
+    unsafe { &mut *UnsafeCell::raw_get(cell) }
 }
 
 /// # Safety
@@ -307,6 +379,10 @@ unsafe fn node_inner<'a>(node: NonNull<WaitNode>) -> &'a mut WaitNodeInner {
 /// `node` must be alive and properly aligned.
 #[inline]
 unsafe fn node_state<'a>(node: NonNull<WaitNode>) -> &'a AtomicU8 {
-    // SAFETY: caller guarantees `node` is alive and properly aligned.
-    unsafe { &(*node.as_ptr()).state }
+    let raw = node.as_ptr();
+    // SAFETY: caller guarantees `node` is alive and properly aligned; projecting
+    // via `&raw const` avoids forming an intermediate reference to the whole `WaitNode`.
+    let state = unsafe { &raw const (*raw).state };
+    // SAFETY: `state` points to the live `AtomicU8` field of `node`.
+    unsafe { &*state }
 }

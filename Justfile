@@ -248,6 +248,23 @@ test-libraries-core:
     python3 "{{ repo_root }}/x86/tests/interrupt_state.py"
     python3 "{{ repo_root }}/x86/tests/mem.py"
 
+# Run `helios-sync` tests under Miri with both Stacked Borrows and Tree Borrows,
+# strict pointer provenance, and aggressive thread preemption.
+miri-sync:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if ! rustup component list --installed | grep -q '^miri'; then
+        rustup component add miri
+    fi
+    host_triple="$(rustc -vV | sed -n 's/^host: //p')"
+    runner_env="CARGO_TARGET_$(tr '[:lower:]-' '[:upper:]_' <<< "${host_triple}")_RUNNER"
+    cargo_miri="$(rustup which cargo-miri)"
+    export "${runner_env}=${cargo_miri} runner"
+    MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-preemption-rate=0.1" \
+        cargo miri test -p helios-sync --features runtime
+    MIRIFLAGS="-Zmiri-tree-borrows -Zmiri-strict-provenance -Zmiri-preemption-rate=0.1" \
+        cargo miri test -p helios-sync --features runtime
+
 test-libraries-user:
     #!/usr/bin/env bash
     set -euo pipefail

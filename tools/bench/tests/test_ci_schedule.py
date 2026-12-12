@@ -326,6 +326,18 @@ def test_mixed_prose_and_code_keeps_code_selection(ci_jobs, tmp_path, path):
     assert json.loads(selected["lanes"])
 
 
+def test_sync_surface_selects_miri_sync_without_triggering_on_unrelated_crates(ci_jobs, tmp_path):
+    sync_changed = changed_surfaces(ci_jobs, ["sync/src/runtime.rs"])
+    assert "sync" in sync_changed
+    sync_lanes = json.loads(select_lanes(ci_jobs, tmp_path, sync_changed)["lanes"])
+    assert "miri-sync" in sync_lanes
+
+    kernel_changed = changed_surfaces(ci_jobs, ["kernel/src/lib.rs"])
+    assert "sync" not in kernel_changed
+    kernel_lanes = json.loads(select_lanes(ci_jobs, tmp_path, kernel_changed)["lanes"])
+    assert "miri-sync" not in kernel_lanes
+
+
 def test_helios_cli_producer_covers_every_selected_consumer_and_consumers_only_download(ci_jobs, tmp_path):
     assert ci_jobs["build-helios-cli-x64"]["runs-on"] == "ubuntu-24.04"
     assert ci_jobs["build-helios-cli-arm64"]["runs-on"] == "ubuntu-24.04-arm"

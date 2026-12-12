@@ -1,4 +1,14 @@
 #![no_std]
+#![deny(
+    unsafe_op_in_unsafe_fn,
+    clippy::undocumented_unsafe_blocks,
+    clippy::multiple_unsafe_ops_per_block,
+    clippy::missing_safety_doc,
+    clippy::borrow_as_ptr,
+    clippy::ptr_as_ptr,
+    clippy::cast_ptr_alignment,
+    clippy::transmute_ptr_to_ptr
+)]
 //! Executor-independent async synchronization shared by kernel mechanisms and
 //! optional compatibility services. Every primitive states its SMP contract.
 #[cfg(feature = "runtime")]

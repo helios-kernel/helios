@@ -147,6 +147,11 @@
     "rust-cache": true,
     "surfaces": ["x86", "unix", "btrfs_src", "venus", "host_tools", "programs"]
   },
+  "miri-sync": {
+    "command": "just miri-sync",
+    "rust-cache": true,
+    "surfaces": ["sync"]
+  },
   "test-libraries-user": {
     "command": "just test-libraries-user",
     "rust-cache": true,
