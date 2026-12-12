@@ -6,6 +6,8 @@
 //! from the inspector VM smoke, which compares the printed epoch
 //! against the host's own clock.
 
+#![forbid(unsafe_code)]
+
 use std::env;
 use std::time::{SystemTime, SystemTimeError, UNIX_EPOCH};
 

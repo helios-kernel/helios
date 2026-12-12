@@ -6,6 +6,8 @@
 //! `helios:system/*` and `wasi:filesystem/*` kernel capabilities with zero
 //! user-space policy checks.
 
+#![forbid(unsafe_code)]
+
 mod bridge;
 mod transport_io;
 

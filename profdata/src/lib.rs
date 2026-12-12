@@ -22,6 +22,8 @@
 //! word, says which toolchain that word was read from, and fails loudly
 //! when a bump moves the format.
 
+#![forbid(unsafe_code)]
+
 use std::fs::File;
 use std::io::Read as _;
 use std::path::Path;

@@ -12,6 +12,8 @@
 //! the screen's centre, so a window that does not reach down to it
 //! never takes the keyboard from the shell.
 
+#![forbid(unsafe_code)]
+
 use std::time::Duration;
 
 use helios_api::surface::{BYTES_PER_PIXEL, Surface, SurfaceError};

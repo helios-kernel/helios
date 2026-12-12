@@ -11,6 +11,8 @@
 //! disagree with the desktop about a glyph, a colour or a cell because
 //! it renders the expected pixels with these very modules.
 
+#![forbid(unsafe_code)]
+
 pub mod console;
 pub mod damage;
 pub mod desktop;
