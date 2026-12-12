@@ -45,8 +45,11 @@ use helios_hal::native::SharedDeviceMapping;
 use helios_hal::pmm::PhysFrame;
 use helios_hal::vmm::PageFlags;
 use helios_linux::syscall::{
-    DRM_CAP_DUMB_BUFFER, DRM_CAP_PRIME, DRM_CAP_SYNCOBJ, DRM_CAP_SYNCOBJ_TIMELINE,
-    DRM_CAP_TIMESTAMP_MONOTONIC, DRM_PRIME_CAP_EXPORT, DRM_PRIME_CAP_IMPORT,
+    DRM_CAP_ADDFB2_MODIFIERS, DRM_CAP_ASYNC_PAGE_FLIP, DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP,
+    DRM_CAP_CRTC_IN_VBLANK_EVENT, DRM_CAP_CURSOR_HEIGHT, DRM_CAP_CURSOR_WIDTH, DRM_CAP_DUMB_BUFFER,
+    DRM_CAP_DUMB_PREFER_SHADOW, DRM_CAP_DUMB_PREFERRED_DEPTH, DRM_CAP_PAGE_FLIP_TARGET,
+    DRM_CAP_PRIME, DRM_CAP_SYNCOBJ, DRM_CAP_SYNCOBJ_TIMELINE, DRM_CAP_TIMESTAMP_MONOTONIC,
+    DRM_CAP_VBLANK_HIGH_CRTC, DRM_PRIME_CAP_EXPORT, DRM_PRIME_CAP_IMPORT,
     DRM_SYNCOBJ_CREATE_SIGNALED, DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE,
     DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE, DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED,
     DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE,
@@ -65,12 +68,12 @@ use helios_unix::{CHAR_MAJOR_DRM, CHAR_MINOR_DRM_RENDER_BASE, EventFd};
 
 use crate::buffer::Buffer;
 use crate::exec::{
-    Notify, NotifyWaiter, RawMutex, SignalTimeline, Timeline, TimelineError, TimelinePoint,
-    TimelineSource,
+    Notify, NotifyWaiter, RawMutex, SharedTimeline, SignalTimeline, Timeline, TimelineError,
+    TimelinePoint, TimelineSource, wait_timelines,
 };
 use crate::gpu::{
-    BlobCreate, BlobMapping, CompletionSignal, Gpu3dServiceError, GpuBlob, GpuContext, GpuSession,
-    InlineCommands, MAX_EXECUTE_BYTES, SubmitCommands, SubmitCompletion,
+    BlobCreate, BlobMapping, CompletionSignal, Gpu3dServiceError, GpuBlob, GpuBuffer, GpuContext,
+    GpuSession, InlineCommands, MAX_EXECUTE_BYTES, SubmitCommands, SubmitCompletion,
 };
 
 /// Base fake `mmap(2)` offset handed out by `DRM_IOCTL_VIRTGPU_MAP` (above
@@ -342,6 +345,73 @@ impl SyncFence {
             }
         }
     }
+
+    /// Converts this fence into a binary completion [`SharedTimeline`] (value 1
+    /// = signaled, failure = errored/closed). Single-point fences targeting
+    /// value 1 and already-settled fences return [`ExportedFence::Direct`] with
+    /// zero task allocation; pending multi-point merged fences return
+    /// [`ExportedFence::Bridge`] so the caller spawns [`bridge_fence_points`].
+    pub(crate) fn prepare_export_timeline(&self) -> ExportedFence {
+        match self {
+            Self::Signaled => ExportedFence::Direct(TimelineSource::new(1).reader()),
+            Self::Points(points) => {
+                if points.is_empty() {
+                    return ExportedFence::Direct(TimelineSource::new(1).reader());
+                }
+                if points.len() == 1 && points[0].value() == 1 {
+                    return ExportedFence::Direct(points[0].timeline().clone());
+                }
+                let st = self.status();
+                if st > 0 {
+                    return ExportedFence::Direct(TimelineSource::new(1).reader());
+                }
+                if st < 0 {
+                    let source = TimelineSource::new(0);
+                    source.fail();
+                    return ExportedFence::Direct(source.reader());
+                }
+                let source = TimelineSource::new(0);
+                let timeline = source.reader();
+                ExportedFence::Bridge {
+                    timeline,
+                    source,
+                    points: points.clone(),
+                }
+            }
+        }
+    }
+}
+
+/// Prepared conversion of a [`SyncFence`] into a binary completion
+/// [`SharedTimeline`] (value 1 = signaled).
+pub(crate) enum ExportedFence {
+    Direct(SharedTimeline),
+    Bridge {
+        timeline: SharedTimeline,
+        source: TimelineSource,
+        points: Vec<TimelinePoint>,
+    },
+}
+
+impl ExportedFence {
+    pub(crate) fn timeline(&self) -> &SharedTimeline {
+        match self {
+            Self::Direct(timeline) | Self::Bridge { timeline, .. } => timeline,
+        }
+    }
+}
+
+/// Awaits all `points` in a merged [`SyncFence`] and signals `source` to `1`
+/// (or fails it if any point fails or closes before signaling).
+pub(crate) async fn bridge_fence_points(points: Vec<TimelinePoint>, source: TimelineSource) {
+    match wait_timelines(&points, true, core::future::pending()).await {
+        Ok(_) => {
+            let _ = source.signal(1);
+        }
+        Err(_) => {
+            source.fail();
+        }
+    }
 }
 
 /// Linux `sync_file` object (`include/uapi/linux/sync_file.h`).
@@ -360,6 +430,12 @@ impl DrmSyncFile {
         })
     }
 
+    /// Creates a `sync_file` whose readiness tracks `timeline` reaching value 1
+    /// (for example a compositor retirement fence exported across IPC).
+    pub(crate) fn from_timeline(name: &str, timeline: SharedTimeline) -> Arc<Self> {
+        Self::new(name, SyncFence::Points(vec![timeline.point(1)]))
+    }
+
     pub(crate) fn with_raw_name(name: [u8; 32], fence: SyncFence) -> Arc<Self> {
         let mut nul_terminated = name;
         nul_terminated[31] = 0;
@@ -372,6 +448,10 @@ impl DrmSyncFile {
 
     pub(crate) fn fence(&self) -> SyncFence {
         self.fence.clone()
+    }
+
+    pub(crate) fn prepare_export_timeline(&self) -> ExportedFence {
+        self.fence.prepare_export_timeline()
     }
 
     pub(crate) fn poll_state(&self) -> DrmPollState {
@@ -434,6 +514,16 @@ struct SyncObjState {
 }
 
 impl SyncObjState {
+    fn sync_from_timeline(&mut self, timeline_reader: &SharedTimeline) {
+        if let Ok(value) = timeline_reader.value()
+            && value > self.signaled_floor
+        {
+            self.signaled_floor = value;
+            self.last_submitted = self.last_submitted.max(value);
+            self.chain.retain(|&k, _| k > value);
+        }
+    }
+
     fn prune_signaled(&mut self) {
         while let Some((&point, fence)) = self.chain.first_key_value() {
             if fence.is_signaled() {
@@ -445,8 +535,12 @@ impl SyncObjState {
         }
     }
 
-    fn find_fence(&mut self, point: u64) -> Option<SyncFence> {
+    fn find_fence(&mut self, point: u64, timeline_reader: &SharedTimeline) -> Option<SyncFence> {
+        self.sync_from_timeline(timeline_reader);
         self.prune_signaled();
+        if matches!(timeline_reader.value(), Err(TimelineError::Failed)) && point > 0 {
+            return Some(SyncFence::Points(vec![timeline_reader.point(point)]));
+        }
         if point == 0 {
             if let Some(fence) = &self.binary {
                 return Some(fence.clone());
@@ -477,11 +571,15 @@ impl SyncObjState {
 pub(crate) struct DrmSyncObj {
     state: spin::Mutex<SyncObjState>,
     notify: Arc<Notify>,
+    timeline: TimelineSource,
+    timeline_reader: SharedTimeline,
     ino: u64,
 }
 
 impl DrmSyncObj {
     pub(crate) fn new(signaled: bool) -> Arc<Self> {
+        let timeline = TimelineSource::new(0);
+        let timeline_reader = timeline.reader();
         Arc::new(Self {
             state: spin::Mutex::new(SyncObjState {
                 binary: signaled.then_some(SyncFence::Signaled),
@@ -490,8 +588,37 @@ impl DrmSyncObj {
                 chain: BTreeMap::new(),
             }),
             notify: Arc::new(Notify::new()),
+            timeline,
+            timeline_reader,
             ino: next_anon_ino(),
         })
+    }
+
+    /// Wraps an existing kernel [`TimelineSource`] as a Linux DRM syncobj so
+    /// signals from either side wake waiters on both sides.
+    pub(crate) fn from_timeline_source(timeline: TimelineSource) -> Arc<Self> {
+        let timeline_reader = timeline.reader();
+        let initial = timeline_reader.value().unwrap_or(0);
+        Arc::new(Self {
+            state: spin::Mutex::new(SyncObjState {
+                binary: (initial > 0).then_some(SyncFence::Signaled),
+                signaled_floor: initial,
+                last_submitted: initial,
+                chain: BTreeMap::new(),
+            }),
+            notify: Arc::new(Notify::new()),
+            timeline,
+            timeline_reader,
+            ino: next_anon_ino(),
+        })
+    }
+
+    pub(crate) fn timeline_source(&self) -> TimelineSource {
+        self.timeline.clone()
+    }
+
+    pub(crate) fn timeline_notify(&self) -> Arc<Notify> {
+        self.timeline_reader.notify()
     }
 
     pub(crate) fn reset(&self) {
@@ -522,10 +649,14 @@ impl DrmSyncObj {
             state.chain.retain(|&k, _| k > floor);
         }
         drop(state);
+        if point > 0 {
+            let _ = self.timeline.signal(point);
+        }
         self.notify.notify_all();
     }
 
     pub(crate) fn attach_point(&self, point: u64, fence: SyncFence) {
+        let settled_status = (point > 0 && fence.is_signaled()).then(|| fence.status());
         let mut state = self.state.lock();
         if point == 0 {
             state.binary = Some(fence);
@@ -541,11 +672,18 @@ impl DrmSyncObj {
             }
         }
         drop(state);
+        if let Some(status) = settled_status {
+            if status < 0 {
+                self.timeline.fail();
+            } else {
+                let _ = self.timeline.signal(point);
+            }
+        }
         self.notify.notify_all();
     }
 
     pub(crate) fn find_fence(&self, point: u64) -> Option<SyncFence> {
-        self.state.lock().find_fence(point)
+        self.state.lock().find_fence(point, &self.timeline_reader)
     }
 
     pub(crate) fn query(&self, flags: u32) -> Result<u64, DrmError> {
@@ -553,6 +691,7 @@ impl DrmSyncObj {
             return Err(DrmError::Invalid);
         }
         let mut state = self.state.lock();
+        state.sync_from_timeline(&self.timeline_reader);
         state.prune_signaled();
         if (flags & DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED) != 0 {
             Ok(state.last_submitted)
@@ -600,6 +739,8 @@ impl DrmSyncObj {
     ) {
         loop {
             let obj_waiter = self.notify.waiter();
+            let tl_notify = self.timeline_notify();
+            let tl_waiter = tl_notify.waiter();
             let mut fence_notifies = Vec::new();
             if self
                 .check_point(point, wait_available, true, &mut fence_notifies)
@@ -609,8 +750,9 @@ impl DrmSyncObj {
                 return;
             }
             let mut waiters: Vec<(Arc<Notify>, NotifyWaiter)> =
-                Vec::with_capacity(1 + fence_notifies.len());
+                Vec::with_capacity(2 + fence_notifies.len());
             waiters.push((self.notify.clone(), obj_waiter));
+            waiters.push((tl_notify, tl_waiter));
             for notify in fence_notifies {
                 let waiter = notify.waiter();
                 waiters.push((notify, waiter));
@@ -689,10 +831,13 @@ where
     };
 
     loop {
-        // 1. Arm syncobj-level waiters before inspecting syncobj state.
-        let mut waiters: Vec<(Arc<Notify>, NotifyWaiter)> = Vec::with_capacity(syncobjs.len() * 2);
+        // 1. Arm syncobj-level and cross-ABI timeline waiters before inspecting state.
+        let mut waiters: Vec<(Arc<Notify>, NotifyWaiter)> = Vec::with_capacity(syncobjs.len() * 3);
         for obj in syncobjs {
             waiters.push((obj.notify.clone(), obj.notify.waiter()));
+            let tl_notify = obj.timeline_notify();
+            let tl_waiter = tl_notify.waiter();
+            waiters.push((tl_notify, tl_waiter));
         }
 
         // 2. Inspect current state and gather active fence timeline notifies.
@@ -877,6 +1022,19 @@ impl DrmBlobObject {
         DrmSyncFile::new("virtio_gpu_dmabuf", fence)
     }
 
+    fn import_sync_file(&self, sync_file: &DrmSyncFile) -> ExportedFence {
+        let mut last = self.last_fence.lock();
+        let merged = match last.as_ref() {
+            Some(existing) => SyncFence::merge(existing, &sync_file.fence),
+            None => sync_file.fence.clone(),
+        };
+        *last = Some(merged.clone());
+        drop(last);
+        let exported = merged.prepare_export_timeline();
+        self.blob.set_implicit_fence(exported.timeline().clone());
+        exported
+    }
+
     fn poll_state(&self) -> DrmPollState {
         let fence = self.last_fence.lock().clone();
         match fence {
@@ -908,6 +1066,16 @@ impl DrmDmaBuf {
 
     pub(crate) fn export_sync_file(&self) -> Arc<DrmSyncFile> {
         self.blob.export_sync_file()
+    }
+
+    pub(crate) fn import_sync_file(&self, sync_file: &DrmSyncFile) -> ExportedFence {
+        self.blob.import_sync_file(sync_file)
+    }
+
+    /// Exports a presentation-only [`GpuBuffer`] retaining this `dma-buf`'s
+    /// underlying GPU blob without granting command submission or CPU mapping.
+    pub(crate) fn export_gpu_buffer(&self) -> Result<GpuBuffer, DrmError> {
+        self.blob.blob.export_buffer().map_err(map_gpu_error)
     }
 
     pub(crate) fn poll_state(&self) -> DrmPollState {
@@ -1069,10 +1237,20 @@ impl DrmRenderNode {
     pub(crate) fn get_cap(&self, capability: u64) -> Result<u64, DrmError> {
         match capability {
             DRM_CAP_DUMB_BUFFER => Ok(0),
+            DRM_CAP_VBLANK_HIGH_CRTC => Ok(0),
+            DRM_CAP_DUMB_PREFERRED_DEPTH => Ok(24),
+            DRM_CAP_DUMB_PREFER_SHADOW => Ok(0),
             DRM_CAP_PRIME => Ok(DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT),
             DRM_CAP_TIMESTAMP_MONOTONIC => Ok(1),
+            DRM_CAP_ASYNC_PAGE_FLIP => Ok(0),
+            DRM_CAP_CURSOR_WIDTH => Ok(64),
+            DRM_CAP_CURSOR_HEIGHT => Ok(64),
+            DRM_CAP_ADDFB2_MODIFIERS => Ok(0),
+            DRM_CAP_PAGE_FLIP_TARGET => Ok(0),
+            DRM_CAP_CRTC_IN_VBLANK_EVENT => Ok(0),
             DRM_CAP_SYNCOBJ => Ok(1),
             DRM_CAP_SYNCOBJ_TIMELINE => Ok(1),
+            DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP => Ok(0),
             _ => Err(DrmError::Invalid),
         }
     }
@@ -1517,16 +1695,26 @@ impl DrmRenderNode {
                 let fence_id = FenceId::new(fence_val);
                 let source = TimelineSource::new(0);
                 let reader = source.reader();
+                let mut signals = Vec::with_capacity(1 + out_targets.len());
+                signals.push(CompletionSignal { source, value: 1 });
+                for (obj, point) in &out_targets {
+                    if *point > 0 {
+                        signals.push(CompletionSignal {
+                            source: obj.timeline_source(),
+                            value: *point,
+                        });
+                    }
+                }
                 let completion = SubmitCompletion {
                     fence: fence_id,
-                    signals: vec![CompletionSignal { source, value: 1 }],
+                    signals,
                 };
                 context
                     .submit(ring, commands, Some(completion))
                     .await
                     .map_err(map_gpu_error)?;
                 gate.next_fence.store(fence_val, Ordering::Relaxed);
-                Some(SyncFence::Points(vec![reader.point(1)]))
+                Some((SyncFence::Points(vec![reader.point(1)]), reader))
             } else {
                 context
                     .submit(ring, commands, None)
@@ -1536,12 +1724,13 @@ impl DrmRenderNode {
             }
         };
 
-        if let Some(fence) = out_fence {
+        if let Some((fence, reader)) = out_fence {
             for (obj, point) in out_targets {
                 obj.attach_point(point, fence.clone());
             }
             for bo in bos {
                 *bo.last_fence.lock() = Some(fence.clone());
+                bo.blob.set_implicit_fence(reader.clone());
             }
             if want_out_fence {
                 return Ok(Some(DrmSyncFile::new("virtio_gpu", fence)));
@@ -1723,8 +1912,10 @@ impl DrmRenderNode {
         src_point: u64,
         dst_point: u64,
         flags: u32,
-    ) -> Result<(), DrmError> {
-        if (flags & !DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT) != 0 {
+    ) -> Result<Option<(Arc<DrmSyncObj>, u64, SyncFence)>, DrmError> {
+        let allowed =
+            DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE;
+        if (flags & !allowed) != 0 {
             return Err(DrmError::Invalid);
         }
         let (src, dst) = {
@@ -1742,9 +1933,23 @@ impl DrmRenderNode {
             (src, dst)
         };
         let fence = src.find_fence(src_point).ok_or(DrmError::Invalid)?;
+        let pending = (dst_point > 0 && !fence.is_signaled())
+            .then(|| (dst.clone(), dst_point, fence.clone()));
         dst.attach_point(dst_point, fence);
-        Ok(())
+        Ok(pending)
     }
+}
+
+/// Forwards a transferred pending `fence` into `dst`'s cross-ABI timeline at
+/// `point` once `fence` settles.
+pub(crate) async fn forward_fence_to_syncobj(dst: Arc<DrmSyncObj>, point: u64, fence: SyncFence) {
+    fence.wait().await;
+    if fence.status() < 0 {
+        dst.timeline.fail();
+    } else {
+        let _ = dst.timeline.signal(point);
+    }
+    dst.notify.notify_all();
 }
 
 #[cfg(test)]
@@ -1781,7 +1986,9 @@ mod tests {
     #[derive(Clone, Debug, PartialEq, Eq)]
     enum FakeCall {
         CreateContext(CapsetId, u8),
+        DestroyContext(ContextId),
         CreateBlob(ContextId, u64, u64),
+        DestroyBlob(BlobId),
         Attach(ContextId, BlobId),
         MapBlob(BlobId),
         UnmapBlob(BlobId),
@@ -1882,7 +2089,12 @@ mod tests {
             Ok(id)
         }
 
-        async fn destroy_context(&self, _context: ContextId) -> Gpu3dResult<()> {
+        async fn destroy_context(&self, context: ContextId) -> Gpu3dResult<()> {
+            self.state
+                .lock()
+                .unwrap()
+                .calls
+                .push(FakeCall::DestroyContext(context));
             Ok(())
         }
 
@@ -1898,7 +2110,12 @@ mod tests {
             Ok(id)
         }
 
-        async fn destroy_blob(&self, _blob: BlobId) -> Gpu3dResult<()> {
+        async fn destroy_blob(&self, blob: BlobId) -> Gpu3dResult<()> {
+            self.state
+                .lock()
+                .unwrap()
+                .calls
+                .push(FakeCall::DestroyBlob(blob));
             Ok(())
         }
 
@@ -2139,6 +2356,60 @@ mod tests {
         .unwrap();
         assert!(uevent.contains("PCI_SLOT_NAME=0000:00:02.0\n"));
         assert!(uevent.contains("PCI_ID=1AF4:1050\n"));
+
+        // Verify additional PCI/DRM sysfs attributes needed by libdrm / Mesa / Chromium:
+        // `config` (64-byte PCI header), `driver`, `boot_vga`, and `modalias`.
+        let (_, config_path) = block_on(container.filesystem().stat_at(
+            "/",
+            "/sys/dev/char/226:128/device/config",
+            true,
+            &creds,
+        ))
+        .expect("resolve PCI config");
+        let cfg =
+            block_on(container.filesystem().read_at(&config_path, 0, 64)).expect("read PCI config");
+        assert_eq!(cfg.len(), 64);
+        assert_eq!(u16::from_le_bytes([cfg[0], cfg[1]]), 0x1af4);
+        assert_eq!(u16::from_le_bytes([cfg[2], cfg[3]]), 0x1050);
+        assert_eq!(cfg[8], 0x01);
+        assert_eq!([cfg[9], cfg[10], cfg[11]], [0x00, 0x80, 0x03]);
+        assert_eq!(u16::from_le_bytes([cfg[0x2c], cfg[0x2d]]), 0x1af4);
+        assert_eq!(u16::from_le_bytes([cfg[0x2e], cfg[0x2f]]), 0x1100);
+
+        let driver_link = block_on(container.filesystem().read_link_at(
+            "/",
+            "/sys/dev/char/226:128/device/driver",
+            &creds,
+        ))
+        .expect("device/driver readlink");
+        assert!(driver_link.ends_with("/bus/pci/drivers/virtio-pci"));
+
+        let (_, boot_vga_path) = block_on(container.filesystem().stat_at(
+            "/",
+            "/sys/dev/char/226:128/device/boot_vga",
+            true,
+            &creds,
+        ))
+        .expect("resolve boot_vga");
+        assert_eq!(
+            &block_on(container.filesystem().read_at(&boot_vga_path, 0, 16)).unwrap()[..],
+            b"1\n"
+        );
+
+        let (_, modalias_path) = block_on(container.filesystem().stat_at(
+            "/",
+            "/sys/dev/char/226:128/device/modalias",
+            true,
+            &creds,
+        ))
+        .expect("resolve modalias");
+        let modalias = String::from_utf8(
+            block_on(container.filesystem().read_at(&modalias_path, 0, 128))
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(modalias.starts_with("pci:v00001AF4d00001050"));
     }
 
     #[test]
@@ -2161,6 +2432,7 @@ mod tests {
         assert_eq!(node_a.get_cap(DRM_CAP_SYNCOBJ), Ok(1));
         assert_eq!(node_a.get_cap(DRM_CAP_SYNCOBJ_TIMELINE), Ok(1));
         assert_eq!(node_a.get_cap(DRM_CAP_TIMESTAMP_MONOTONIC), Ok(1));
+        assert_eq!(node_a.get_cap(DRM_CAP_ADDFB2_MODIFIERS), Ok(0));
 
         let cpu = TestCpu::without_entropy();
         let work = async {
@@ -2362,6 +2634,214 @@ mod tests {
             // Timeline CPU signal advances past 5 to 10.
             node_a.syncobj_timeline_signal(&[s_out], &[10]).unwrap();
             assert_eq!(node_a.syncobj_query(&[s_out], 0), Ok(vec![10]));
+        };
+
+        block_on(async {
+            let servers = pin!(async {
+                futures::future::join(
+                    serve_control(&fake, &shared, &control),
+                    serve_submit(&fake, &submit, &cpu),
+                )
+                .await;
+            });
+            futures_lite::future::or(
+                async {
+                    let _: () = work.await;
+                    Some(())
+                },
+                async {
+                    servers.await;
+                    None
+                },
+            )
+            .await
+            .expect("the 3D servers do not end on their own");
+        });
+    }
+
+    #[test]
+    fn dmabuf_export_pins_blob_across_session_teardown_and_bridges_fences() {
+        use helios_hal::display::{DisplayMode, PixelFormat};
+
+        let fake = FakeGpu3d::new();
+        let (shared, control, submit) = gpu3d_channels(fake.capabilities());
+        let service = Gpu3dService::from_shared(shared.clone());
+        let session = service.open(test_caps::gpu()).expect("open session");
+        let node = DrmRenderNode::new(session, 1, 19, 0, 0, 0o666);
+        let cpu = TestCpu::without_entropy();
+
+        let work = async {
+            node.context_init(vec![
+                DrmContextInitParam::CapsetId(4),
+                DrmContextInitParam::NumRings(2),
+            ])
+            .await
+            .unwrap();
+            let resp = node
+                .create_blob(DrmBlobCreateRequest {
+                    blob_mem: VIRTGPU_BLOB_MEM_HOST3D,
+                    blob_flags: VIRTGPU_BLOB_FLAG_USE_SHAREABLE,
+                    size: 8192,
+                    blob_id: 11,
+                    cmd: Vec::new(),
+                })
+                .await
+                .unwrap();
+
+            // Hold GPU fences so we can observe unsignaled -> signaled transitions across ABI.
+            fake.set_hold_fences(true);
+            let acq_syncobj_handle = node.syncobj_create(0).unwrap();
+            let rel_syncobj_handle = node.syncobj_create(0).unwrap();
+            let acq_syncobj = node.syncobj_get(acq_syncobj_handle).unwrap();
+            let rel_syncobj = node.syncobj_get(rel_syncobj_handle).unwrap();
+
+            let out_sf = node
+                .execbuffer(
+                    VIRTGPU_EXECBUF_RING_IDX,
+                    0,
+                    vec![0xaa, 0xbb, 0xcc, 0xdd],
+                    vec![resp.bo_handle],
+                    Vec::new(),
+                    vec![DrmExecbufferSyncobj {
+                        handle: acq_syncobj_handle,
+                        flags: 0,
+                        point: 3,
+                    }],
+                    None,
+                    true,
+                )
+                .await
+                .unwrap()
+                .expect("out sync_file");
+
+            // Export PRIME dma-buf, presentation-only GpuBuffer, sync_file timeline,
+            // and syncobj timeline sources.
+            let dmabuf = node.prime_handle_to_fd(resp.bo_handle).unwrap();
+            let gpu_buf = dmabuf.export_gpu_buffer().expect("export GpuBuffer");
+            let ExportedFence::Direct(sf_tl) = out_sf.prepare_export_timeline() else {
+                panic!("single-point execbuffer sync_file should export directly without task");
+            };
+            let implicit_tl = gpu_buf.ready_timeline();
+            let acq_src = acq_syncobj.timeline_source();
+            let rel_src = rel_syncobj.timeline_source();
+
+            // Close GEM handle, drop dma-buf fd, AND drop the render node (ending the Linux
+            // GpuSession!) while GpuBuffer is still held.
+            node.gem_close(resp.bo_handle).unwrap();
+            drop(dmabuf);
+            drop(node);
+            for _ in 0..8 {
+                crate::yield_now().await;
+            }
+
+            // While GpuBuffer holds the blob, neither the blob nor its session context may
+            // be destroyed on the virtio-gpu device!
+            assert!(
+                !fake
+                    .calls()
+                    .iter()
+                    .any(|c| matches!(c, FakeCall::DestroyBlob(_) | FakeCall::DestroyContext(_))),
+                "blob and context must stay pinned while exported GpuBuffer is alive"
+            );
+
+            // Even after the originating Linux GpuSession ended, GpuBuffer can mint a
+            // validated GpuImage for presentation!
+            let gpu_img = gpu_buf
+                .image(
+                    DisplayMode {
+                        width: 32,
+                        height: 32,
+                    },
+                    PixelFormat::Bgra8888,
+                    0,
+                    128,
+                )
+                .expect("valid 32x32 BGRA layout fits in 8192 bytes");
+            assert_eq!(gpu_img.layout().blob.raw(), resp.res_handle);
+
+            // All three acquire timelines (sync_file, implicit dma-buf fence, syncobj) are
+            // pending until the GPU fence retires, then wake together.
+            assert_eq!(sf_tl.value(), Ok(0));
+            assert_eq!(implicit_tl.value(), Ok(0));
+            assert_eq!(acq_src.reader().value(), Ok(0));
+            fake.retire_all();
+            for _ in 0..8 {
+                crate::yield_now().await;
+            }
+            assert_eq!(sf_tl.value(), Ok(1));
+            assert_eq!(implicit_tl.value(), Ok(1));
+            assert_eq!(acq_src.reader().value(), Ok(3));
+            assert_eq!(acq_syncobj.query(0), Ok(3));
+
+            // Reverse direction: Wasm signaling the release TimelineSource to point 9 wakes
+            // Linux `wait_syncobjs(WAIT_FOR_SUBMIT)` and advances `query(0)` to 9.
+            let mut wait_fut = pin!(wait_syncobjs(
+                core::slice::from_ref(&rel_syncobj),
+                &[9],
+                DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
+                pending(),
+                pending(),
+                || false,
+            ));
+            assert!(poll_once(wait_fut.as_mut()).await.is_none());
+            rel_src.signal(9).unwrap();
+            assert_eq!(poll_once(wait_fut.as_mut()).await, Some(Ok(0)));
+            assert_eq!(rel_syncobj.query(0), Ok(9));
+
+            // Merged sync_file (two pending fences) bridges cleanly into one SharedTimeline.
+            let s1 = TimelineSource::new(0);
+            let s2 = TimelineSource::new(0);
+            let f1 = DrmSyncFile::from_timeline("f1", s1.reader());
+            let f2 = DrmSyncFile::from_timeline("f2", s2.reader());
+            let merged = f1.merge(&f2, copy_name_32("merged"));
+            let ExportedFence::Bridge {
+                timeline: merged_tl,
+                source: merged_src,
+                points: merged_pts,
+            } = merged.prepare_export_timeline()
+            else {
+                panic!("two-point merged sync_file must produce Bridge");
+            };
+            let mut bridge_fut = pin!(bridge_fence_points(merged_pts, merged_src));
+            assert!(poll_once(bridge_fut.as_mut()).await.is_none());
+            assert_eq!(merged_tl.value(), Ok(0));
+            s1.signal(1).unwrap();
+            assert!(poll_once(bridge_fut.as_mut()).await.is_none());
+            assert_eq!(merged_tl.value(), Ok(0));
+            s2.signal(1).unwrap();
+            assert!(poll_once(bridge_fut.as_mut()).await.is_some());
+            assert_eq!(merged_tl.value(), Ok(1));
+
+            // Dropping GpuBuffer while GpuImage is still presented keeps the blob pinned;
+            // dropping GpuImage finally lets owner.rs destroy both the blob and context!
+            drop(gpu_buf);
+            for _ in 0..8 {
+                crate::yield_now().await;
+            }
+            assert!(
+                !fake
+                    .calls()
+                    .iter()
+                    .any(|c| matches!(c, FakeCall::DestroyBlob(_) | FakeCall::DestroyContext(_))),
+                "blob must stay pinned while GpuImage is still held"
+            );
+            drop(gpu_img);
+            for _ in 0..16 {
+                crate::yield_now().await;
+            }
+            let calls = fake.calls();
+            assert!(
+                calls
+                    .iter()
+                    .any(|c| matches!(c, FakeCall::DestroyBlob(id) if id.raw() == resp.res_handle)),
+                "blob must be destroyed after last GpuImage drops: {calls:?}"
+            );
+            assert!(
+                calls
+                    .iter()
+                    .any(|c| matches!(c, FakeCall::DestroyContext(_))),
+                "ended session context must be destroyed after last blob releases: {calls:?}"
+            );
         };
 
         block_on(async {

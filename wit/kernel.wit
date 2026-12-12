@@ -73,6 +73,8 @@ world http-host {
 
 world remote-system {
   export helios:system/programs@0.1.0;
+  export helios:system/ipc@0.1.0;
+  export helios:system/gpu@0.1.0;
   export helios:system/net@0.1.0;
   export helios:system/inspect@0.1.0;
   export helios:system/tracing@0.1.0;
