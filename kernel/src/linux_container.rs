@@ -56,14 +56,15 @@ use helios_linux::syscall::{
     AccessCheck, CAP_FSETID, CAP_FULL_SET, CAP_IPC_LOCK, CAP_NET_ADMIN, CAP_NET_BIND_SERVICE,
     CAP_NET_RAW, CAP_SYS_ADMIN, CAP_SYS_TIME, Credentials, FileStat, FsOpError, IPC_CREAT,
     IPC_EXCL, IPC_PRIVATE, MFD_ALLOW_SEALING, MFD_NOEXEC_SEAL, OpenRequest, PidNamespace, SHM_DEST,
-    SHM_LOCKED, SHMMAX, SHMMIN, SHMMNI, ShmPerm, ShmStat, ShmUsageInfo, TimeUpdate, UtsField,
-    XattrSetMode as LinuxXattrSetMode, check_ipc_owner_or_admin, check_ipc_perms, permissions,
+    SHM_LOCKED, SHMMAX, SHMMIN, SHMMNI, ShmPerm, ShmStat, ShmUsageInfo, TimeUpdate, UserNamespace,
+    UtsField, XattrSetMode as LinuxXattrSetMode, check_ipc_owner_or_admin, check_ipc_perms,
+    permissions,
 };
 use helios_unix::{
     CHAR_MAJOR_DRM, CHAR_MAJOR_MEM, CHAR_MAJOR_TTY, CHAR_MAJOR_UNIX98_PTY_SLAVE,
     CHAR_MINOR_DRM_RENDER_BASE, F_SEAL_EXEC, F_SEAL_FUTURE_WRITE, F_SEAL_GROW, F_SEAL_SEAL,
     F_SEAL_SHRINK, F_SEAL_WRITE, FifoReadWrite, FifoReader, FifoWriter, FutexTable, MemfdHandle,
-    MemfdWritableMapHold, PseudoDevice, PseudoDeviceKind, PtyError, PtyMaster, PtySlave,
+    MemfdWritableMapHold, NsFd, PseudoDevice, PseudoDeviceKind, PtyError, PtyMaster, PtySlave,
 };
 
 const CHAR_MINOR_NULL: u32 = 3;
@@ -77,12 +78,16 @@ const CHAR_MINOR_PTMX: u32 = 2;
 use thiserror::Error;
 use triomphe::Arc as TriompheArc;
 
+use crate::linux_namespace::{
+    ContainerNamespaceRoot, LinuxNamespaceSet, MountPropagation, refresh_proc_mounts,
+};
 use crate::vfs::{
     DevFs, FifoKey, FifoRegistry, FileContents, Follow, FsWatchHub, FsWatchService, HeldPath,
-    MAX_MOUNTS, MAX_SYMLINK_DEPTH, MemoryFs, MountFlags, MountGrant, MountHold, MountSharing,
-    MountedFs, Namespace, OverlayFs, PinnedLower, PrivateMountClaim, PrivateMountClaimError,
-    ProcCaller, ProcFs, ProcMountEntry, ProcRegistry, PtyRegistry, SharedOwner, SharedUts, Storage,
-    SysFs, UnixAttributes, UnixFsError, XattrSetMode, join_fs_path, within_directory,
+    MAX_MOUNTS, MAX_SYMLINK_DEPTH, MemoryFs, MemoryStorageBudget, MountFlags, MountGrant,
+    MountHold, MountSharing, MountedFs, Namespace, OverlayFs, PinnedLower, PrivateMountClaim,
+    PrivateMountClaimError, ProcCaller, ProcFs, ProcMountEntry, ProcRegistry, PtyRegistry,
+    SharedOwner, SharedUts, Storage, SysFs, UnixAttributes, UnixFsError, XattrSetMode,
+    join_fs_path, within_directory,
 };
 use crate::{
     AuthorityDomain, ClockAuthorityRights, DirectoryAuthorityRights, DirectoryPreopen,
@@ -289,13 +294,88 @@ pub enum ContainerError {
 pub struct ContainerMount<S: Storage> {
     target: String,
     backing: HeldPath<S>,
+    /// Optional subpath within `backing` (populated by `MS_BIND` of a
+    /// subdirectory/file so bind mounts stay strictly within the source tree).
+    backing_subpath: String,
     grant: MountGrant,
     authority_rights: DirectoryAuthorityRights,
-    _private_claim: Option<PrivateMountClaim>,
+    /// Additional restrictive flags applied via `mount(2)` / `MS_REMOUNT`.
+    extra_flags: MountFlags,
+    /// Restrictive flags locked on child mount namespace creation (`MNT_LOCK_*`)
+    /// so less-privileged user namespaces can never clear them.
+    locked_flags: MountFlags,
+    propagation: MountPropagation,
+    _private_claim: Option<TriompheArc<PrivateMountClaim>>,
     is_pseudo: bool,
+    fstype_override: Option<&'static str>,
+}
+
+impl<S: Storage> Clone for ContainerMount<S> {
+    fn clone(&self) -> Self {
+        Self {
+            target: self.target.clone(),
+            backing: self.backing.clone(),
+            backing_subpath: self.backing_subpath.clone(),
+            grant: self.grant,
+            authority_rights: self.authority_rights,
+            extra_flags: self.extra_flags,
+            locked_flags: self.locked_flags,
+            propagation: self.propagation,
+            _private_claim: self._private_claim.clone(),
+            is_pseudo: self.is_pseudo,
+            fstype_override: self.fstype_override,
+        }
+    }
 }
 
 impl<S: Storage> ContainerMount<S> {
+    pub(crate) fn new_virtual(
+        target: String,
+        backing: HeldPath<S>,
+        grant: MountGrant,
+        authority_rights: DirectoryAuthorityRights,
+        extra_flags: MountFlags,
+        locked_flags: MountFlags,
+        fstype_override: Option<&'static str>,
+    ) -> Self {
+        Self {
+            target,
+            backing,
+            backing_subpath: String::new(),
+            grant,
+            authority_rights,
+            extra_flags,
+            locked_flags,
+            propagation: MountPropagation::Private,
+            _private_claim: None,
+            is_pseudo: true,
+            fstype_override,
+        }
+    }
+
+    fn new_initial(
+        target: String,
+        backing: HeldPath<S>,
+        grant: MountGrant,
+        authority_rights: DirectoryAuthorityRights,
+        private_claim: Option<PrivateMountClaim>,
+        is_pseudo: bool,
+    ) -> Self {
+        Self {
+            target,
+            backing,
+            backing_subpath: String::new(),
+            grant,
+            authority_rights,
+            extra_flags: MountFlags::empty(),
+            locked_flags: MountFlags::empty(),
+            propagation: MountPropagation::Private,
+            _private_claim: private_claim.map(TriompheArc::new),
+            is_pseudo,
+            fstype_override: None,
+        }
+    }
+
     /// Normalized absolute mount point inside the container.
     pub fn target(&self) -> &str {
         &self.target
@@ -303,35 +383,54 @@ impl<S: Storage> ContainerMount<S> {
 
     /// Mount rights and sharing kind inside this container.
     pub fn grant(&self) -> MountGrant {
-        self.grant
+        let mut grant = self.grant;
+        if self.extra_flags.contains(MountFlags::READ_ONLY) {
+            grant.rights.remove(FileSystemRights::WRITE);
+        }
+        grant
     }
 
     /// Full directory authority rights granted to this container on this mount.
     pub fn authority_rights(&self) -> DirectoryAuthorityRights {
-        self.authority_rights
+        let mut rights = self.authority_rights;
+        if self.extra_flags.contains(MountFlags::READ_ONLY) {
+            rights.remove(
+                DirectoryAuthorityRights::WRITE | DirectoryAuthorityRights::MUTATE_DIRECTORY,
+            );
+        }
+        if self.extra_flags.contains(MountFlags::NO_EXEC) {
+            rights.remove(DirectoryAuthorityRights::EXECUTE);
+        }
+        rights
     }
 
-    /// Mount flags (`READ_ONLY`, `NO_SUID`, `NO_DEV`) visible inside this container.
+    /// Mount flags (`READ_ONLY`, `NO_SUID`, `NO_DEV`, `NO_EXEC`) visible inside
+    /// this container.
     pub fn flags(&self) -> MountFlags {
-        self.grant.flags()
+        self.grant.flags() | self.extra_flags
     }
 
-    /// Whether this mount is one of the default container-scoped pseudo
-    /// filesystems (`/dev`, `/dev/shm`, `/proc`, `/sys`).
+    /// Current mount propagation mode (`MS_PRIVATE`/`MS_SHARED`/`MS_SLAVE`/`MS_UNBINDABLE`).
+    pub const fn propagation(&self) -> MountPropagation {
+        self.propagation
+    }
+
+    /// Whether this mount is one of the container-scoped virtual/pseudo
+    /// filesystems (`/dev`, `/dev/shm`, `/proc`, `/sys`, `tmpfs`).
     pub const fn is_pseudo(&self) -> bool {
         self.is_pseudo
     }
 }
 
 /// A path resolved inside a container's own mount table.
-pub struct ContainerResolved<'a, S: Storage> {
-    mount: &'a ContainerMount<S>,
+pub struct ContainerResolved<S: Storage> {
+    mount: TriompheArc<ContainerMount<S>>,
     container_path: String,
     fs_path: String,
     shared_owner: SharedOwner,
 }
 
-impl<'a, S: Storage> ContainerResolved<'a, S> {
+impl<S: Storage> ContainerResolved<S> {
     /// Normalized path inside the container.
     pub fn container_path(&self) -> &str {
         &self.container_path
@@ -343,7 +442,7 @@ impl<'a, S: Storage> ContainerResolved<'a, S> {
     }
 
     /// The underlying mounted filesystem.
-    pub fn fs(&self) -> &'a MountedFs<S> {
+    pub fn fs(&self) -> &MountedFs<S> {
         self.mount.backing.resolved().fs()
     }
 
@@ -355,37 +454,39 @@ impl<'a, S: Storage> ContainerResolved<'a, S> {
 
     /// Mount grant (`rights` and `sharing`).
     pub fn grant(&self) -> MountGrant {
-        self.mount.grant
+        self.mount.grant()
     }
 
     /// Directory authority rights granted to the container on this mount.
     pub fn authority_rights(&self) -> DirectoryAuthorityRights {
-        self.mount.authority_rights
+        self.mount.authority_rights()
     }
 
-    /// Mount flags (`READ_ONLY`, `NO_SUID`, `NO_DEV`).
+    /// Mount flags (`READ_ONLY`, `NO_SUID`, `NO_DEV`, `NO_EXEC`).
     pub fn flags(&self) -> MountFlags {
-        self.mount.grant.flags()
+        self.mount.flags()
     }
 
     /// Container's view of `stored` Unix attributes on a node of `kind`.
     /// Private mounts show stored attributes; shared mounts show the
     /// container's `SharedOwner` and modes derived from the mount's rights.
     pub fn container_view(&self, kind: NodeKind, stored: UnixAttributes) -> UnixAttributes {
-        self.mount
-            .grant
-            .container_view(kind, stored, self.shared_owner)
+        self.grant().container_view(kind, stored, self.shared_owner)
     }
 
     /// File capability (`security.capability`) honoured on this mount: `None`
-    /// on shared (`NO_SUID`) mounts.
+    /// on `NO_SUID` mounts.
     pub fn file_capability<'b>(&self, stored: Option<&'b [u8]>) -> Option<&'b [u8]> {
-        self.mount.grant.file_capability(stored)
+        if self.flags().honours_exec_privileges() {
+            stored
+        } else {
+            None
+        }
     }
 
     /// Whether `self` and `other` lie on the same container mount.
-    pub fn same_mount(&self, other: &ContainerResolved<'_, S>) -> bool {
-        core::ptr::eq(self.mount, other.mount)
+    pub fn same_mount(&self, other: &ContainerResolved<S>) -> bool {
+        TriompheArc::ptr_eq(&self.mount, &other.mount)
     }
 
     /// Whether this path is the root directory of its container mount.
@@ -699,6 +800,8 @@ pub enum ContainerOpenOutcome {
         gid: u32,
         mode: u32,
     },
+    /// Opened `/proc/<pid>/ns/*` namespace file descriptor (`fs/nsfs.c`).
+    NsFd(NsFd),
 }
 
 /// Container-visible description of a resolved filesystem node.
@@ -718,13 +821,15 @@ pub struct ContainerNodeInfo {
 /// granted mounts and container-scoped pseudo-filesystems (`/dev`, `/dev/shm`,
 /// `/proc`, `/sys`), with no inherited host mounts.
 pub struct ContainerFilesystem<S: Storage> {
-    /// Mounts visible inside the container; index 0 is always `"/"`.
-    mounts: Vec<ContainerMount<S>>,
+    /// Mounts visible inside the container; index 0 is always the base `"/"`.
+    /// Guarded by a short synchronous `spin::RwLock` never held across `.await`.
+    mounts: spin::RwLock<Vec<TriompheArc<ContainerMount<S>>>>,
     shared_owner: SharedOwner,
     ptys: PtyRegistry,
     fifos: FifoRegistry,
     proc_registry: ProcRegistry,
     page_cache: crate::FilePageCache,
+    memory_storage: MemoryStorageBudget,
 }
 
 impl<S: Storage> ContainerFilesystem<S> {
@@ -868,9 +973,257 @@ impl<S: Storage> ContainerFilesystem<S> {
         Ok((path, descriptor, file_size, head))
     }
 
-    /// Every mount visible inside this container.
-    pub fn mounts(&self) -> &[ContainerMount<S>] {
-        &self.mounts
+    /// Every mount visible inside this container (snapshot cloned from the
+    /// mount table; zero lock held by the caller).
+    pub fn mounts(&self) -> Vec<TriompheArc<ContainerMount<S>>> {
+        self.mounts.read().clone()
+    }
+
+    /// User-memory storage budget backing dynamic `tmpfs` mounts in this
+    /// container.
+    pub(crate) fn memory_storage(&self) -> &MemoryStorageBudget {
+        &self.memory_storage
+    }
+
+    /// Current `/proc/mounts` snapshot for this mount namespace.
+    pub(crate) fn proc_mount_entries(&self) -> Vec<ProcMountEntry> {
+        let mounts = self.mounts.read();
+        build_proc_mount_entries(&mounts)
+    }
+
+    /// Clones this mount table into an independent [`ContainerFilesystem`] for
+    /// a derived child mount namespace (`CLONE_NEWNS`).
+    pub(crate) fn clone_for_mount_ns(&self, lock_existing_flags: bool) -> Self {
+        let cloned_mounts: Vec<TriompheArc<ContainerMount<S>>> = {
+            let guard = self.mounts.read();
+            guard
+                .iter()
+                .map(|m| {
+                    let mut copy = (**m).clone();
+                    if lock_existing_flags {
+                        copy.locked_flags |= copy.flags();
+                    }
+                    TriompheArc::new(copy)
+                })
+                .collect()
+        };
+        Self {
+            mounts: spin::RwLock::new(cloned_mounts),
+            shared_owner: self.shared_owner,
+            ptys: self.ptys.clone(),
+            fifos: self.fifos.clone(),
+            proc_registry: self.proc_registry.clone(),
+            page_cache: self.page_cache.clone(),
+            memory_storage: self.memory_storage.clone(),
+        }
+    }
+
+    /// Updates mount propagation flags (`MS_PRIVATE`/`MS_SHARED`/`MS_SLAVE`/`MS_UNBINDABLE`).
+    pub(crate) fn set_mount_propagation(
+        &self,
+        target: &str,
+        propagation: MountPropagation,
+        recursive: bool,
+    ) -> Result<(), FsOpError> {
+        let mut mounts = self.mounts.write();
+        let mut matched = false;
+        for slot in mounts.iter_mut() {
+            let applies =
+                slot.target == target || (recursive && within_directory(target, &slot.target));
+            if applies {
+                let mut updated = (**slot).clone();
+                updated.propagation = propagation;
+                *slot = TriompheArc::new(updated);
+                matched = true;
+            }
+        }
+        if !matched {
+            return Err(FsError::Invalid.into());
+        }
+        Ok(())
+    }
+
+    /// Monotonically attenuates mount flags on `target` (`MS_REMOUNT`).
+    ///
+    /// Security invariant: NEVER widens a read-only mount to read-write and
+    /// NEVER clears `READ_ONLY`, `NO_SUID`, `NO_DEV`, or `NO_EXEC`.
+    pub(crate) fn remount_monotonic(
+        &self,
+        target: &str,
+        requested: MountFlags,
+    ) -> Result<(), FsOpError> {
+        let mut mounts = self.mounts.write();
+        let pos = mounts
+            .iter()
+            .rposition(|m| m.target == target)
+            .ok_or(FsError::Invalid)?;
+        let current = &mounts[pos];
+        let effective = current.flags();
+
+        // Monotonicity & MNT_LOCK_* enforcement: never allow clearing any
+        // restrictive flag already active (READ_ONLY, NO_SUID, NO_DEV, NO_EXEC).
+        let required_kept = effective | current.locked_flags;
+        if !requested.contains(required_kept) {
+            return Err(FsOpError::PermissionDenied);
+        }
+
+        let mut updated = (**current).clone();
+        updated.extra_flags |= requested;
+        mounts[pos] = TriompheArc::new(updated);
+        refresh_proc_mounts(&self.proc_registry, &mounts);
+        Ok(())
+    }
+
+    /// Bind-mounts `src` onto `target` (`MS_BIND`, optionally `MS_REC`),
+    /// preserving all backing rights and restrictive flags without ever
+    /// escaping the container's granted filesystem tree.
+    pub(crate) fn bind_mount(
+        &self,
+        src: &ContainerResolved<S>,
+        target: &str,
+        extra_flags: MountFlags,
+        recursive: bool,
+    ) -> Result<(), FsOpError> {
+        let mut mounts = self.mounts.write();
+        let resolved_backing = src.mount.backing.resolved();
+        let base_fs_path = resolved_backing.path().as_str();
+        let src_fs_str = src.fs_path.as_str();
+        let subpath = if src_fs_str == base_fs_path {
+            String::new()
+        } else if base_fs_path.is_empty() {
+            src_fs_str.to_owned()
+        } else {
+            src_fs_str
+                .strip_prefix(base_fs_path)
+                .unwrap_or(src_fs_str)
+                .trim_start_matches('/')
+                .to_owned()
+        };
+        drop(resolved_backing);
+
+        let mut bound = (*src.mount).clone();
+        bound.target = target.to_owned();
+        bound.backing_subpath = subpath;
+        bound.extra_flags |= extra_flags;
+        bound.locked_flags |= bound.flags() & src.mount.locked_flags;
+
+        let mut to_add = vec![TriompheArc::new(bound)];
+        if recursive {
+            let src_prefix = src.container_path();
+            for existing in mounts.iter() {
+                if existing.target != src_prefix && within_directory(src_prefix, &existing.target) {
+                    let rel = relative_within_mount(src_prefix, &existing.target);
+                    let sub_target = if target == "/" {
+                        format!("/{rel}")
+                    } else {
+                        format!("{target}/{rel}")
+                    };
+                    let mut sub_copy = (**existing).clone();
+                    sub_copy.target = sub_target;
+                    sub_copy.extra_flags |= extra_flags;
+                    to_add.push(TriompheArc::new(sub_copy));
+                }
+            }
+        }
+        mounts.extend(to_add);
+        refresh_proc_mounts(&self.proc_registry, &mounts);
+        Ok(())
+    }
+
+    /// Appends a virtual mount (`tmpfs` / `proc`) onto this mount table.
+    pub(crate) fn push_mount(&self, mount: ContainerMount<S>) -> Result<(), FsOpError> {
+        let mut mounts = self.mounts.write();
+        mounts.push(TriompheArc::new(mount));
+        refresh_proc_mounts(&self.proc_registry, &mounts);
+        Ok(())
+    }
+
+    /// Unmounts the top-most mount at `target` (`umount2(2)`).
+    pub(crate) fn unmount_target(&self, target: &str, detach: bool) -> Result<(), FsOpError> {
+        let mut mounts = self.mounts.write();
+        let pos = mounts
+            .iter()
+            .rposition(|m| m.target == target)
+            .ok_or(FsError::Invalid)?;
+        if target == "/" {
+            // Allow popping a stacked `"/"` mount (created by `pivot_root(".", ".")`),
+            // while always refusing to unmount the sole remaining root mount.
+            let root_count = mounts.iter().filter(|m| m.target == "/").count();
+            if root_count <= 1 {
+                return Err(FsError::Busy.into());
+            }
+            mounts.remove(pos);
+            refresh_proc_mounts(&self.proc_registry, &mounts);
+            return Ok(());
+        }
+        let has_children = mounts.iter().enumerate().any(|(idx, m)| {
+            idx != pos && m.target != target && within_directory(target, &m.target)
+        });
+        if has_children && !detach {
+            return Err(FsError::Busy.into());
+        }
+        if detach {
+            mounts.remove(pos);
+            mounts.retain(|m| m.target == target || !within_directory(target, &m.target));
+        } else {
+            mounts.remove(pos);
+        }
+        refresh_proc_mounts(&self.proc_registry, &mounts);
+        Ok(())
+    }
+
+    /// Rewrites mount targets for `pivot_root(new_root, put_old)`.
+    pub(crate) fn pivot_root_mounts(&self, new_root: &str, put_old: &str) -> Result<(), FsOpError> {
+        let mut mounts = self.mounts.write();
+        let new_root_idx = mounts
+            .iter()
+            .rposition(|m| m.target == new_root)
+            .ok_or(FsError::Invalid)?;
+        if mounts[0].propagation == MountPropagation::Shared {
+            return Err(FsError::Invalid.into());
+        }
+        let put_old_rel = relative_within_mount(new_root, put_old);
+        let put_old_in_new = if put_old_rel.is_empty() {
+            String::from("/")
+        } else {
+            format!("/{put_old_rel}")
+        };
+
+        let mut new_under_root: Vec<TriompheArc<ContainerMount<S>>> = Vec::new();
+        let mut relocated_old: Vec<TriompheArc<ContainerMount<S>>> = Vec::new();
+
+        for (idx, m) in mounts.iter().enumerate() {
+            if idx == new_root_idx {
+                let mut root_copy = (**m).clone();
+                root_copy.target = String::from("/");
+                new_under_root.insert(0, TriompheArc::new(root_copy));
+            } else if within_directory(new_root, &m.target) && m.target != new_root {
+                let rel = relative_within_mount(new_root, &m.target);
+                let mut sub = (**m).clone();
+                sub.target = format!("/{rel}");
+                new_under_root.push(TriompheArc::new(sub));
+            } else {
+                let mut old = (**m).clone();
+                if m.target == "/" {
+                    old.target = put_old_in_new.clone();
+                } else if put_old_in_new == "/" {
+                    old.target = m.target.clone();
+                } else {
+                    old.target = format!("{put_old_in_new}{}", m.target);
+                }
+                relocated_old.push(TriompheArc::new(old));
+            }
+        }
+
+        // New root at index 0; relocated old root & submounts follow so
+        // `put_old` (including `pivot_root(".", ".")` where `put_old == "/"`)
+        // resolves to the old root until detached via `umount2(..., MNT_DETACH)`.
+        let mut next = Vec::with_capacity(new_under_root.len() + relocated_old.len());
+        next.extend(new_under_root);
+        next.extend(relocated_old);
+        *mounts = next;
+        refresh_proc_mounts(&self.proc_registry, &mounts);
+        Ok(())
     }
 
     /// Owner and group presented on every shared mount in this container.
@@ -895,16 +1248,24 @@ impl<S: Storage> ContainerFilesystem<S> {
 
     /// Resolves `path` within this container's mount table without following a
     /// final symbolic link. `..` is clamped at the container's `"/"`.
-    pub fn resolve(&self, path: &str) -> FsResult<ContainerResolved<'_, S>> {
+    pub fn resolve(&self, path: &str) -> FsResult<ContainerResolved<S>> {
         let normalized = normalize_container_path(path)?;
         let mount = self.longest_mount(&normalized);
         let relative = relative_within_mount(mount.target(), &normalized);
-        let resolved = mount.backing.resolved();
-        let base = resolved.path();
+        let with_subpath = {
+            let resolved = mount.backing.resolved();
+            let base = resolved.path();
+            if mount.backing_subpath.is_empty() {
+                base.as_str().to_owned()
+            } else {
+                join_fs_path(base, &mount.backing_subpath)
+            }
+        };
         let fs_path = if relative.is_empty() {
-            base.as_str().to_owned()
+            with_subpath
         } else {
-            join_fs_path(base, relative)
+            let prefix = FsPath::new(&with_subpath).expect("normalized backing prefix");
+            join_fs_path(prefix, relative)
         };
         Ok(ContainerResolved {
             mount,
@@ -916,7 +1277,7 @@ impl<S: Storage> ContainerFilesystem<S> {
 
     /// Resolves `path` within this container, following symbolic links strictly
     /// inside this container's root (never escaping to the host namespace).
-    pub async fn resolve_following(&self, path: &str) -> FsResult<ContainerResolved<'_, S>> {
+    pub async fn resolve_following(&self, path: &str) -> FsResult<ContainerResolved<S>> {
         let mut current = normalize_container_path(path)?;
         for _ in 0..MAX_SYMLINK_DEPTH {
             let resolved = self.resolve(&current)?;
@@ -990,7 +1351,8 @@ impl<S: Storage> ContainerFilesystem<S> {
             }
         }
         let dir = resolved.container_path();
-        for mount in &self.mounts {
+        let mounts_snapshot = self.mounts.read().clone();
+        for mount in &mounts_snapshot {
             let target = mount.target();
             if target == "/" {
                 continue;
@@ -1097,7 +1459,7 @@ impl<S: Storage> ContainerFilesystem<S> {
         base_dir: &str,
         raw_path: &str,
         follow_final: bool,
-    ) -> FsResult<(ContainerResolved<'_, S>, bool)> {
+    ) -> FsResult<(ContainerResolved<S>, bool)> {
         self.walk_path_for(base_dir, raw_path, follow_final, &Credentials::root())
             .await
             .map_err(|error| match error {
@@ -1120,7 +1482,7 @@ impl<S: Storage> ContainerFilesystem<S> {
         raw_path: &str,
         follow_final: bool,
         creds: &Credentials,
-    ) -> Result<(ContainerResolved<'_, S>, bool), FsOpError> {
+    ) -> Result<(ContainerResolved<S>, bool), FsOpError> {
         self.walk_path_inner(base_dir, raw_path, follow_final, creds, None, false)
             .await
     }
@@ -1134,7 +1496,7 @@ impl<S: Storage> ContainerFilesystem<S> {
         follow_final: bool,
         creds: &Credentials,
         caller: Option<ProcCaller>,
-    ) -> Result<(ContainerResolved<'_, S>, bool), FsOpError> {
+    ) -> Result<(ContainerResolved<S>, bool), FsOpError> {
         self.walk_path_inner(base_dir, raw_path, follow_final, creds, caller, false)
             .await
     }
@@ -1147,7 +1509,7 @@ impl<S: Storage> ContainerFilesystem<S> {
         creds: &Credentials,
         caller: Option<ProcCaller>,
         stop_at_proc_fd: bool,
-    ) -> Result<(ContainerResolved<'_, S>, bool), FsOpError> {
+    ) -> Result<(ContainerResolved<S>, bool), FsOpError> {
         if raw_path.is_empty() || raw_path.as_bytes().contains(&0) {
             return Err(FsError::Invalid.into());
         }
@@ -1246,12 +1608,12 @@ impl<S: Storage> ContainerFilesystem<S> {
                         if stop_at_proc_fd
                             && !trailing_slash
                             && matches!(resolved.fs(), MountedFs::Proc(_))
-                            && ProcFs::parse_proc_fd_path(resolved.fs_path()).is_some()
+                            && (ProcFs::parse_proc_fd_path(resolved.fs_path()).is_some()
+                                || ProcFs::parse_proc_ns_path(resolved.fs_path()).is_some())
                         {
-                            // Magic `/proc/<pid>/fd/<n>` symlink: leave at the
-                            // proc fd path so `open_descriptor_at` reopens the
-                            // target descriptor rather than following a synthetic
-                            // `"pipe:[...]"` string.
+                            // Magic `/proc/<pid>/fd/<n>` or `/proc/<pid>/ns/*`
+                            // symlink: stop before following synthetic targets
+                            // (`"pipe:[...]"`, `"user:[...]"`) as paths.
                             break;
                         }
                         match resolved.fs().stat(resolved.fs_path()).await {
@@ -1513,16 +1875,22 @@ impl<S: Storage> ContainerFilesystem<S> {
 
         if stop_at_proc_fd
             && !trailing_slash
-            && matches!(resolved.fs(), MountedFs::Proc(_))
-            && let Some((pid, fd)) = ProcFs::parse_proc_fd_path(resolved.fs_path())
+            && let MountedFs::Proc(proc_fs) = resolved.fs()
         {
-            // Verify the target `/proc/<pid>/fd/<fd>` entry exists.
-            let _ = resolved.fs().stat(resolved.fs_path()).await?;
-            return Ok(ContainerOpenOutcome::ProcFd {
-                pid,
-                fd,
-                container_path: resolved.container_path().to_owned(),
-            });
+            if let Some((pid, fd)) = ProcFs::parse_proc_fd_path(resolved.fs_path()) {
+                // Verify the target `/proc/<pid>/fd/<fd>` entry exists.
+                let _ = resolved.fs().stat(resolved.fs_path()).await?;
+                return Ok(ContainerOpenOutcome::ProcFd {
+                    pid,
+                    fd,
+                    container_path: resolved.container_path().to_owned(),
+                });
+            }
+            if let Some((pid, kind, for_children)) = ProcFs::parse_proc_ns_path(resolved.fs_path())
+            {
+                let nsfd = proc_fs.open_proc_ns(pid, kind, for_children)?;
+                return Ok(ContainerOpenOutcome::NsFd(nsfd));
+            }
         }
 
         let existing = resolved.fs().stat(resolved.fs_path()).await;
@@ -1736,6 +2104,13 @@ impl<S: Storage> ContainerFilesystem<S> {
                                 want |= permissions::MAY_READ;
                             }
                             resolved.check_permission(creds, want).await?;
+                        } else if let MountedFs::Proc(proc_fs) = resolved.fs()
+                            && let Some((pid, _)) =
+                                ProcFs::parse_userns_file_path(resolved.fs_path())
+                        {
+                            if proc_fs.registry().process(pid).is_none() {
+                                return Err(FsError::NoEntry.into());
+                            }
                         } else if ProcFs::writable_sysctl(resolved.fs_path()).is_none()
                             || !creds.capabilities.has_effective(CAP_SYS_ADMIN)
                         {
@@ -1858,6 +2233,26 @@ impl<S: Storage> ContainerFilesystem<S> {
         now: u64,
         payer: &crate::StoragePayer,
     ) -> Result<Landed, FsOpError> {
+        self.write_at_with_userns(container_path, position, bytes, creds, None, now, payer)
+            .await
+    }
+
+    /// Writes `bytes` to `container_path` at `position` with optional
+    /// caller [`UserNamespace`] context for `/proc/<pid>/{uid_map,gid_map,setgroups}`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors ContainerFilesystem::write_at with optional caller UserNamespace for /proc userns map writes"
+    )]
+    pub async fn write_at_with_userns(
+        &self,
+        container_path: &str,
+        position: WritePosition,
+        bytes: &[u8],
+        creds: &Credentials,
+        caller_user_ns: Option<&UserNamespace>,
+        now: u64,
+        payer: &crate::StoragePayer,
+    ) -> Result<Landed, FsOpError> {
         let resolved = self.resolve(container_path)?;
         resolved.require_write()?;
         let is_proc = matches!(resolved.fs(), MountedFs::Proc(_));
@@ -1869,6 +2264,25 @@ impl<S: Storage> ContainerFilesystem<S> {
                     .check_permission(creds, permissions::MAY_WRITE)
                     .await?;
                 proc_fs.write_oom_score_adj(pid, bytes, creds)?;
+                return Ok(Landed {
+                    offset: 0,
+                    len: bytes.len(),
+                });
+            }
+            if let MountedFs::Proc(proc_fs) = resolved.fs()
+                && let Some((pid, userns_file)) = ProcFs::parse_userns_file_path(resolved.fs_path())
+            {
+                let fallback_ns;
+                let writer_ns = match caller_user_ns {
+                    Some(ns) => ns,
+                    None => {
+                        fallback_ns = UserNamespace::default();
+                        &fallback_ns
+                    }
+                };
+                proc_fs
+                    .write_userns_file(pid, userns_file, bytes, creds, writer_ns)
+                    .map_err(unix_to_op)?;
                 return Ok(Landed {
                     offset: 0,
                     len: bytes.len(),
@@ -1924,6 +2338,8 @@ impl<S: Storage> ContainerFilesystem<S> {
                 resolved
                     .check_permission(creds, permissions::MAY_WRITE)
                     .await?;
+            } else if ProcFs::parse_userns_file_path(resolved.fs_path()).is_some() {
+                // Allowed for truncation before single-write map update.
             } else if ProcFs::writable_sysctl(resolved.fs_path()).is_none()
                 || !creds.capabilities.has_effective(CAP_SYS_ADMIN)
             {
@@ -1966,6 +2382,8 @@ impl<S: Storage> ContainerFilesystem<S> {
                 resolved
                     .check_permission(creds, permissions::MAY_WRITE)
                     .await?;
+            } else if ProcFs::parse_userns_file_path(resolved.fs_path()).is_some() {
+                // Allowed for truncation before single-write map update.
             } else if ProcFs::writable_sysctl(resolved.fs_path()).is_none()
                 || !creds.capabilities.has_effective(CAP_SYS_ADMIN)
             {
@@ -2719,7 +3137,7 @@ impl<S: Storage> ContainerFilesystem<S> {
 
     async fn apply_chmod(
         &self,
-        resolved: &ContainerResolved<'_, S>,
+        resolved: &ContainerResolved<S>,
         mode: u32,
         creds: &Credentials,
         now: u64,
@@ -2791,7 +3209,7 @@ impl<S: Storage> ContainerFilesystem<S> {
 
     async fn apply_chown(
         &self,
-        resolved: &ContainerResolved<'_, S>,
+        resolved: &ContainerResolved<S>,
         uid: Option<u32>,
         gid: Option<u32>,
         creds: &Credentials,
@@ -2850,7 +3268,7 @@ impl<S: Storage> ContainerFilesystem<S> {
 
     async fn get_xattr_inner(
         &self,
-        resolved: &ContainerResolved<'_, S>,
+        resolved: &ContainerResolved<S>,
         name: &str,
         creds: &Credentials,
     ) -> Result<Vec<u8>, FsOpError> {
@@ -2921,7 +3339,7 @@ impl<S: Storage> ContainerFilesystem<S> {
     )]
     async fn set_xattr_inner(
         &self,
-        resolved: &ContainerResolved<'_, S>,
+        resolved: &ContainerResolved<S>,
         name: &str,
         value: &[u8],
         mode: LinuxXattrSetMode,
@@ -3003,7 +3421,7 @@ impl<S: Storage> ContainerFilesystem<S> {
 
     async fn list_xattrs_inner(
         &self,
-        resolved: &ContainerResolved<'_, S>,
+        resolved: &ContainerResolved<S>,
         creds: &Credentials,
     ) -> Result<Vec<String>, FsOpError> {
         resolved.require_read()?;
@@ -3058,7 +3476,7 @@ impl<S: Storage> ContainerFilesystem<S> {
 
     async fn remove_xattr_inner(
         &self,
-        resolved: &ContainerResolved<'_, S>,
+        resolved: &ContainerResolved<S>,
         name: &str,
         creds: &Credentials,
         now: u64,
@@ -3119,16 +3537,17 @@ impl<S: Storage> ContainerFilesystem<S> {
         Ok((self_info.metadata.id.inode, parent_ino, entries))
     }
 
-    fn longest_mount(&self, normalized: &str) -> &ContainerMount<S> {
-        let mut best = &self.mounts[0];
-        for candidate in &self.mounts[1..] {
+    fn longest_mount(&self, normalized: &str) -> TriompheArc<ContainerMount<S>> {
+        let mounts = self.mounts.read();
+        let mut best = &mounts[0];
+        for candidate in &mounts[1..] {
             if within_directory(candidate.target(), normalized)
-                && candidate.target().len() > best.target().len()
+                && candidate.target().len() >= best.target().len()
             {
                 best = candidate;
             }
         }
-        best
+        best.clone()
     }
 }
 
@@ -4287,11 +4706,12 @@ impl SharedFileCache {
 pub struct LinuxContainer<S: Storage> {
     id: ContainerId,
     authority: ProcessAuthority,
-    filesystem: ContainerFilesystem<S>,
+    filesystem: TriompheArc<ContainerFilesystem<S>>,
     shared_owner: SharedOwner,
     default_credentials: Credentials,
     uts: TriompheArc<spin::Mutex<SharedUts>>,
     pids: PidNamespace,
+    namespaces: ContainerNamespaceRoot<S>,
     futex: FutexTable,
     memfds: MemfdRegistry,
     sysv_shm: SysvShmRegistry,
@@ -4313,7 +4733,7 @@ pub struct LinuxContainer<S: Storage> {
 }
 
 fn attach_default_pseudo_mounts<S: Storage>(
-    mounts: &mut Vec<ContainerMount<S>>,
+    mounts: &mut Vec<TriompheArc<ContainerMount<S>>>,
     namespace: &Namespace<S>,
     authority: &ProcessAuthority,
     ptys: &PtyRegistry,
@@ -4331,14 +4751,14 @@ fn attach_default_pseudo_mounts<S: Storage>(
             rights: FileSystemRights::READ | FileSystemRights::WRITE,
             sharing: MountSharing::Private,
         };
-        mounts.push(ContainerMount {
-            target: String::from("/dev"),
-            backing: HeldPath::from_dev(dev_fs, grant),
+        mounts.push(TriompheArc::new(ContainerMount::new_initial(
+            String::from("/dev"),
+            HeldPath::from_dev(dev_fs, grant),
             grant,
-            authority_rights: DirectoryAuthorityRights::READ | DirectoryAuthorityRights::WRITE,
-            _private_claim: None,
-            is_pseudo: true,
-        });
+            DirectoryAuthorityRights::READ | DirectoryAuthorityRights::WRITE,
+            None,
+            true,
+        )));
         if !mounts.iter().any(|m| m.target == "/dev/shm") {
             let shm = MemoryFs::with_budget(
                 namespace.table().allocate_device(),
@@ -4349,16 +4769,16 @@ fn attach_default_pseudo_mounts<S: Storage>(
                 rights: FileSystemRights::READ | FileSystemRights::WRITE,
                 sharing: MountSharing::Private,
             };
-            mounts.push(ContainerMount {
-                target: String::from("/dev/shm"),
-                backing: HeldPath::from_memory(shm, shm_grant),
-                grant: shm_grant,
-                authority_rights: DirectoryAuthorityRights::READ
+            mounts.push(TriompheArc::new(ContainerMount::new_initial(
+                String::from("/dev/shm"),
+                HeldPath::from_memory(shm, shm_grant),
+                shm_grant,
+                DirectoryAuthorityRights::READ
                     | DirectoryAuthorityRights::WRITE
                     | DirectoryAuthorityRights::MUTATE_DIRECTORY,
-                _private_claim: None,
-                is_pseudo: true,
-            });
+                None,
+                true,
+            )));
         }
     }
     if !mounts.iter().any(|m| m.target == "/proc") {
@@ -4367,14 +4787,14 @@ fn attach_default_pseudo_mounts<S: Storage>(
             rights: FileSystemRights::READ | FileSystemRights::WRITE,
             sharing: MountSharing::Private,
         };
-        mounts.push(ContainerMount {
-            target: String::from("/proc"),
-            backing: HeldPath::from_proc(proc_fs, grant),
+        mounts.push(TriompheArc::new(ContainerMount::new_initial(
+            String::from("/proc"),
+            HeldPath::from_proc(proc_fs, grant),
             grant,
-            authority_rights: DirectoryAuthorityRights::READ | DirectoryAuthorityRights::WRITE,
-            _private_claim: None,
-            is_pseudo: true,
-        });
+            DirectoryAuthorityRights::READ | DirectoryAuthorityRights::WRITE,
+            None,
+            true,
+        )));
     }
     if !mounts.iter().any(|m| m.target == "/sys") {
         let granted_devices = authority
@@ -4393,39 +4813,49 @@ fn attach_default_pseudo_mounts<S: Storage>(
             rights: FileSystemRights::READ,
             sharing: MountSharing::Private,
         };
-        mounts.push(ContainerMount {
-            target: String::from("/sys"),
-            backing: HeldPath::from_sys(sys_fs, grant),
+        mounts.push(TriompheArc::new(ContainerMount::new_initial(
+            String::from("/sys"),
+            HeldPath::from_sys(sys_fs, grant),
             grant,
-            authority_rights: DirectoryAuthorityRights::READ,
-            _private_claim: None,
-            is_pseudo: true,
-        });
+            DirectoryAuthorityRights::READ,
+            None,
+            true,
+        )));
     }
     proc_registry.set_mounts(build_proc_mount_entries(mounts));
 }
 
-fn build_proc_mount_entries<S: Storage>(mounts: &[ContainerMount<S>]) -> Vec<ProcMountEntry> {
+pub(crate) fn build_proc_mount_entries<S: Storage>(
+    mounts: &[TriompheArc<ContainerMount<S>>],
+) -> Vec<ProcMountEntry> {
     mounts
         .iter()
         .enumerate()
         .map(|(index, mount)| {
             let fs = mount.backing.resolved().fs();
-            let fstype = match mount.target.as_str() {
-                "/dev/shm" if mount.is_pseudo => "tmpfs",
-                _ => fs.kind_name(),
+            let fstype = if let Some(override_name) = mount.fstype_override {
+                override_name
+            } else {
+                match mount.target.as_str() {
+                    "/dev/shm" if mount.is_pseudo => "tmpfs",
+                    _ => fs.kind_name(),
+                }
             };
+            let flags = mount.flags();
             let mut opts = Vec::new();
-            if mount.grant.flags().contains(MountFlags::READ_ONLY) {
+            if flags.contains(MountFlags::READ_ONLY) {
                 opts.push("ro");
             } else {
                 opts.push("rw");
             }
-            if !mount.grant.flags().honours_exec_privileges() {
+            if !flags.honours_exec_privileges() {
                 opts.push("nosuid");
             }
-            if !mount.grant.flags().opens_devices() {
+            if !flags.opens_devices() {
                 opts.push("nodev");
+            }
+            if flags.contains(MountFlags::NO_EXEC) {
+                opts.push("noexec");
             }
             let source = if mount.is_pseudo {
                 String::from(fstype)
@@ -4510,7 +4940,7 @@ impl<S: Storage> LinuxContainer<S> {
             &mut authority,
         )
         .await?;
-        mounts.push(root_mount);
+        mounts.push(TriompheArc::new(root_mount));
 
         for spec in &config.mounts {
             let mount = attach_container_mount(
@@ -4521,13 +4951,12 @@ impl<S: Storage> LinuxContainer<S> {
                 &mut authority,
             )
             .await?;
-            mounts.push(mount);
+            mounts.push(TriompheArc::new(mount));
         }
 
+        let cap_ceiling = authority_cap_ceiling_for(&authority);
         let mut default_credentials = config.credentials;
-        default_credentials
-            .capabilities
-            .clamp(authority_cap_ceiling_for(&authority));
+        default_credentials.capabilities.clamp(cap_ceiling);
 
         let uts = TriompheArc::new(spin::Mutex::new(SharedUts {
             hostname: config.hostname,
@@ -4549,21 +4978,31 @@ impl<S: Storage> LinuxContainer<S> {
         let memfds = MemfdRegistry::new(caller_namespace.table().allocate_device());
         let sysv_shm = SysvShmRegistry::new(proc_registry.clone());
         let shared_files = SharedFileCache::with_ipc(memfds.clone(), sysv_shm.clone());
+        let filesystem = TriompheArc::new(ContainerFilesystem {
+            mounts: spin::RwLock::new(mounts),
+            shared_owner: config.shared_owner,
+            ptys,
+            fifos,
+            proc_registry: proc_registry.clone(),
+            page_cache: caller_namespace.page_cache().clone(),
+            memory_storage: caller_namespace.table().memory_storage(),
+        });
+        let (namespaces, pids) = ContainerNamespaceRoot::new(
+            cap_ceiling,
+            filesystem.clone(),
+            uts.clone(),
+            sysv_shm.clone(),
+            proc_registry,
+        );
         Ok(Self {
             id,
             authority,
-            filesystem: ContainerFilesystem {
-                mounts,
-                shared_owner: config.shared_owner,
-                ptys,
-                fifos,
-                proc_registry,
-                page_cache: caller_namespace.page_cache().clone(),
-            },
+            filesystem,
             shared_owner: config.shared_owner,
             default_credentials,
             uts,
-            pids: PidNamespace::new(),
+            pids,
+            namespaces,
             futex: FutexTable::new(),
             memfds,
             sysv_shm,
@@ -4620,19 +5059,19 @@ impl<S: Storage> LinuxContainer<S> {
                 ),
             };
             let fs_rights = effective_fs_rights(root_rights, root_resolved.grant().rights);
-            ContainerMount {
-                target: String::from("/"),
-                backing: root_resolved.held(),
-                grant: MountGrant {
+            ContainerMount::new_initial(
+                String::from("/"),
+                root_resolved.held(),
+                MountGrant {
                     rights: fs_rights,
                     sharing: MountSharing::Shared,
                 },
-                authority_rights: root_rights,
-                _private_claim: None,
-                is_pseudo: false,
-            }
+                root_rights,
+                None,
+                false,
+            )
         };
-        let mut mounts = vec![root_mount];
+        let mut mounts = vec![TriompheArc::new(root_mount)];
         for preopen in authority.directory_preopens() {
             if preopen.guest_name() == "/" {
                 continue;
@@ -4648,24 +5087,23 @@ impl<S: Storage> LinuxContainer<S> {
             }
             if let Ok(resolved) = namespace.resolve(preopen.source_path()) {
                 let rights = effective_fs_rights(preopen.rights(), resolved.grant().rights);
-                mounts.push(ContainerMount {
+                mounts.push(TriompheArc::new(ContainerMount::new_initial(
                     target,
-                    backing: resolved.held(),
-                    grant: MountGrant {
+                    resolved.held(),
+                    MountGrant {
                         rights,
                         sharing: MountSharing::Shared,
                     },
-                    authority_rights: preopen.rights(),
-                    _private_claim: None,
-                    is_pseudo: false,
-                });
+                    preopen.rights(),
+                    None,
+                    false,
+                )));
             }
         }
         let shared_owner = SharedOwner { uid: 0, gid: 0 };
+        let cap_ceiling = authority_cap_ceiling_for(&authority);
         let mut default_credentials = Credentials::root();
-        default_credentials
-            .capabilities
-            .clamp(authority_cap_ceiling_for(&authority));
+        default_credentials.capabilities.clamp(cap_ceiling);
         let uts = TriompheArc::new(spin::Mutex::new(SharedUts {
             hostname: UtsField::UNSET,
             domainname: UtsField::UNSET,
@@ -4685,21 +5123,31 @@ impl<S: Storage> LinuxContainer<S> {
         let memfds = MemfdRegistry::new(namespace.table().allocate_device());
         let sysv_shm = SysvShmRegistry::new(proc_registry.clone());
         let shared_files = SharedFileCache::with_ipc(memfds.clone(), sysv_shm.clone());
+        let filesystem = TriompheArc::new(ContainerFilesystem {
+            mounts: spin::RwLock::new(mounts),
+            shared_owner,
+            ptys,
+            fifos,
+            proc_registry: proc_registry.clone(),
+            page_cache: namespace.page_cache().clone(),
+            memory_storage: namespace.table().memory_storage(),
+        });
+        let (namespaces, pids) = ContainerNamespaceRoot::new(
+            cap_ceiling,
+            filesystem.clone(),
+            uts.clone(),
+            sysv_shm.clone(),
+            proc_registry,
+        );
         Self {
             id,
             authority,
-            filesystem: ContainerFilesystem {
-                mounts,
-                shared_owner,
-                ptys,
-                fifos,
-                proc_registry,
-                page_cache: namespace.page_cache().clone(),
-            },
+            filesystem,
             shared_owner,
             default_credentials,
             uts,
-            pids: PidNamespace::new(),
+            pids,
+            namespaces,
             futex: FutexTable::new(),
             memfds,
             sysv_shm,
@@ -4741,15 +5189,15 @@ impl<S: Storage> LinuxContainer<S> {
             rights: FileSystemRights::READ | FileSystemRights::WRITE,
             sharing: MountSharing::Private,
         };
-        let root_mount = ContainerMount {
-            target: String::from("/"),
-            backing: HeldPath::from_overlay(overlay, overlay_grant),
-            grant: overlay_grant,
-            authority_rights: DirectoryAuthorityRights::all(),
-            _private_claim: None,
-            is_pseudo: false,
-        };
-        let mut mounts = vec![root_mount];
+        let root_mount = ContainerMount::new_initial(
+            String::from("/"),
+            HeldPath::from_overlay(overlay, overlay_grant),
+            overlay_grant,
+            DirectoryAuthorityRights::all(),
+            None,
+            false,
+        );
+        let mut mounts = vec![TriompheArc::new(root_mount)];
         for preopen in authority.directory_preopens() {
             if preopen.guest_name() == "/" {
                 continue;
@@ -4765,24 +5213,23 @@ impl<S: Storage> LinuxContainer<S> {
             }
             if let Ok(resolved) = namespace.resolve(preopen.source_path()) {
                 let rights = effective_fs_rights(preopen.rights(), resolved.grant().rights);
-                mounts.push(ContainerMount {
+                mounts.push(TriompheArc::new(ContainerMount::new_initial(
                     target,
-                    backing: resolved.held(),
-                    grant: MountGrant {
+                    resolved.held(),
+                    MountGrant {
                         rights,
                         sharing: MountSharing::Shared,
                     },
-                    authority_rights: preopen.rights(),
-                    _private_claim: None,
-                    is_pseudo: false,
-                });
+                    preopen.rights(),
+                    None,
+                    false,
+                )));
             }
         }
         let shared_owner = SharedOwner { uid: 0, gid: 0 };
+        let cap_ceiling = authority_cap_ceiling_for(&authority);
         let mut default_credentials = credentials.unwrap_or_else(Credentials::root);
-        default_credentials
-            .capabilities
-            .clamp(authority_cap_ceiling_for(&authority));
+        default_credentials.capabilities.clamp(cap_ceiling);
         let uts = TriompheArc::new(spin::Mutex::new(SharedUts {
             hostname: UtsField::UNSET,
             domainname: UtsField::UNSET,
@@ -4802,21 +5249,31 @@ impl<S: Storage> LinuxContainer<S> {
         let memfds = MemfdRegistry::new(namespace.table().allocate_device());
         let sysv_shm = SysvShmRegistry::new(proc_registry.clone());
         let shared_files = SharedFileCache::with_ipc(memfds.clone(), sysv_shm.clone());
+        let filesystem = TriompheArc::new(ContainerFilesystem {
+            mounts: spin::RwLock::new(mounts),
+            shared_owner,
+            ptys,
+            fifos,
+            proc_registry: proc_registry.clone(),
+            page_cache: namespace.page_cache().clone(),
+            memory_storage: namespace.table().memory_storage(),
+        });
+        let (namespaces, pids) = ContainerNamespaceRoot::new(
+            cap_ceiling,
+            filesystem.clone(),
+            uts.clone(),
+            sysv_shm.clone(),
+            proc_registry,
+        );
         Ok(Self {
             id,
             authority,
-            filesystem: ContainerFilesystem {
-                mounts,
-                shared_owner,
-                ptys,
-                fifos,
-                proc_registry,
-                page_cache: namespace.page_cache().clone(),
-            },
+            filesystem,
             shared_owner,
             default_credentials,
             uts,
-            pids: PidNamespace::new(),
+            pids,
+            namespaces,
             futex: FutexTable::new(),
             memfds,
             sysv_shm,
@@ -4945,6 +5402,17 @@ impl<S: Storage> LinuxContainer<S> {
         &self.filesystem
     }
 
+    /// Root container namespace bundle and container-scoped namespace registry.
+    pub fn namespaces_root(&self) -> &ContainerNamespaceRoot<S> {
+        &self.namespaces
+    }
+
+    /// Clones a fresh [`LinuxNamespaceSet`] pointing at this container's root
+    /// namespaces (used when starting the container's initial process).
+    pub fn root_namespace_set(&self) -> LinuxNamespaceSet<S> {
+        self.namespaces.root_set()
+    }
+
     /// This container's UNIX98 PTY registry (`/dev/ptmx`, `/dev/pts/<n>`).
     pub fn ptys(&self) -> &PtyRegistry {
         self.filesystem.ptys()
@@ -5008,8 +5476,9 @@ impl<S: Storage> LinuxContainer<S> {
         drop(uts);
         let pids = self.pids.telemetry();
         let mut total_overlay_pages = 0u64;
-        let mut mounts = Vec::with_capacity(self.filesystem.mounts.len());
-        for mount in &self.filesystem.mounts {
+        let mount_list = self.filesystem.mounts();
+        let mut mounts = Vec::with_capacity(mount_list.len());
+        for mount in &mount_list {
             let fs = mount.backing.resolved().fs();
             let overlay_pages = fs.overlay_pages();
             total_overlay_pages = total_overlay_pages.saturating_add(overlay_pages);
@@ -5020,7 +5489,7 @@ impl<S: Storage> LinuxContainer<S> {
                     MountSharing::Private => "private",
                     MountSharing::Shared => "shared",
                 },
-                read_only: mount.grant.flags().contains(MountFlags::READ_ONLY),
+                read_only: mount.flags().contains(MountFlags::READ_ONLY),
                 overlay_pages,
             });
         }
@@ -5193,14 +5662,14 @@ async fn attach_container_mount<S: Storage>(
             source,
         })?;
         container_authority.insert_directory_preopen(container_preopen);
-        return Ok(ContainerMount {
-            target: spec.target_path.clone(),
-            backing: HeldPath::from_overlay(overlay, grant),
+        return Ok(ContainerMount::new_initial(
+            spec.target_path.clone(),
+            HeldPath::from_overlay(overlay, grant),
             grant,
-            authority_rights: spec.rights,
-            _private_claim: None,
-            is_pseudo: false,
-        });
+            spec.rights,
+            None,
+            false,
+        ));
     }
 
     let requested_sharing = match spec.sharing {
@@ -5290,14 +5759,14 @@ async fn attach_container_mount<S: Storage>(
         rights: effective_fs_rights(spec.rights, backing_grant.rights),
         sharing: requested_sharing,
     };
-    Ok(ContainerMount {
-        target: spec.target_path.clone(),
-        backing: resolved.held(),
+    Ok(ContainerMount::new_initial(
+        spec.target_path.clone(),
+        resolved.held(),
         grant,
-        authority_rights: spec.rights,
-        _private_claim: private_claim,
-        is_pseudo: false,
-    })
+        spec.rights,
+        private_claim,
+        false,
+    ))
 }
 
 fn effective_fs_rights(
@@ -5342,7 +5811,7 @@ fn last_raw_component(raw_path: &str) -> Option<&str> {
 
 /// Normalizes an absolute path strictly within a container's `"/"`, clamping
 /// `".."` at `"/"` as Linux does so no path can escape the container's root.
-fn normalize_container_path(path: &str) -> FsResult<String> {
+pub(crate) fn normalize_container_path(path: &str) -> FsResult<String> {
     if !path.starts_with('/') || path.as_bytes().contains(&0) {
         return Err(FsError::Invalid);
     }
@@ -9787,6 +10256,9 @@ mod private_btrfs_tests {
                     ContainerOpenOutcome::ProcFd { fd, .. } => OpenOutcome::ReopenFd { fd },
                     ContainerOpenOutcome::DrmRenderNode { .. } => {
                         return Err(FsOpError::NoDevice);
+                    }
+                    ContainerOpenOutcome::NsFd(nsfd) => {
+                        OpenOutcome::Descriptor(FileDescriptor::NsFd(nsfd))
                     }
                 }))
             }
