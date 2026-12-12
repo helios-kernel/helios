@@ -108,6 +108,7 @@ const PACKAGE_LAYERS: &[(&str, Layer)] = &[
     ("helios-oci", Layer::UserSpace),
     ("helios-component-manager", Layer::UserSpace),
     ("helios-nu", Layer::UserSpace),
+    ("helios-audio-mixer", Layer::UserSpace),
     ("helios-audio-test", Layer::UserSpace),
     ("helios-compositor", Layer::UserSpace),
     ("helios-compositor-render", Layer::UserSpace),
