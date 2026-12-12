@@ -1204,6 +1204,7 @@ fn real_workspace_inspector_system_wit_world_generates_and_streams_child_stdio()
     impl programs::Handler for MockProgramsServer {
         type Child = MockChild;
         type Container = ();
+        type Connector = ();
         type Endpoint = ();
         type TcpListener = ();
         type TcpStream = ();
@@ -1309,7 +1310,7 @@ fn real_workspace_inspector_system_wit_world_generates_and_streams_child_stdio()
 
         async fn create_container(
             &self,
-            _config: ContainerConfig<Self::Endpoint>,
+            _config: ContainerConfig<Self::Endpoint, Self::Connector>,
         ) -> Result<Self::Container, SpawnError> {
             Ok(())
         }

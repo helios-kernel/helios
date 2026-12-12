@@ -442,6 +442,7 @@ impl Network<NoNetwork> for MockHost {
     }
 }
 impl helios_linux::syscall::Drm<MockRes> for MockHost {}
+impl helios_linux::syscall::UnixBridge<MockRes> for MockHost {}
 
 impl Filesystem<MockRes> for MockHost {
     fn inotify_init(&mut self) -> Result<MockWatcher, FsOpError> {

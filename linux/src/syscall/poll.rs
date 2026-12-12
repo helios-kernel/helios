@@ -453,6 +453,17 @@ pub(super) fn arm_entry_wait<R: Resources, O: Stdio + Clock + System + Drm<R>>(
                             .push(Wait::Write(writer.clone(), writer.wait_state()));
                     }
                 }
+            } else if let Some(stream) = sock.unix_bridge_stream() {
+                if events & (POLLIN | POLLRDNORM | POLLRDHUP) != 0 {
+                    let notify = stream.read_notify();
+                    let waiter = notify.waiter();
+                    wait_set.waits.push(Wait::Notify(notify, waiter));
+                }
+                if events & (POLLOUT | POLLWRNORM) != 0 {
+                    let notify = stream.write_notify();
+                    let waiter = notify.waiter();
+                    wait_set.waits.push(Wait::Notify(notify, waiter));
+                }
             } else if sock.handle().is_some() {
                 wait_set.repoll = true;
             }

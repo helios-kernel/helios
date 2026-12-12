@@ -824,6 +824,7 @@ fn kernel_containers_telemetry_reports_mounts_pids_uts_and_overlay_pages() {
             credentials: Credentials::root(),
             hostname: UtsField::from_bytes(b"helios-box").unwrap(),
             domainname: UtsField::from_bytes(b"local").unwrap(),
+            socket_bridges: Vec::new(),
         },
     ))
     .unwrap();

@@ -22,6 +22,9 @@ pub mod program {
                 "helios:system/net.tcp-stream": crate::ComponentTcpStreamHandle,
                 "helios:system/inspect.publication": crate::wasmtime_adapter::component_host::InspectPublicationHandle,
                 "helios:system/ipc.endpoint": crate::IpcEndpoint,
+                "helios:system/ipc.shared-buffer": crate::SharedBuffer,
+                "helios:system/ipc.listener": crate::IpcListener,
+                "helios:system/ipc.connector": crate::IpcConnector,
                 "helios:system/fs-watch.watcher": crate::FsWatcher,
                 "helios:system/snapshot.snapshot-hold": crate::ComponentSnapshotHold,
                 "helios:system/profiling.sampling-session": crate::ComponentSamplingSession,
@@ -369,6 +372,9 @@ pub mod ipc {
             },
             with: {
                 "helios:system/ipc.endpoint": crate::IpcEndpoint,
+                "helios:system/ipc.shared-buffer": crate::SharedBuffer,
+                "helios:system/ipc.listener": crate::IpcListener,
+                "helios:system/ipc.connector": crate::IpcConnector,
             },
             require_store_data_send: true,
         });

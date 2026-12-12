@@ -60,6 +60,7 @@ impl TaskSpawner {
 pub enum WorkerResource {
     Child(Arc<raw_sys::programs::Child>),
     Container(Arc<raw_sys::programs::Container>),
+    Connector(Arc<raw_sys::ipc::Connector>),
     Endpoint(Arc<raw_sys::ipc::Endpoint>),
     TcpListener(Arc<raw_sys::net::TcpListener>),
     TcpStream(Arc<raw_sys::net::TcpStream>),
@@ -78,6 +79,7 @@ impl ResourceEntry for WorkerResource {
         match self {
             Self::Child(_) => "child",
             Self::Container(_) => "container",
+            Self::Connector(_) => "connector",
             Self::Endpoint(_) => "endpoint",
             Self::TcpListener(_) => "tcp-listener",
             Self::TcpStream(_) => "tcp-stream",
@@ -123,6 +125,7 @@ impl_slot!(
     raw_sys::programs::Container,
     Container
 );
+impl_slot!(rpc_ipc::Connector, raw_sys::ipc::Connector, Connector);
 impl_slot!(rpc_ipc::Endpoint, raw_sys::ipc::Endpoint, Endpoint);
 impl_slot!(rpc_net::TcpListener, raw_sys::net::TcpListener, TcpListener);
 impl_slot!(rpc_net::TcpStream, raw_sys::net::TcpStream, TcpStream);
@@ -285,6 +288,7 @@ struct ProgramsBridge {
 impl rpc_programs::RpcHandler for ProgramsBridge {
     type Child = raw_sys::programs::Child;
     type Container = raw_sys::programs::Container;
+    type Connector = raw_sys::ipc::Connector;
     type Endpoint = raw_sys::ipc::Endpoint;
     type TcpListener = raw_sys::net::TcpListener;
     type TcpStream = raw_sys::net::TcpStream;
@@ -528,7 +532,7 @@ impl rpc_programs::RpcHandler for ProgramsBridge {
 
     async fn create_container(
         &self,
-        config: rpc_programs::ContainerConfig<Self::Endpoint>,
+        config: rpc_programs::ContainerConfig<Self::Endpoint, Self::Connector>,
     ) -> Result<Self::Container, rpc_programs::SpawnError> {
         raw_sys::programs::create_container(raw_sys::programs::ContainerConfig {
             root: map_container_mount_in(config.root),
@@ -548,6 +552,14 @@ impl rpc_programs::RpcHandler for ProgramsBridge {
                 .capability_grants
                 .into_iter()
                 .map(map_capability_grant_in)
+                .collect(),
+            socket_bridges: config
+                .socket_bridges
+                .into_iter()
+                .map(|bridge| raw_sys::programs::ContainerSocketBridge {
+                    path: bridge.path,
+                    connector: bridge.connector,
+                })
                 .collect(),
         })
         .await

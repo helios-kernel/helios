@@ -6424,6 +6424,209 @@ where
             error: ready.error,
         })
     }
+
+    async fn unix_bridge_connect(
+        &self,
+        path: &str,
+        nonblocking: bool,
+    ) -> Result<
+        (
+            alloc::sync::Arc<helios_unix::OwnedUnixBridge<crate::UnixNetwork<Net, VsockImpl>>>,
+            helios_unix::UnixCredentials,
+        ),
+        u64,
+    > {
+        let connector = self
+            .shared
+            .container
+            .socket_bridge(path)
+            .ok_or(syscall::ENOENT)?
+            .clone();
+        let endpoint = if nonblocking {
+            connector.try_connect().map_err(|err| match err {
+                crate::IpcConnectError::Refused => syscall::ECONNREFUSED,
+                crate::IpcConnectError::WouldBlock => syscall::EAGAIN,
+            })?
+        } else {
+            connector
+                .connect()
+                .await
+                .map_err(|_| syscall::ECONNREFUSED)?
+        };
+        let bridges = self.shared.container.unix_bridges();
+        let (stream_id, read_notify, write_notify) = bridges.insert(endpoint);
+        let net = crate::UnixNetwork::with_unix_bridges(bridges.clone());
+        let owned = helios_unix::OwnedUnixBridge::new(net, stream_id, read_notify, write_notify);
+        let owner = self.shared.container.shared_owner();
+        Ok((
+            owned,
+            helios_unix::UnixCredentials {
+                pid: 0,
+                uid: owner.uid,
+                gid: owner.gid,
+            },
+        ))
+    }
+
+    async fn unix_bridge_shutdown(&self, stream: u64, read: bool, write: bool) -> Result<(), u64> {
+        let ep = self
+            .shared
+            .container
+            .unix_bridges()
+            .get(stream)
+            .ok_or(syscall::ENOTCONN)?;
+        if read {
+            ep.close_read();
+        }
+        if write {
+            ep.close_write();
+        }
+        Ok(())
+    }
+
+    async fn unix_bridge_readiness(&self, stream: u64) -> Result<syscall::SocketReady, u64> {
+        let ep = self
+            .shared
+            .container
+            .unix_bridges()
+            .get(stream)
+            .ok_or(syscall::EPIPE)?;
+        let ready = ep.readiness();
+        Ok(syscall::SocketReady {
+            readable: ready.readable,
+            writable: ready.writable,
+            hangup: ready.peer_write_closed || ready.peer_read_closed,
+            error: false,
+        })
+    }
+}
+
+impl<CpuImpl, Net, StorageImpl, VsockImpl, Space: UserSpace>
+    syscall::UnixBridge<LinuxResources<Net, VsockImpl>>
+    for LinuxThreadPlatform<CpuImpl, Net, StorageImpl, VsockImpl, Space>
+where
+    CpuImpl: Cpu + Clone,
+    Net: ComponentHostNetwork,
+    StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
+{
+    async fn unix_bridge_send(
+        &self,
+        stream: u64,
+        data: Bytes,
+        rights: Vec<
+            helios_unix::PassedDescriptor<
+                FsDescriptor,
+                crate::UnixNetwork<Net, VsockImpl>,
+                EpollUserData,
+                crate::FsWatcher,
+            >,
+        >,
+        nonblocking: bool,
+    ) -> Result<usize, u64> {
+        let ep = self
+            .shared
+            .container
+            .unix_bridges()
+            .get(stream)
+            .ok_or(syscall::EPIPE)?;
+        if rights.len() > crate::MAX_IPC_ATTACHMENTS {
+            return Err(syscall::EINVAL);
+        }
+        let memfds = self.shared.container.memfds();
+        let mut attachments = Vec::with_capacity(rights.len());
+        for passed in rights {
+            let helios_unix::FileDescriptor::File(open) = passed.descriptor else {
+                return Err(syscall::EOPNOTSUPP);
+            };
+            let desc = open.node();
+            let Some(id) = desc.identity else {
+                return Err(syscall::EOPNOTSUPP);
+            };
+            if !memfds.owns_identity(id) {
+                return Err(syscall::EOPNOTSUPP);
+            }
+            let readable = desc.flags.contains(FsDescriptorFlags::READ);
+            let writable = desc.flags.contains(FsDescriptorFlags::WRITE);
+            let buffer = memfds
+                .export_shared_buffer(id, readable, writable)
+                .map_err(|_| syscall::EINVAL)?;
+            attachments.push(crate::IpcAttachment::SharedBuffer(buffer));
+        }
+        ep.send_message_with_options(&data, attachments, nonblocking)
+            .await
+            .map_err(|err| match err {
+                crate::IpcSendError::Closed => syscall::EPIPE,
+                crate::IpcSendError::WouldBlock => syscall::EAGAIN,
+                crate::IpcSendError::TooManyAttachments { .. } => syscall::EINVAL,
+            })
+    }
+
+    async fn unix_bridge_recv(
+        &self,
+        stream: u64,
+        max_bytes: usize,
+        nonblocking: bool,
+        peek: bool,
+        accept_rights: bool,
+        creds: helios_unix::UnixCredentials,
+    ) -> Result<
+        (
+            Bytes,
+            bool,
+            Vec<
+                helios_unix::PassedDescriptor<
+                    FsDescriptor,
+                    crate::UnixNetwork<Net, VsockImpl>,
+                    EpollUserData,
+                    crate::FsWatcher,
+                >,
+            >,
+        ),
+        u64,
+    > {
+        let ep = self
+            .shared
+            .container
+            .unix_bridges()
+            .get(stream)
+            .ok_or(syscall::EPIPE)?;
+        let message = ep
+            .recv_message_with_options(max_bytes, nonblocking, peek, accept_rights)
+            .await
+            .map_err(|crate::IpcRecvError::WouldBlock| syscall::EAGAIN)?;
+        let Some(message) = message else {
+            return Ok((Bytes::new(), true, Vec::new()));
+        };
+        if !accept_rights || message.attachments.is_empty() {
+            return Ok((message.bytes, false, Vec::new()));
+        }
+        let now = self.shared.clock.lock().system_time_nanos();
+        let import_creds = syscall::Credentials::for_ids(creds.uid, creds.gid, Vec::new());
+        let memfds = self.shared.container.memfds();
+        let mut passed_rights = Vec::with_capacity(message.attachments.len());
+        for attachment in message.attachments {
+            let crate::IpcAttachment::SharedBuffer(buffer) = attachment;
+            let (id, path, handle, flags) =
+                memfds.import_shared_buffer(&buffer, "ipc-shared-buffer", &import_creds, now);
+            let fs_desc = FsDescriptor {
+                path,
+                kind: ComponentFsNodeKind::File,
+                flags,
+                identity: Some(id),
+                mount: None,
+                open: None,
+                drm: crate::vfs::DrmAttachment::NONE,
+                close_watch: None,
+            };
+            let open = helios_unix::OpenFile::with_memfd_hold(fs_desc, handle.acquire_hold());
+            passed_rights.push(helios_unix::PassedDescriptor {
+                descriptor: helios_unix::FileDescriptor::File(open),
+                description: helios_unix::OpenDescription::new(),
+            });
+        }
+        Ok((message.bytes, false, passed_rights))
+    }
 }
 
 fn linux_errno_from_vsock_error(error: crate::VsockError) -> u64 {
@@ -9991,18 +10194,14 @@ mod tests {
 
     struct DummyThread;
 
-    impl Thread for DummyThread {
+    impl<R: Resources> Thread<R> for DummyThread {
         fn thread_pointer(&self) -> u64 {
             0
         }
         fn set_thread_pointer(&mut self, _: u64) -> Result<(), Denied> {
             Err(Denied)
         }
-        fn spawn_thread(
-            &mut self,
-            _: Process<helios_linux::syscall::NoBacking>,
-            _: SpawnedThread,
-        ) -> Result<(), SpawnError> {
+        fn spawn_thread(&mut self, _: Process<R>, _: SpawnedThread) -> Result<(), SpawnError> {
             unreachable!("no thread spawned")
         }
     }
@@ -10062,6 +10261,7 @@ mod tests {
     impl Filesystem<syscall::NoBacking> for DummyOutput {}
     impl Tty for DummyOutput {}
     impl Drm<syscall::NoBacking> for DummyOutput {}
+    impl syscall::UnixBridge<syscall::NoBacking> for DummyOutput {}
 
     #[test]
     fn linux_mmap_brk_and_mremap_commit_only_touched_pages() {
@@ -10323,6 +10523,7 @@ mod tests {
                     credentials: Credentials::root(),
                     hostname: UtsField::from_bytes(b"helios-test").unwrap(),
                     domainname: UtsField::from_bytes(b"").unwrap(),
+                    socket_bridges: Vec::new(),
                 },
             ));
             match fut.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
@@ -10735,6 +10936,7 @@ mod tests {
         }
         impl Tty for TestHost {}
         impl Drm<TestRes> for TestHost {}
+        impl syscall::UnixBridge<TestRes> for TestHost {}
         impl Filesystem<TestRes> for TestHost {
             fn file_access(&self, file: &TestFile) -> FileAccess {
                 file.access
@@ -11056,6 +11258,7 @@ mod tests {
                     credentials: Credentials::root(),
                     hostname: UtsField::from_bytes(b"helios-elf").unwrap(),
                     domainname: UtsField::from_bytes(b"").unwrap(),
+                    socket_bridges: Vec::new(),
                 },
             ))
             .expect("create container");
@@ -11360,6 +11563,7 @@ mod tests {
         }
         impl Tty for SharedTestHost {}
         impl Drm<SharedTestRes> for SharedTestHost {}
+        impl syscall::UnixBridge<SharedTestRes> for SharedTestHost {}
         impl Filesystem<SharedTestRes> for SharedTestHost {
             fn file_access(&self, file: &SharedTestFile) -> FileAccess {
                 file.access
@@ -12230,6 +12434,7 @@ mod tests {
         impl syscall::Filesystem<syscall::NoBacking> for GuardTestHost {}
         impl syscall::Tty for GuardTestHost {}
         impl syscall::Drm<syscall::NoBacking> for GuardTestHost {}
+        impl syscall::UnixBridge<syscall::NoBacking> for GuardTestHost {}
         let mut dummy_thread = GuardTestThread;
         let mut dummy_host = GuardTestHost;
         let prctl_num = {
@@ -12439,6 +12644,7 @@ mod tests {
                     credentials: Credentials::root(),
                     hostname: UtsField::from_bytes(b"pagecache-a").unwrap(),
                     domainname: UtsField::from_bytes(b"").unwrap(),
+                    socket_bridges: Vec::new(),
                 },
             ))
             .expect("create container"),
@@ -12583,6 +12789,7 @@ mod tests {
         }
         impl syscall::Tty for MiniHost<'_> {}
         impl syscall::Drm<MiniRes> for MiniHost<'_> {}
+        impl syscall::UnixBridge<MiniRes> for MiniHost<'_> {}
         impl syscall::Filesystem<MiniRes> for MiniHost<'_> {
             fn file_access(&self, file: &FsDescriptor) -> FileAccess {
                 match (
@@ -13309,6 +13516,7 @@ mod tests {
                     credentials: Credentials::root(),
                     hostname: UtsField::from_bytes(b"elf-demand").unwrap(),
                     domainname: UtsField::from_bytes(b"").unwrap(),
+                    socket_bridges: Vec::new(),
                 },
             ))
             .expect("create elf container"),
@@ -13558,5 +13766,1099 @@ mod tests {
         );
 
         container.page_cache().clear();
+    }
+
+    #[test]
+    fn cross_abi_unix_socket_bridge_transfers_bytes_and_attenuated_shared_buffers() {
+        use crate::test_support::UnsupportedStorage;
+        use crate::{
+            BOOT_DEVICE, BootFs, ContainerConfig, ContainerId, ContainerMountSharing,
+            ContainerMountSpec, EmbeddedBootFs, GuestIsa, LinuxContainer, MountTable, Namespace,
+            SharedOwner,
+        };
+        use helios_hal::cpu::ProcessorId;
+        use helios_hal::watchdog::ProgressCounter;
+        use helios_linux::syscall::{Credentials, UtsField};
+
+        let _pool_turn = crate::memory::test_pool::serialise();
+
+        // Set up a Wasm-side IPC listener and grant its connector to a Linux
+        // container at `/run/wayland-0`.
+        let (listener, connector) = crate::ipc_listener(8);
+
+        let boot_fs = BootFs::new(EmbeddedBootFs::new(&[], &[]), BOOT_DEVICE);
+        let host_ns = Namespace::<UnsupportedStorage>::new(MountTable::new(boot_fs, 8));
+        let root_auth = ProcessAuthority::root();
+
+        let container = Arc::new(
+            poll_ready(LinuxContainer::create(
+                ContainerId::new(core::num::NonZeroU64::new(42).unwrap()),
+                &root_auth,
+                &host_ns,
+                ProcessAuthority::root(),
+                ContainerConfig {
+                    root: ContainerMountSpec {
+                        source_path: String::from("/"),
+                        target_path: String::from("/"),
+                        rights: DirectoryAuthorityRights::READ
+                            | DirectoryAuthorityRights::WRITE
+                            | DirectoryAuthorityRights::EXECUTE,
+                        sharing: ContainerMountSharing::Shared,
+                    },
+                    mounts: Vec::new(),
+                    shared_owner: SharedOwner { uid: 0, gid: 0 },
+                    credentials: Credentials::root(),
+                    hostname: UtsField::from_bytes(b"bridge-box").unwrap(),
+                    domainname: UtsField::from_bytes(b"").unwrap(),
+                    socket_bridges: alloc::vec![crate::ContainerSocketBridge {
+                        path: String::from("/run/wayland-0"),
+                        connector,
+                    }],
+                },
+            ))
+            .expect("create container with socket bridge"),
+        );
+
+        let cpu = NativeTestCpu {
+            isa: helios_hal::native::InstructionSet::X86_64,
+            user_end: 1usize << 32,
+        };
+        let executor = crate::Executor::new(
+            crate::ExecutorGroup::new(crate::test_support::single_node_pool(1)),
+            ProgressCounter::new(),
+            ProcessorId::new(0),
+        );
+        let spawner = executor.spawner(cpu.clone());
+        let timer = executor.timer(cpu.clone());
+        let runtime_state: HostRuntimeState<
+            NativeTestCpu,
+            crate::test_support::TestNetworkService,
+            UnsupportedStorage,
+            crate::NoVsock,
+        > = crate::RuntimeState::new(
+            cpu.timebase(),
+            1,
+            0,
+            crate::BootPayload::for_tests(),
+            GuestIsa::for_build_target(
+                crate::test_support::TestCpu::with_entropy(0).native_feature_probe(),
+            ),
+        );
+        runtime_state.install_root_entropy(triomphe::Arc::new(
+            crate::RootEntropy::from_platform(
+                &cpu,
+                None,
+                None,
+                crate::MachineGeneration::new(None),
+            )
+            .expect("test CPU has entropy"),
+        ));
+        let instance_registry = crate::InstanceRegistry::new();
+        let launched_instance = instance_registry.register("linux-bridge-client", 1);
+        let instance_id = launched_instance.id();
+        let instance_spawner =
+            spawner.instance_spawner(crate::TaskFunding::Instance, &launched_instance);
+
+        let space = Arc::new(cpu.create_space().expect("create test space"));
+        let user = cpu.user_range();
+        let native_spaces = crate::NativeSpaceRegistry::new();
+        let swap_registration = Arc::new(native_spaces.register(
+            Arc::clone(&space),
+            crate::MemoryOwner::new(instance_id.raw()),
+            0,
+        ));
+
+        let pid = NonZeroU32::new(7).unwrap();
+        let mut process = Process::<
+            LinuxResources<crate::test_support::TestNetworkService, crate::NoVsock>,
+        >::new(Abi::X86_64, pid, 0x10_0000);
+
+        let exec_context = ProgramExecContext {
+            cpu: cpu.clone(),
+            timer: timer.clone(),
+            spawner: spawner.clone(),
+            runtime_state: runtime_state.clone(),
+            instance_registry,
+            parent_instance_id: None,
+            read_serial: |_, _| {},
+            write_serial: crate::DebugSerialWriter::of::<super::test_store::DiscardPort>(),
+        };
+        let output_mode = OutputMode::Serial;
+        let tty = LinuxTtyState::new(&root_auth, &output_mode, instance_id);
+        let shared = Arc::new(LinuxShared {
+            cpu: cpu.clone(),
+            timer,
+            spawner: instance_spawner,
+            runtime_state: runtime_state.clone(),
+            exec_runtime: LinuxExecRuntime {
+                exec_context,
+                native_spaces,
+                wasm: None,
+            },
+            read_serial: |_, _| {},
+            write_serial: crate::DebugSerialWriter::of::<super::test_store::DiscardPort>(),
+            output_mode,
+            launched_instance,
+            signal_state: WasixSignalState::new(),
+            container: Arc::clone(&container),
+            grants: LinuxGrants::derive(&root_auth),
+            pid,
+            ppid: 0,
+            exe_path: String::from("/bin/client"),
+            argv: alloc::vec![String::from("/bin/client")],
+            env: Vec::new(),
+            auxv: Vec::new(),
+            cwd_handle: process.cwd_handle(),
+            descriptors_handle: process.descriptors_handle(),
+            credentials_handle: process.credentials_handle(),
+            maps_source: process.maps_source(),
+            proc_signals: process.process_signals(),
+            tty: spin::Mutex::new(tty),
+            serial_peek: spin::Mutex::new(Vec::new()),
+            clock: spin::Mutex::new(crate::KernelClock::new(cpu.clone(), runtime_state)),
+            abi: Abi::X86_64,
+            registers: Abi::X86_64.system_call_registers(),
+            user,
+            stack_top: 0x80_0000,
+            stack_base: 0x70_0000,
+            image_end: 0x10_0000,
+            sigreturn_trampoline: 0,
+            maps: spin::Mutex::new(Vec::new()),
+            space: Arc::clone(&space),
+            swap_registration,
+            shared_mem: Arc::new(spin::Mutex::new(SharedMemoryTable::new())),
+            process_cpu_ticks: AtomicU64::new(0),
+            process_sys_ticks: AtomicU64::new(0),
+            peak_rss_kib: AtomicU64::new(0),
+            syslog_cursor: spin::Mutex::new(0),
+            syslog_clear_after: AtomicU64::new(0),
+            fatal_error: spin::Mutex::new(None),
+            exec_handoff: spin::Mutex::new(None),
+            running_tasks: AtomicUsize::new(0),
+            tasks_drained: helios_sync::Notify::new(),
+        });
+        let mut platform = LinuxThreadPlatform::new(Arc::clone(&shared), pid);
+        let mut thread = DummyThread;
+
+        // Map a 64 KiB scratch buffer in guest memory for syscall arguments.
+        let scratch = 0x20_0000u64;
+        space
+            .map(
+                VirtRange::new(VirtAddr::new(scratch as usize), 16 * PhysFrame::SIZE),
+                &[],
+                PageFlags::READ | PageFlags::WRITE,
+            )
+            .expect("map scratch");
+
+        // x86-64 Linux syscall numbers.
+        const SYS_READ: u64 = 0;
+        const SYS_WRITE: u64 = 1;
+        const SYS_CLOSE: u64 = 3;
+        const SYS_POLL: u64 = 7;
+        const SYS_MMAP: u64 = 9;
+        const SYS_PREAD64: u64 = 17;
+        const SYS_SOCKET: u64 = 41;
+        const SYS_CONNECT: u64 = 42;
+        const SYS_SENDMSG: u64 = 46;
+        const SYS_RECVMSG: u64 = 47;
+        const SYS_GETPEERNAME: u64 = 52;
+        const SYS_GETSOCKOPT: u64 = 55;
+        const SYS_FCNTL: u64 = 72;
+        const SYS_OPENAT: u64 = 257;
+        const SYS_PIPE2: u64 = 293;
+        const SYS_PRLIMIT64: u64 = 302;
+        const SYS_MEMFD_CREATE: u64 = 319;
+
+        const AF_UNIX: u64 = 1;
+        const SOCK_STREAM: u64 = 1;
+        const SOCK_DGRAM: u64 = 2;
+        const SOL_SOCKET: u64 = 1;
+        const SO_TYPE: u64 = 3;
+        const SO_PEERCRED: u64 = 17;
+        const SO_DOMAIN: u64 = 39;
+        const SCM_RIGHTS: i32 = 1;
+        const MSG_CTRUNC: u32 = 0x08;
+        const MSG_CMSG_CLOEXEC: u64 = 0x4000_0000;
+        const F_GETFD: u64 = 1;
+        const FD_CLOEXEC: u64 = 1;
+        const F_ADD_SEALS: u64 = 1033;
+        const F_GET_SEALS: u64 = 1034;
+        const F_SEAL_SEAL: u32 = 0x0001;
+        const F_SEAL_SHRINK: u32 = 0x0002;
+        const F_SEAL_GROW: u32 = 0x0004;
+        const F_SEAL_WRITE: u32 = 0x0008;
+        const F_SEAL_FUTURE_WRITE: u32 = 0x0010;
+        const MFD_CLOEXEC: u64 = 0x0001;
+        const MFD_ALLOW_SEALING: u64 = 0x0002;
+        const AT_FDCWD: u64 = (-100i64) as u64;
+        const O_RDONLY: u64 = 0;
+        const O_CLOEXEC: u64 = 0o200_0000;
+        const PROT_READ: u64 = 1;
+        const PROT_WRITE: u64 = 2;
+        const MAP_SHARED: u64 = 1;
+        const RLIMIT_NOFILE: u64 = 7;
+        const POLLIN: i16 = 0x0001;
+        const POLLHUP: i16 = 0x0010;
+        const POLLRDHUP: i16 = 0x2000;
+
+        let neg = |errno: u64| errno.wrapping_neg();
+        let dispatch_sys = |proc: &mut Process<
+            LinuxResources<crate::test_support::TestNetworkService, crate::NoVsock>,
+        >,
+                            plat: &mut LinuxThreadPlatform<
+            NativeTestCpu,
+            crate::test_support::TestNetworkService,
+            crate::test_support::UnsupportedStorage,
+            crate::NoVsock,
+            NativeSpace<DummyTables>,
+        >,
+                            thr: &mut DummyThread,
+                            number: u64,
+                            arguments: [u64; 6]|
+         -> u64 {
+            let mut memory = shared.linux_memory(None);
+            match poll_ready(syscall::dispatch(
+                proc,
+                Call { number, arguments },
+                &mut memory,
+                thr,
+                plat,
+            )) {
+                ControlFlow::Continue(SyscallOutcome::Return(value)) => value,
+                other => panic!("unexpected syscall outcome for #{number}: {other:?}"),
+            }
+        };
+
+        let write_mem = |addr: u64, bytes: &[u8]| {
+            space
+                .write(VirtAddr::new(addr as usize), bytes)
+                .expect("write test guest memory");
+        };
+        let read_mem = |addr: u64, len: usize| -> Vec<u8> {
+            let mut buf = alloc::vec![0u8; len];
+            space
+                .read(VirtAddr::new(addr as usize), &mut buf)
+                .expect("read test guest memory");
+            buf
+        };
+        let write_sockaddr_un = |addr: u64, path: &[u8]| -> u64 {
+            let mut raw = alloc::vec![0u8; 2 + path.len() + 1];
+            raw[0..2].copy_from_slice(&(AF_UNIX as u16).to_le_bytes());
+            raw[2..2 + path.len()].copy_from_slice(path);
+            write_mem(addr, &raw);
+            raw.len() as u64
+        };
+
+        // 1. Non-stream socket type is rejected with EPROTOTYPE.
+        let dgram_fd = dispatch_sys(
+            &mut process,
+            &mut platform,
+            &mut thread,
+            SYS_SOCKET,
+            [AF_UNIX, SOCK_DGRAM, 0, 0, 0, 0],
+        );
+        assert!((dgram_fd as i64) >= 0);
+        let sa_addr = scratch;
+        let sa_len = write_sockaddr_un(sa_addr, b"/run/wayland-0");
+        assert_eq!(
+            dispatch_sys(
+                &mut process,
+                &mut platform,
+                &mut thread,
+                SYS_CONNECT,
+                [dgram_fd, sa_addr, sa_len, 0, 0, 0],
+            ),
+            neg(91), // EPROTOTYPE
+        );
+        assert_eq!(
+            dispatch_sys(
+                &mut process,
+                &mut platform,
+                &mut thread,
+                SYS_CLOSE,
+                [dgram_fd, 0, 0, 0, 0, 0],
+            ),
+            0
+        );
+
+        // 2. Ungranted paths and abstract sockets are refused.
+        let sock_fd = dispatch_sys(
+            &mut process,
+            &mut platform,
+            &mut thread,
+            SYS_SOCKET,
+            [AF_UNIX, SOCK_STREAM, 0, 0, 0, 0],
+        );
+        assert!((sock_fd as i64) >= 0);
+
+        let ungranted_len = write_sockaddr_un(sa_addr, b"/run/ungranted-service");
+        assert_eq!(
+            dispatch_sys(
+                &mut process,
+                &mut platform,
+                &mut thread,
+                SYS_CONNECT,
+                [sock_fd, sa_addr, ungranted_len, 0, 0, 0],
+            ),
+            neg(2), // ENOENT
+        );
+
+        let abstract_len = write_sockaddr_un(sa_addr, b"\0wayland-0");
+        assert_eq!(
+            dispatch_sys(
+                &mut process,
+                &mut platform,
+                &mut thread,
+                SYS_CONNECT,
+                [sock_fd, sa_addr, abstract_len, 0, 0, 0],
+            ),
+            neg(111), // ECONNREFUSED
+        );
+
+        // 3. Connect to granted bridge with unnormalized path; verify peer
+        //    inspection and Wasm listener acceptance.
+        let norm_len = write_sockaddr_un(sa_addr, b"/run/../run//wayland-0");
+        assert_eq!(
+            dispatch_sys(
+                &mut process,
+                &mut platform,
+                &mut thread,
+                SYS_CONNECT,
+                [sock_fd, sa_addr, norm_len, 0, 0, 0],
+            ),
+            0
+        );
+        // Duplicate connect on an already-connected bridge returns EISCONN.
+        assert_eq!(
+            dispatch_sys(
+                &mut process,
+                &mut platform,
+                &mut thread,
+                SYS_CONNECT,
+                [sock_fd, sa_addr, norm_len, 0, 0, 0],
+            ),
+            neg(106), // EISCONN
+        );
+
+        // getpeername returns normalized `/run/wayland-0`.
+        let peer_buf = scratch + 0x100;
+        let peer_len_ptr = scratch + 0x200;
+        write_mem(peer_len_ptr, &110u32.to_le_bytes());
+        assert_eq!(
+            dispatch_sys(
+                &mut process,
+                &mut platform,
+                &mut thread,
+                SYS_GETPEERNAME,
+                [sock_fd, peer_buf, peer_len_ptr, 0, 0, 0],
+            ),
+            0
+        );
+        let got_peer_len =
+            u32::from_le_bytes(read_mem(peer_len_ptr, 4).try_into().unwrap()) as usize;
+        let peer_raw = read_mem(peer_buf, got_peer_len);
+        assert_eq!(
+            u16::from_le_bytes([peer_raw[0], peer_raw[1]]),
+            AF_UNIX as u16
+        );
+        assert_eq!(&peer_raw[2..], b"/run/wayland-0\0");
+
+        // getsockopt(SO_DOMAIN / SO_TYPE / SO_PEERCRED).
+        let opt_val = scratch + 0x220;
+        let opt_len = scratch + 0x240;
+        write_mem(opt_len, &4u32.to_le_bytes());
+        assert_eq!(
+            dispatch_sys(
+                &mut process,
+                &mut platform,
+                &mut thread,
+                SYS_GETSOCKOPT,
+                [sock_fd, SOL_SOCKET, SO_DOMAIN, opt_val, opt_len, 0],
+            ),
+            0
+        );
+        assert_eq!(
+            i32::from_le_bytes(read_mem(opt_val, 4).try_into().unwrap()),
+            AF_UNIX as i32
+        );
+        write_mem(opt_len, &4u32.to_le_bytes());
+        assert_eq!(
+            dispatch_sys(
+                &mut process,
+                &mut platform,
+                &mut thread,
+                SYS_GETSOCKOPT,
+                [sock_fd, SOL_SOCKET, SO_TYPE, opt_val, opt_len, 0],
+            ),
+            0
+        );
+        assert_eq!(
+            i32::from_le_bytes(read_mem(opt_val, 4).try_into().unwrap()),
+            SOCK_STREAM as i32
+        );
+        write_mem(opt_len, &12u32.to_le_bytes());
+        assert_eq!(
+            dispatch_sys(
+                &mut process,
+                &mut platform,
+                &mut thread,
+                SYS_GETSOCKOPT,
+                [sock_fd, SOL_SOCKET, SO_PEERCRED, opt_val, opt_len, 0],
+            ),
+            0
+        );
+        assert_eq!(read_mem(opt_val, 12), [0u8; 12]);
+
+        let server = poll_ready(listener.accept())
+            .expect("Wasm listener accepts Linux bridge connection")
+            .expect("listener stays open");
+
+        // 4. Bidirectional stream bytes + poll(POLLIN) readiness.
+        let io_buf = scratch + 0x1000;
+        write_mem(io_buf, b"hello-wasm");
+        assert_eq!(
+            dispatch_sys(
+                &mut process,
+                &mut platform,
+                &mut thread,
+                SYS_WRITE,
+                [sock_fd, io_buf, 10, 0, 0, 0],
+            ),
+            10
+        );
+        let msg = poll_ready(server.recv_message(64))
+            .expect("recv succeeds")
+            .expect("message present");
+        assert_eq!(&msg.bytes[..], b"hello-wasm");
+        assert!(msg.attachments.is_empty());
+
+        let pollfd_addr = scratch + 0x300;
+        let write_pollfd = |fd: i32, events: i16| {
+            let mut raw = [0u8; 8];
+            raw[0..4].copy_from_slice(&fd.to_le_bytes());
+            raw[4..6].copy_from_slice(&events.to_le_bytes());
+            write_mem(pollfd_addr, &raw);
+        };
+        write_pollfd(sock_fd as i32, POLLIN);
+        assert_eq!(
+            dispatch_sys(
+                &mut process,
+                &mut platform,
+                &mut thread,
+                SYS_POLL,
+                [pollfd_addr, 1, 0, 0, 0, 0],
+            ),
+            0
+        );
+
+        poll_ready(server.send_message(b"hello-linux", Vec::new())).expect("Wasm send");
+        write_pollfd(sock_fd as i32, POLLIN);
+        assert_eq!(
+            dispatch_sys(
+                &mut process,
+                &mut platform,
+                &mut thread,
+                SYS_POLL,
+                [pollfd_addr, 1, 0, 0, 0, 0],
+            ),
+            1
+        );
+        let revents = i16::from_le_bytes(read_mem(pollfd_addr + 6, 2).try_into().unwrap());
+        assert_ne!(revents & POLLIN, 0);
+        assert_eq!(
+            dispatch_sys(
+                &mut process,
+                &mut platform,
+                &mut thread,
+                SYS_READ,
+                [sock_fd, io_buf, 64, 0, 0, 0],
+            ),
+            11
+        );
+        assert_eq!(read_mem(io_buf, 11), b"hello-linux");
+
+        // Helper for Linux `sendmsg` with `SCM_RIGHTS` fds.
+        let msghdr_addr = scratch + 0x2000;
+        let iov_addr = scratch + 0x2100;
+        let cmsg_addr = scratch + 0x2200;
+        let data_addr = scratch + 0x2400;
+
+        let build_sendmsg = |payload: &[u8], fds: &[i32]| {
+            write_mem(data_addr, payload);
+            let mut iov = [0u8; 16];
+            iov[0..8].copy_from_slice(&data_addr.to_le_bytes());
+            iov[8..16].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+            write_mem(iov_addr, &iov);
+
+            let cmsg_len = 16 + fds.len() * 4;
+            let padded_len = (cmsg_len + 7) & !7;
+            let mut cmsg = alloc::vec![0u8; padded_len];
+            cmsg[0..8].copy_from_slice(&(cmsg_len as u64).to_le_bytes());
+            cmsg[8..12].copy_from_slice(&(SOL_SOCKET as i32).to_le_bytes());
+            cmsg[12..16].copy_from_slice(&SCM_RIGHTS.to_le_bytes());
+            for (idx, &fd) in fds.iter().enumerate() {
+                cmsg[16 + idx * 4..16 + (idx + 1) * 4].copy_from_slice(&fd.to_le_bytes());
+            }
+            write_mem(cmsg_addr, &cmsg);
+
+            let mut hdr = [0u8; 56];
+            hdr[16..24].copy_from_slice(&iov_addr.to_le_bytes());
+            hdr[24..32].copy_from_slice(&1u64.to_le_bytes());
+            hdr[32..40].copy_from_slice(&cmsg_addr.to_le_bytes());
+            hdr[40..48].copy_from_slice(&(padded_len as u64).to_le_bytes());
+            write_mem(msghdr_addr, &hdr);
+        };
+
+        // 5a. Linux writable `memfd` -> `SCM_RIGHTS` -> Wasm `SharedBuffer` (zero-copy!).
+        let name_addr = scratch + 0x400;
+        write_mem(name_addr, b"wl-shm\0");
+        let mfd_rw = dispatch_sys(
+            &mut process,
+            &mut platform,
+            &mut thread,
+            SYS_MEMFD_CREATE,
+            [name_addr, MFD_CLOEXEC | MFD_ALLOW_SEALING, 0, 0, 0, 0],
+        );
+        assert!((mfd_rw as i64) >= 0);
+        write_mem(io_buf, b"frame-from-linux");
+        assert_eq!(
+            dispatch_sys(
+                &mut process,
+                &mut platform,
+                &mut thread,
+                SYS_WRITE,
+                [mfd_rw, io_buf, 16, 0, 0, 0],
+            ),
+            16
+        );
+        build_sendmsg(b"attach-rw", &[mfd_rw as i32]);
+        assert_eq!(
+            dispatch_sys(
+                &mut process,
+                &mut platform,
+                &mut thread,
+                SYS_SENDMSG,
+                [sock_fd, msghdr_addr, 0, 0, 0, 0],
+            ),
+            9
+        );
+        let msg = poll_ready(server.recv_message(64))
+            .expect("recv rw")
+            .expect("msg");
+        assert_eq!(&msg.bytes[..], b"attach-rw");
+        assert_eq!(msg.attachments.len(), 1);
+        let crate::IpcAttachment::SharedBuffer(sb_rw) = &msg.attachments[0];
+        assert_eq!(
+            sb_rw.rights(),
+            crate::SharedBufferRights::READ | crate::SharedBufferRights::WRITE
+        );
+        assert!(!sb_rw.is_write_sealed());
+        assert_eq!(sb_rw.len(), 16);
+        assert_eq!(sb_rw.read_vec(0, 16).unwrap(), b"frame-from-linux");
+
+        // Wasm mutation is immediately visible to Linux `pread64` on `mfd_rw`.
+        sb_rw.write_at(0, b"frame-from-wasm!").unwrap();
+        assert_eq!(
+            dispatch_sys(
+                &mut process,
+                &mut platform,
+                &mut thread,
+                SYS_PREAD64,
+                [mfd_rw, io_buf, 16, 0, 0, 0],
+            ),
+            16
+        );
+        assert_eq!(read_mem(io_buf, 16), b"frame-from-wasm!");
+
+        // 5b. Linux `F_SEAL_WRITE` memfd attenuates to READ-only write-sealed SharedBuffer.
+        write_mem(name_addr, b"sealed-shm\0");
+        let mfd_sealed = dispatch_sys(
+            &mut process,
+            &mut platform,
+            &mut thread,
+            SYS_MEMFD_CREATE,
+            [name_addr, MFD_CLOEXEC | MFD_ALLOW_SEALING, 0, 0, 0, 0],
+        );
+        assert!((mfd_sealed as i64) >= 0);
+        write_mem(io_buf, b"sealed-payload!!");
+        assert_eq!(
+            dispatch_sys(
+                &mut process,
+                &mut platform,
+                &mut thread,
+                SYS_WRITE,
+                [mfd_sealed, io_buf, 16, 0, 0, 0],
+            ),
+            16
+        );
+        assert_eq!(
+            dispatch_sys(
+                &mut process,
+                &mut platform,
+                &mut thread,
+                SYS_FCNTL,
+                [mfd_sealed, F_ADD_SEALS, u64::from(F_SEAL_WRITE), 0, 0, 0],
+            ),
+            0
+        );
+        build_sendmsg(b"attach-sealed", &[mfd_sealed as i32]);
+        assert_eq!(
+            dispatch_sys(
+                &mut process,
+                &mut platform,
+                &mut thread,
+                SYS_SENDMSG,
+                [sock_fd, msghdr_addr, 0, 0, 0, 0],
+            ),
+            13
+        );
+        let msg = poll_ready(server.recv_message(64))
+            .expect("recv sealed")
+            .expect("msg");
+        assert_eq!(&msg.bytes[..], b"attach-sealed");
+        let crate::IpcAttachment::SharedBuffer(sb_sealed) = &msg.attachments[0];
+        assert_eq!(sb_sealed.rights(), crate::SharedBufferRights::READ);
+        assert!(sb_sealed.is_write_sealed());
+        assert_eq!(sb_sealed.read_vec(0, 16).unwrap(), b"sealed-payload!!");
+        assert_eq!(
+            sb_sealed.write_at(0, b"nope").unwrap_err(),
+            crate::SharedBufferError::WriteSealed
+        );
+
+        // 5c. Linux `O_RDONLY` reopened `/proc/self/fd/N` memfd attenuates to READ-only.
+        {
+            let mut rec = crate::ProcProcessRecord::minimal(
+                pid.get(),
+                0,
+                String::from("client"),
+                String::from("/bin/client"),
+            );
+            rec.fds = snapshot_process_fds(&shared.descriptors_handle.lock());
+            container.proc_registry().register_process(rec);
+        }
+        let proc_fd_path = alloc::format!("/proc/self/fd/{mfd_rw}\0");
+        write_mem(name_addr, proc_fd_path.as_bytes());
+        let mfd_ro = dispatch_sys(
+            &mut process,
+            &mut platform,
+            &mut thread,
+            SYS_OPENAT,
+            [AT_FDCWD, name_addr, O_RDONLY | O_CLOEXEC, 0, 0, 0],
+        );
+        assert!((mfd_ro as i64) >= 0);
+        build_sendmsg(b"attach-ro", &[mfd_ro as i32]);
+        assert_eq!(
+            dispatch_sys(
+                &mut process,
+                &mut platform,
+                &mut thread,
+                SYS_SENDMSG,
+                [sock_fd, msghdr_addr, 0, 0, 0, 0],
+            ),
+            9
+        );
+        let msg = poll_ready(server.recv_message(64))
+            .expect("recv ro")
+            .expect("msg");
+        assert_eq!(&msg.bytes[..], b"attach-ro");
+        let crate::IpcAttachment::SharedBuffer(sb_ro) = &msg.attachments[0];
+        assert_eq!(sb_ro.rights(), crate::SharedBufferRights::READ);
+        assert!(!sb_ro.is_write_sealed());
+        assert_eq!(sb_ro.read_vec(0, 16).unwrap(), b"frame-from-wasm!");
+        assert_eq!(
+            sb_ro.write_at(0, b"nope").unwrap_err(),
+            crate::SharedBufferError::PermissionDenied {
+                required: crate::SharedBufferRights::WRITE,
+            }
+        );
+
+        // 5d. Non-memfd fd (pipe) is rejected atomically with EOPNOTSUPP and no bytes leaked.
+        let pipe_fds_addr = scratch + 0x500;
+        assert_eq!(
+            dispatch_sys(
+                &mut process,
+                &mut platform,
+                &mut thread,
+                SYS_PIPE2,
+                [pipe_fds_addr, O_CLOEXEC, 0, 0, 0, 0],
+            ),
+            0
+        );
+        let pipe_raw = read_mem(pipe_fds_addr, 8);
+        let pipe_rfd = i32::from_le_bytes(pipe_raw[0..4].try_into().unwrap());
+        let pipe_wfd = i32::from_le_bytes(pipe_raw[4..8].try_into().unwrap());
+        build_sendmsg(b"must-not-arrive", &[pipe_rfd]);
+        assert_eq!(
+            dispatch_sys(
+                &mut process,
+                &mut platform,
+                &mut thread,
+                SYS_SENDMSG,
+                [sock_fd, msghdr_addr, 0, 0, 0, 0],
+            ),
+            neg(95), // EOPNOTSUPP
+        );
+        assert!(!server.readiness().readable);
+        assert_eq!(
+            dispatch_sys(
+                &mut process,
+                &mut platform,
+                &mut thread,
+                SYS_CLOSE,
+                [pipe_rfd as u64, 0, 0, 0, 0, 0],
+            ),
+            0
+        );
+        assert_eq!(
+            dispatch_sys(
+                &mut process,
+                &mut platform,
+                &mut thread,
+                SYS_CLOSE,
+                [pipe_wfd as u64, 0, 0, 0, 0, 0],
+            ),
+            0
+        );
+
+        // Helper for Linux `recvmsg` reading bytes + `SCM_RIGHTS` fds + `msg_flags`.
+        let recv_with_cmsg = |proc: &mut Process<
+            LinuxResources<crate::test_support::TestNetworkService, crate::NoVsock>,
+        >,
+                              plat: &mut LinuxThreadPlatform<
+            NativeTestCpu,
+            crate::test_support::TestNetworkService,
+            crate::test_support::UnsupportedStorage,
+            crate::NoVsock,
+            NativeSpace<DummyTables>,
+        >,
+                              thr: &mut DummyThread,
+                              flags: u64|
+         -> (Vec<u8>, Vec<i32>, u32) {
+            let mut iov = [0u8; 16];
+            iov[0..8].copy_from_slice(&data_addr.to_le_bytes());
+            iov[8..16].copy_from_slice(&64u64.to_le_bytes());
+            write_mem(iov_addr, &iov);
+            write_mem(cmsg_addr, &[0u8; 64]);
+
+            let mut hdr = [0u8; 56];
+            hdr[16..24].copy_from_slice(&iov_addr.to_le_bytes());
+            hdr[24..32].copy_from_slice(&1u64.to_le_bytes());
+            hdr[32..40].copy_from_slice(&cmsg_addr.to_le_bytes());
+            hdr[40..48].copy_from_slice(&64u64.to_le_bytes());
+            write_mem(msghdr_addr, &hdr);
+
+            let n = dispatch_sys(
+                proc,
+                plat,
+                thr,
+                SYS_RECVMSG,
+                [sock_fd, msghdr_addr, flags, 0, 0, 0],
+            );
+            assert!((n as i64) >= 0, "recvmsg failed: {}", n as i64);
+            let out_hdr = read_mem(msghdr_addr, 56);
+            let controllen = u64::from_le_bytes(out_hdr[40..48].try_into().unwrap()) as usize;
+            let msg_flags = u32::from_le_bytes(out_hdr[48..52].try_into().unwrap());
+            let mut fds = Vec::new();
+            if controllen >= 16 {
+                let cmsg = read_mem(cmsg_addr, controllen);
+                let cmsg_len = u64::from_le_bytes(cmsg[0..8].try_into().unwrap()) as usize;
+                let level = i32::from_le_bytes(cmsg[8..12].try_into().unwrap());
+                let kind = i32::from_le_bytes(cmsg[12..16].try_into().unwrap());
+                assert_eq!(level, SOL_SOCKET as i32);
+                assert_eq!(kind, SCM_RIGHTS);
+                for &chunk in cmsg[16..cmsg_len].as_chunks::<4>().0 {
+                    fds.push(i32::from_le_bytes(chunk));
+                }
+            }
+            (read_mem(data_addr, n as usize), fds, msg_flags)
+        };
+
+        // 6a. Wasm attenuated READ-only SharedBuffer (e.g. XKB keymap) -> Linux
+        //     `recvmsg(MSG_CMSG_CLOEXEC)` delivers sealed read-only memfd.
+        let keymap = crate::SharedBuffer::new(PhysFrame::SIZE as u64).unwrap();
+        keymap.write_at(0, b"xkb_keymap { ... }").unwrap();
+        let keymap_ro = keymap.attenuate(crate::SharedBufferRights::READ);
+        poll_ready(server.send_message(
+            b"keymap",
+            alloc::vec![crate::IpcAttachment::SharedBuffer(keymap_ro)],
+        ))
+        .expect("Wasm send keymap");
+
+        let (bytes, fds, msg_flags) =
+            recv_with_cmsg(&mut process, &mut platform, &mut thread, MSG_CMSG_CLOEXEC);
+        assert_eq!(bytes, b"keymap");
+        assert_eq!(msg_flags & MSG_CTRUNC, 0);
+        assert_eq!(fds.len(), 1);
+        let km_fd = fds[0] as u64;
+
+        // FD_CLOEXEC honored via MSG_CMSG_CLOEXEC.
+        assert_eq!(
+            dispatch_sys(
+                &mut process,
+                &mut platform,
+                &mut thread,
+                SYS_FCNTL,
+                [km_fd, F_GETFD, 0, 0, 0, 0],
+            ),
+            FD_CLOEXEC
+        );
+        // Seals enforce immutability on the Linux side.
+        let seals = dispatch_sys(
+            &mut process,
+            &mut platform,
+            &mut thread,
+            SYS_FCNTL,
+            [km_fd, F_GET_SEALS, 0, 0, 0, 0],
+        ) as u32;
+        let expected_ro_seals =
+            F_SEAL_WRITE | F_SEAL_FUTURE_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL;
+        assert_eq!(seals & expected_ro_seals, expected_ro_seals);
+
+        // Content readable via pread64; write() refused with EBADF;
+        // mmap(PROT_READ|PROT_WRITE, MAP_SHARED) refused with EACCES;
+        // mmap(PROT_READ, MAP_SHARED) succeeds and sees exact bytes.
+        assert_eq!(
+            dispatch_sys(
+                &mut process,
+                &mut platform,
+                &mut thread,
+                SYS_PREAD64,
+                [km_fd, io_buf, 18, 0, 0, 0],
+            ),
+            18
+        );
+        assert_eq!(read_mem(io_buf, 18), b"xkb_keymap { ... }");
+        write_mem(io_buf, b"hack");
+        assert_eq!(
+            dispatch_sys(
+                &mut process,
+                &mut platform,
+                &mut thread,
+                SYS_WRITE,
+                [km_fd, io_buf, 4, 0, 0, 0],
+            ),
+            neg(9), // EBADF
+        );
+        assert_eq!(
+            dispatch_sys(
+                &mut process,
+                &mut platform,
+                &mut thread,
+                SYS_MMAP,
+                [
+                    0,
+                    PhysFrame::SIZE as u64,
+                    PROT_READ | PROT_WRITE,
+                    MAP_SHARED,
+                    km_fd,
+                    0
+                ],
+            ),
+            neg(13), // EACCES
+        );
+        let mapped_ro = dispatch_sys(
+            &mut process,
+            &mut platform,
+            &mut thread,
+            SYS_MMAP,
+            [0, PhysFrame::SIZE as u64, PROT_READ, MAP_SHARED, km_fd, 0],
+        );
+        assert!(
+            (mapped_ro as i64) > 0,
+            "RO mmap failed: {}",
+            mapped_ro as i64
+        );
+        let mut mapped_bytes = [0u8; 18];
+        poll_ready(shared.linux_memory(None).read(mapped_ro, &mut mapped_bytes))
+            .expect("demand-fault RO memfd mapping");
+        assert_eq!(&mapped_bytes, b"xkb_keymap { ... }");
+
+        // 6b. Wasm writable SharedBuffer -> Linux `recvmsg(0)` without CLOEXEC,
+        //     and Linux write reflects immediately in Wasm `read_vec`.
+        let rw_buf = crate::SharedBuffer::new(PhysFrame::SIZE as u64).unwrap();
+        rw_buf.write_at(0, b"from-server").unwrap();
+        poll_ready(server.send_message(
+            b"rw-buf",
+            alloc::vec![crate::IpcAttachment::SharedBuffer(rw_buf.clone())],
+        ))
+        .expect("Wasm send rw_buf");
+        let (bytes, fds, msg_flags) = recv_with_cmsg(&mut process, &mut platform, &mut thread, 0);
+        assert_eq!(bytes, b"rw-buf");
+        assert_eq!(msg_flags & MSG_CTRUNC, 0);
+        assert_eq!(fds.len(), 1);
+        let rw_fd = fds[0] as u64;
+        assert_eq!(
+            dispatch_sys(
+                &mut process,
+                &mut platform,
+                &mut thread,
+                SYS_FCNTL,
+                [rw_fd, F_GETFD, 0, 0, 0, 0],
+            ),
+            0
+        );
+        write_mem(io_buf, b"linux-wrote");
+        assert_eq!(
+            dispatch_sys(
+                &mut process,
+                &mut platform,
+                &mut thread,
+                SYS_WRITE,
+                [rw_fd, io_buf, 11, 0, 0, 0],
+            ),
+            11
+        );
+        assert_eq!(rw_buf.read_vec(0, 11).unwrap(), b"linux-wrote");
+
+        // 6c. RLIMIT_NOFILE exhaustion yields MSG_CTRUNC and leaks zero fds.
+        let open_count = process
+            .descriptors_handle()
+            .lock()
+            .entries
+            .iter()
+            .filter(|e| e.is_some())
+            .count() as u64;
+        let rlim_addr = scratch + 0x600;
+        let mut rlim = [0u8; 16];
+        rlim[0..8].copy_from_slice(&open_count.to_le_bytes());
+        rlim[8..16].copy_from_slice(&1024u64.to_le_bytes());
+        write_mem(rlim_addr, &rlim);
+        assert_eq!(
+            dispatch_sys(
+                &mut process,
+                &mut platform,
+                &mut thread,
+                SYS_PRLIMIT64,
+                [0, RLIMIT_NOFILE, rlim_addr, 0, 0, 0],
+            ),
+            0
+        );
+        poll_ready(server.send_message(
+            b"trunc!",
+            alloc::vec![crate::IpcAttachment::SharedBuffer(
+                keymap.attenuate(crate::SharedBufferRights::READ)
+            )],
+        ))
+        .expect("Wasm send under RLIMIT_NOFILE");
+        let (bytes, fds, msg_flags) =
+            recv_with_cmsg(&mut process, &mut platform, &mut thread, MSG_CMSG_CLOEXEC);
+        assert_eq!(bytes, b"trunc!");
+        assert!(fds.is_empty());
+        assert_ne!(msg_flags & MSG_CTRUNC, 0);
+        assert_eq!(
+            process
+                .descriptors_handle()
+                .lock()
+                .entries
+                .iter()
+                .filter(|e| e.is_some())
+                .count() as u64,
+            open_count
+        );
+
+        // Restore RLIMIT_NOFILE so we can open a second socket for teardown tests.
+        let mut big_rlim = [0u8; 16];
+        big_rlim[0..8].copy_from_slice(&1024u64.to_le_bytes());
+        big_rlim[8..16].copy_from_slice(&1024u64.to_le_bytes());
+        write_mem(rlim_addr, &big_rlim);
+        assert_eq!(
+            dispatch_sys(
+                &mut process,
+                &mut platform,
+                &mut thread,
+                SYS_PRLIMIT64,
+                [0, RLIMIT_NOFILE, rlim_addr, 0, 0, 0],
+            ),
+            0
+        );
+
+        // 7a. Dropping Wasm server delivers clean EOF, POLLHUP|POLLRDHUP, and EPIPE.
+        drop(server);
+        assert_eq!(
+            dispatch_sys(
+                &mut process,
+                &mut platform,
+                &mut thread,
+                SYS_READ,
+                [sock_fd, io_buf, 16, 0, 0, 0],
+            ),
+            0
+        );
+        write_pollfd(sock_fd as i32, POLLIN | POLLRDHUP);
+        assert_eq!(
+            dispatch_sys(
+                &mut process,
+                &mut platform,
+                &mut thread,
+                SYS_POLL,
+                [pollfd_addr, 1, 0, 0, 0, 0],
+            ),
+            1
+        );
+        let revents = i16::from_le_bytes(read_mem(pollfd_addr + 6, 2).try_into().unwrap());
+        assert_ne!(revents & POLLHUP, 0);
+        assert_ne!(revents & POLLRDHUP, 0);
+        write_mem(io_buf, b"after-eof");
+        assert_eq!(
+            dispatch_sys(
+                &mut process,
+                &mut platform,
+                &mut thread,
+                SYS_WRITE,
+                [sock_fd, io_buf, 9, 0, 0, 0],
+            ),
+            neg(32), // EPIPE
+        );
+
+        // 7b. Closing the Linux socket delivers clean EOF to Wasm and removes
+        //     the entry from the container's UnixBridgeTable.
+        let sock2 = dispatch_sys(
+            &mut process,
+            &mut platform,
+            &mut thread,
+            SYS_SOCKET,
+            [AF_UNIX, SOCK_STREAM, 0, 0, 0, 0],
+        );
+        let ok_len = write_sockaddr_un(sa_addr, b"/run/wayland-0");
+        assert_eq!(
+            dispatch_sys(
+                &mut process,
+                &mut platform,
+                &mut thread,
+                SYS_CONNECT,
+                [sock2, sa_addr, ok_len, 0, 0, 0],
+            ),
+            0
+        );
+        let server2 = poll_ready(listener.accept())
+            .expect("second accept")
+            .expect("listener stays open");
+        assert_eq!(
+            dispatch_sys(
+                &mut process,
+                &mut platform,
+                &mut thread,
+                SYS_CLOSE,
+                [sock2, 0, 0, 0, 0, 0],
+            ),
+            0
+        );
+        assert!(poll_ready(server2.recv_message(64)).unwrap().is_none());
+        assert_eq!(
+            poll_ready(server2.send_message(b"gone", Vec::new())),
+            Err(crate::IpcError::Closed)
+        );
+        assert_eq!(
+            dispatch_sys(
+                &mut process,
+                &mut platform,
+                &mut thread,
+                SYS_CLOSE,
+                [sock_fd, 0, 0, 0, 0, 0],
+            ),
+            0
+        );
+        assert!(container.unix_bridges().is_empty());
+        drop(executor);
     }
 }

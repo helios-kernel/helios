@@ -345,6 +345,7 @@ impl System for NoOutput {
 impl helios_linux::syscall::Filesystem<NoBacking> for NoOutput {}
 impl helios_linux::syscall::Tty for NoOutput {}
 impl helios_linux::syscall::Drm<NoBacking> for NoOutput {}
+impl helios_linux::syscall::UnixBridge<NoBacking> for NoOutput {}
 
 struct Linux {
     process: Process<NoBacking>,
