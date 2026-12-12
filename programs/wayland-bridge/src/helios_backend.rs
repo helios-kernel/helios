@@ -216,13 +216,24 @@ pub async fn serve_endpoint(endpoint: Endpoint, backend: HeliosDisplayBackend) {
         loop {
             match reader_ep.recv_message(IPC_READ_CHUNK).await {
                 Ok(Some(msg)) => {
-                    let attachments = msg
-                        .attachments
-                        .into_iter()
-                        .map(|att| match att {
-                            Attachment::SharedBuffer(buf) => HeliosSharedBuffer::new(buf),
-                        })
-                        .collect();
+                    let mut attachments = Vec::with_capacity(msg.attachments.len());
+                    for att in msg.attachments {
+                        match att {
+                            Attachment::SharedBuffer(buf) => {
+                                attachments.push(HeliosSharedBuffer::new(buf));
+                            }
+                            Attachment::GpuBuffer(_)
+                            | Attachment::GpuImage(_)
+                            | Attachment::Timeline(_)
+                            | Attachment::SignalSource(_) => {
+                                eprintln!(
+                                    "wayland-bridge: unsupported non-shm IPC attachment on wl_shm-only client; closing connection"
+                                );
+                                let _ = reader_tx.send(ClientEvent::Closed).await;
+                                return;
+                            }
+                        }
+                    }
                     if reader_tx
                         .send(ClientEvent::Wire {
                             bytes: msg.bytes,
