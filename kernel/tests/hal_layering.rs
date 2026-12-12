@@ -69,7 +69,9 @@ const PACKAGE_LAYERS: &[(&str, Layer)] = &[
     ("helios-acpi", Layer::DeviceAndProtocolLibraries),
     ("helios-firmware", Layer::DeviceAndProtocolLibraries),
     ("helios-btrfs", Layer::DeviceAndProtocolLibraries),
+    ("helios-chunked-slab", Layer::DeviceAndProtocolLibraries),
     ("helios-sync", Layer::DeviceAndProtocolLibraries),
+    ("helios-paged-bytes", Layer::DeviceAndProtocolLibraries),
     // Compatibility layers
     ("helios-unix", Layer::CompatibilityLayers),
     ("helios-linux", Layer::CompatibilityLayers),
@@ -312,10 +314,12 @@ fn workspace_dependencies_respect_layering() {
                 Layer::DeviceAndProtocolLibraries => {
                     let allowed = dep_layer == Layer::HardwareContracts
                         || (package.name == "helios-virtio"
-                            && dependency.name == "helios-netstack");
+                            && dependency.name == "helios-netstack")
+                        || (package.name == "helios-netstack"
+                            && dependency.name == "helios-chunked-slab");
                     if !allowed {
                         violations.push(format!(
-                            "device/protocol library may depend only on hal/ (and virtio/ on netstack/): {} -> {} ({})",
+                            "device/protocol library may depend only on hal/ (plus virtio/ on netstack/ and netstack/ on chunked-slab/): {} -> {} ({})",
                             package.name,
                             dependency.name,
                             dep_layer.label()

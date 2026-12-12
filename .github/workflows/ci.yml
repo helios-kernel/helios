@@ -106,9 +106,11 @@ jobs:
               - '!kernel/**'
               - '!virtio/**'
               - '!netstack/**'
+              - '!chunked-slab/**'
               - '!linux/**'
               - '!unix/**'
               - '!sync/**'
+              - '!paged-bytes/**'
               - '!btrfs/**'
               - '!venus/**'
               - '!hosted/**'
@@ -153,8 +155,10 @@ jobs:
             kernel:
               - '!**/*.md'
               - 'kernel/**'
+              - 'paged-bytes/**'
               - 'virtio/**'
               - 'netstack/**'
+              - 'chunked-slab/**'
             # The Linux process host and the libraries beneath it.
             unix:
               - '!**/*.md'
@@ -166,6 +170,15 @@ jobs:
               - '!**/*.md'
               - 'sync/**'
               - 'hal/src/critical_section.rs'
+            # `helios-paged-bytes` and the page-size contract it rests on.
+            paged_bytes:
+              - '!**/*.md'
+              - 'paged-bytes/**'
+              - 'hal/src/pmm.rs'
+            # `helios-chunked-slab`: Miri-checked fixed-capacity slab storage.
+            chunked_slab:
+              - '!**/*.md'
+              - 'chunked-slab/**'
             # The Btrfs library the kernel mounts; `btrfs` below is the
             # surface of its own test lanes.
             btrfs_src:
