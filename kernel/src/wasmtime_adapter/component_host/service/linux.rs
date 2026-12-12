@@ -71,12 +71,27 @@ pub(super) fn is_linux_elf(bytes: &[u8]) -> bool {
     bytes.starts_with(ELF_MAGIC)
 }
 
+/// Backing source for a validated Linux ELF image or `PT_INTERP` dynamic
+/// linker.
+enum ElfSource {
+    /// Raw in-memory ELF bytes (used for tests and fallback byte launches).
+    Memory(Bytes),
+    /// Demand-paged ELF file backed by a validated container file handle and
+    /// bounded header metadata; `PT_LOAD` pages fault lazily through
+    /// [`crate::FilePageCache`] without copying the binary into heap memory.
+    File {
+        headers: elf::ParsedImage,
+        file: FsDescriptor,
+        file_size: u64,
+    },
+}
+
 /// A validated Linux executable (`ET_EXEC` or `ET_DYN`), optionally paired
 /// with its resolved `PT_INTERP` dynamic linker image, ready to map into a new
 /// process.
 pub(super) struct LinuxExecutable {
-    image: Bytes,
-    interpreter: Option<Bytes>,
+    image: ElfSource,
+    interpreter: Option<ElfSource>,
     path: Option<String>,
     abi: Abi,
     secure: bool,
@@ -107,7 +122,7 @@ impl LinuxExecutable {
         })?;
         Image::parse(&image, abi, user_end(native)).map_err(image_error)?;
         Ok(Self {
-            image,
+            image: ElfSource::Memory(image),
             interpreter: None,
             path: None,
             abi,
@@ -128,14 +143,11 @@ impl LinuxExecutable {
     ) -> Result<Self, ProgramExecError> {
         let mut loaded = Self::load(cpu, image)?;
         loaded.path = exec_path;
-        let native = cpu.native().map_err(native_unavailable)?;
-        let limit = user_end(native);
-        let interp_path = {
-            let parsed = Image::parse(&loaded.image, loaded.abi, limit).map_err(image_error)?;
-            parsed.interpreter().map(str::to_owned)
-        };
+        let interp_path = loaded.interpreter_path(cpu)?;
         if let Some(interp_path) = interp_path {
-            let interp_bytes = read_interpreter_in_container(
+            let native = cpu.native().map_err(native_unavailable)?;
+            let limit = user_end(native);
+            let (interp_file, interp_size, interp_head) = open_interpreter_in_container(
                 container.filesystem(),
                 base_dir,
                 &interp_path,
@@ -143,89 +155,183 @@ impl LinuxExecutable {
             )
             .await
             .map_err(map_fs_op_error_to_program)?;
-            if !is_linux_elf(&interp_bytes) {
-                return Err(ProgramExecError {
-                    kind: ProgramExecErrorKind::InvalidBinary,
-                    detail: ProgramExecErrorDetail::LinuxImageInvalid(
-                        crate::LinuxImageRefusal::Malformed,
-                    ),
-                });
-            }
-            Image::parse_interpreter(&interp_bytes, loaded.abi, limit).map_err(image_error)?;
-            loaded.interpreter = Some(interp_bytes);
+            let interp_headers = parse_elf_file_headers(
+                container.filesystem(),
+                &interp_file,
+                interp_size,
+                &interp_head,
+                loaded.abi,
+                limit,
+                true,
+            )
+            .await?;
+            loaded.interpreter = Some(ElfSource::File {
+                headers: interp_headers,
+                file: interp_file,
+                file_size: interp_size,
+            });
         }
         Ok(loaded)
     }
 
-    /// Validates `image` with an already-loaded optional interpreter image
-    /// (used by `prepare_exec_in_container` so filesystem errors preserve
-    /// exact Linux `execve` errnos).
-    fn load_with_interpreter<CpuImpl: Cpu>(
+    /// Validates a file-backed ELF image using bounded header reads (without
+    /// copying the entire binary into heap memory) and, when it declares
+    /// `PT_INTERP`, opens and validates the interpreter the same way strictly
+    /// inside `container`'s filesystem under `READ | EXECUTE` authority.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "validates an opened container executable with CPU, container, base_dir, file descriptor, size, initial header bytes, path, and credentials"
+    )]
+    pub(super) async fn load_file_in_container<CpuImpl: Cpu, StorageImpl: crate::Storage>(
         cpu: &CpuImpl,
-        image: Bytes,
-        interpreter: Option<Bytes>,
+        container: &crate::LinuxContainer<StorageImpl>,
+        base_dir: &str,
+        file: FsDescriptor,
+        file_size: u64,
+        head: Bytes,
         exec_path: Option<String>,
+        creds: &syscall::Credentials,
     ) -> Result<Self, ProgramExecError> {
-        let mut loaded = Self::load(cpu, image)?;
-        loaded.path = exec_path;
-        if let Some(interp_bytes) = interpreter {
-            let native = cpu.native().map_err(native_unavailable)?;
-            if !is_linux_elf(&interp_bytes) {
-                return Err(ProgramExecError {
-                    kind: ProgramExecErrorKind::InvalidBinary,
-                    detail: ProgramExecErrorDetail::LinuxImageInvalid(
-                        crate::LinuxImageRefusal::Malformed,
-                    ),
-                });
-            }
-            Image::parse_interpreter(&interp_bytes, loaded.abi, user_end(native))
-                .map_err(image_error)?;
-            loaded.interpreter = Some(interp_bytes);
-        }
-        Ok(loaded)
+        let native = cpu.native().map_err(native_unavailable)?;
+        let abi = Abi::for_instruction_set(native.instruction_set()).ok_or(ProgramExecError {
+            kind: ProgramExecErrorKind::Unavailable,
+            detail: ProgramExecErrorDetail::LinuxAbiUnsupported,
+        })?;
+        let limit = user_end(native);
+        let headers = parse_elf_file_headers(
+            container.filesystem(),
+            &file,
+            file_size,
+            &head,
+            abi,
+            limit,
+            false,
+        )
+        .await?;
+        let interpreter = if let Some(interp_path) = headers.interpreter() {
+            let (interp_file, interp_size, interp_head) =
+                open_interpreter_in_container(container.filesystem(), base_dir, interp_path, creds)
+                    .await
+                    .map_err(map_fs_op_error_to_program)?;
+            let interp_headers = parse_elf_file_headers(
+                container.filesystem(),
+                &interp_file,
+                interp_size,
+                &interp_head,
+                abi,
+                limit,
+                true,
+            )
+            .await?;
+            Some(ElfSource::File {
+                headers: interp_headers,
+                file: interp_file,
+                file_size: interp_size,
+            })
+        } else {
+            None
+        };
+        Ok(Self {
+            image: ElfSource::File {
+                headers,
+                file,
+                file_size,
+            },
+            interpreter,
+            path: exec_path,
+            abi,
+            secure: false,
+        })
     }
 
     fn interpreter_path<CpuImpl: Cpu>(
         &self,
         cpu: &CpuImpl,
     ) -> Result<Option<String>, ProgramExecError> {
-        let native = cpu.native().map_err(native_unavailable)?;
-        let parsed = Image::parse(&self.image, self.abi, user_end(native)).map_err(image_error)?;
-        Ok(parsed.interpreter().map(str::to_owned))
+        match &self.image {
+            ElfSource::Memory(bytes) => {
+                let native = cpu.native().map_err(native_unavailable)?;
+                let parsed =
+                    Image::parse(bytes, self.abi, user_end(native)).map_err(image_error)?;
+                Ok(parsed.interpreter().map(str::to_owned))
+            }
+            ElfSource::File { headers, .. } => Ok(headers.interpreter().map(str::to_owned)),
+        }
     }
 }
 
-/// Resolves and reads an ELF `PT_INTERP` dynamic linker strictly inside
+/// Validates an opened ELF64 file from only its bounded header (64 bytes),
+/// program-header table (`<= 64 KiB`), and optional `PT_INTERP` path
+/// (`<= 4 KiB`), never reading the rest of the executable into heap memory.
+async fn parse_elf_file_headers<StorageImpl: crate::Storage>(
+    container_fs: &crate::ContainerFilesystem<StorageImpl>,
+    file: &FsDescriptor,
+    file_size: u64,
+    head: &[u8],
+    abi: Abi,
+    user_end: u64,
+    as_interpreter: bool,
+) -> Result<elf::ParsedImage, ProgramExecError> {
+    if !is_linux_elf(head) {
+        return Err(ProgramExecError {
+            kind: ProgramExecErrorKind::InvalidBinary,
+            detail: ProgramExecErrorDetail::LinuxImageInvalid(crate::LinuxImageRefusal::Malformed),
+        });
+    }
+    let header_info = elf::HeaderInfo::parse(head, file_size, abi).map_err(image_error)?;
+    let phdr_end = header_info
+        .phoff
+        .saturating_add(header_info.phdr_bytes_len as u64);
+    let phdr_owned: Bytes;
+    let phdr_slice: &[u8] = if phdr_end <= head.len() as u64 {
+        &head[header_info.phoff as usize..phdr_end as usize]
+    } else {
+        phdr_owned = container_fs
+            .read_descriptor_at(file, header_info.phoff, header_info.phdr_bytes_len)
+            .await
+            .map_err(map_fs_op_error_to_program)?;
+        &phdr_owned
+    };
+    let (mut parsed, interp_range) =
+        elf::ParsedImage::parse_headers(header_info, phdr_slice, file_size, user_end)
+            .map_err(image_error)?;
+    if let Some((interp_off, interp_len)) = interp_range {
+        if as_interpreter {
+            return Err(image_error(elf::Error::InvalidInterpreter));
+        }
+        let interp_end = interp_off.saturating_add(interp_len as u64);
+        let interp_owned: Bytes;
+        let interp_slice: &[u8] = if interp_end <= head.len() as u64 {
+            &head[interp_off as usize..interp_end as usize]
+        } else {
+            interp_owned = container_fs
+                .read_descriptor_at(file, interp_off, interp_len)
+                .await
+                .map_err(map_fs_op_error_to_program)?;
+            &interp_owned
+        };
+        parsed
+            .set_interpreter_bytes(interp_slice)
+            .map_err(image_error)?;
+    }
+    Ok(parsed)
+}
+
+/// Resolves and opens an ELF `PT_INTERP` dynamic linker strictly inside
 /// `container_fs` under `READ | EXECUTE` mount authority and `creds`
 /// (enforcing private-mount `MAY_EXEC` DAC/ACL checks and clamping symlinks
-/// and `..` to the container root).
-async fn read_interpreter_in_container<StorageImpl: crate::Storage>(
+/// and `..` to the container root), returning only its open descriptor, size,
+/// and initial 4 KiB header chunk.
+async fn open_interpreter_in_container<StorageImpl: crate::Storage>(
     container_fs: &crate::ContainerFilesystem<StorageImpl>,
     base_dir: &str,
     interp_path: &str,
     creds: &syscall::Credentials,
-) -> Result<Bytes, syscall::FsOpError> {
-    let (resolved, trailing_slash) = container_fs
-        .walk_path_for(base_dir, interp_path, true, creds)
+) -> Result<(FsDescriptor, u64, Bytes), syscall::FsOpError> {
+    let (_, descriptor, file_size, head) = container_fs
+        .open_executable_at(base_dir, interp_path, creds)
         .await?;
-    let meta = resolved.fs().stat(resolved.fs_path()).await?;
-    if meta.kind == NodeKind::Symlink {
-        return Err(FsError::Loop.into());
-    }
-    if meta.kind == NodeKind::Directory {
-        return Err(FsError::NotPermitted.into());
-    }
-    if trailing_slash {
-        return Err(FsError::NotDirectory.into());
-    }
-    if meta.kind != NodeKind::File {
-        return Err(FsError::NotPermitted.into());
-    }
-    let contents = resolved.check_exec_and_read(creds).await?;
-    Ok(match contents {
-        FileContents::Boot(boot) => Bytes::copy_from_slice(boot.as_slice()),
-        FileContents::Written(written) => written,
-    })
+    Ok((descriptor, file_size, head))
 }
 
 pub(super) fn map_fs_op_error_to_program(error: syscall::FsOpError) -> ProgramExecError {
@@ -658,8 +764,103 @@ impl SharedMemoryTable {
     }
 }
 
+/// Outcome of resolving a demand-backing fault on an uncommitted `PrivateFile`
+/// or `Shared` page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BackingFaultError {
+    /// Page lies beyond file EOF or backing I/O failed -> `SIGBUS` / `EFAULT`.
+    Bus,
+    /// Page is not mapped with a backing VMA or was unmapped concurrently -> `SIGSEGV` / `EFAULT`.
+    NotMapped,
+    /// User memory pool exhausted while allocating a frame.
+    OutOfMemory,
+}
+
+/// Static-dispatch backing fault resolver used by [`LinuxMemory`] when a kernel
+/// syscall (`read`, `write`, `populate`, `atomic_*`) touches an uncommitted
+/// demand-paged file or shared page.
+trait BackingFaultResolver: Send + Sync {
+    fn handles_backing(&self) -> bool;
+
+    fn resolve_page<'a>(
+        &'a self,
+        page_va: VirtAddr,
+        for_write: bool,
+    ) -> impl core::future::Future<Output = Result<(), BackingFaultError>> + Send + 'a;
+}
+
+/// Zero-sized fallback resolver for lightweight unit tests that construct
+/// [`LinuxMemory`] without a container filesystem.
+struct NoBackingResolver;
+
+impl BackingFaultResolver for NoBackingResolver {
+    fn handles_backing(&self) -> bool {
+        false
+    }
+
+    async fn resolve_page(
+        &self,
+        _page_va: VirtAddr,
+        _for_write: bool,
+    ) -> Result<(), BackingFaultError> {
+        Err(BackingFaultError::NotMapped)
+    }
+}
+
+/// Backing fault resolver wired to a live Linux process's [`LinuxShared`]
+/// address space, VMA table, and container filesystem + [`crate::FilePageCache`].
+struct ContainerBacking<'a, CpuImpl, Net, StorageImpl, VsockImpl, Space>
+where
+    CpuImpl: Cpu + Clone,
+    Net: ComponentHostNetwork,
+    StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
+{
+    shared: &'a LinuxShared<CpuImpl, Net, StorageImpl, VsockImpl, Space>,
+}
+
+impl<CpuImpl, Net, StorageImpl, VsockImpl, Space> BackingFaultResolver
+    for ContainerBacking<'_, CpuImpl, Net, StorageImpl, VsockImpl, Space>
+where
+    CpuImpl: Cpu + Clone,
+    Net: ComponentHostNetwork,
+    StorageImpl: crate::Storage,
+    VsockImpl: crate::ComponentVsockService,
+    Space: UserSpace,
+{
+    fn handles_backing(&self) -> bool {
+        true
+    }
+
+    async fn resolve_page(
+        &self,
+        page_va: VirtAddr,
+        for_write: bool,
+    ) -> Result<(), BackingFaultError> {
+        let Some(vma) = self.shared.maps_source.lookup_vma(page_va.raw() as u64) else {
+            return Err(BackingFaultError::NotMapped);
+        };
+        let dns_servers = self
+            .shared
+            .runtime_state
+            .network_service()
+            .map(|service| service.dns_servers())
+            .unwrap_or_default();
+        resolve_backing_page_in_container(
+            &*self.shared.space,
+            &self.shared.shared_mem,
+            &self.shared.container,
+            &dns_servers,
+            vma,
+            page_va,
+            for_write,
+        )
+        .await
+    }
+}
+
 /// A process's address space as the system-call decoder sees it.
-struct LinuxMemory<'a, Space> {
+struct LinuxMemory<'a, Space, Resolver = NoBackingResolver> {
     space: &'a Space,
     /// The platform's user range, whose start is the lowest mappable
     /// address.
@@ -676,9 +877,37 @@ struct LinuxMemory<'a, Space> {
     /// Live swap service handle and registered native space ID for async
     /// fault-in of swapped-out private pages during syscall memory accesses.
     swap: Option<(crate::SwapHandle, u64)>,
+    /// Demand-backing resolver for uncommitted file-backed / shared pages.
+    backing: Resolver,
 }
 
-impl<Space: UserSpace> LinuxMemory<'_, Space> {
+impl<Space: UserSpace, Resolver: BackingFaultResolver> LinuxMemory<'_, Space, Resolver> {
+    async fn fault_in_backing_range(
+        &self,
+        address: u64,
+        length: usize,
+        for_write: bool,
+    ) -> Result<(), BackingFaultError> {
+        if length == 0 {
+            return Ok(());
+        }
+        let start = usize::try_from(address).map_err(|_| BackingFaultError::NotMapped)?;
+        let end = start
+            .checked_add(length)
+            .ok_or(BackingFaultError::NotMapped)?;
+        let first_page = VirtAddr::new(start).page_floor();
+        let span = end
+            .next_multiple_of(PhysFrame::SIZE)
+            .saturating_sub(first_page.raw());
+        let Some(page) = self
+            .space
+            .first_backing_fault_in(VirtRange::new(first_page, span))
+        else {
+            return Ok(());
+        };
+        self.backing.resolve_page(page, for_write).await
+    }
+
     async fn fault_in_range(
         &self,
         address: u64,
@@ -708,6 +937,9 @@ impl<Space: UserSpace> LinuxMemory<'_, Space> {
     /// has its [`crate::SharedPageObject`] frame attached in `self.space`
     /// before a kernel read, write, or atomic operation touches it.
     fn ensure_shared_attached(&self, address: u64, length: usize, allocate: bool) {
+        if self.backing.handles_backing() {
+            return;
+        }
         let Some(shared_mem) = self.shared_mem else {
             return;
         };
@@ -794,7 +1026,9 @@ impl<Space: UserSpace> LinuxMemory<'_, Space> {
     }
 }
 
-impl<Space: UserSpace> UserMemory for LinuxMemory<'_, Space> {
+impl<Space: UserSpace, Resolver: BackingFaultResolver> UserMemory
+    for LinuxMemory<'_, Space, Resolver>
+{
     async fn read(&self, address: u64, output: &mut [u8]) -> Result<(), MemoryFault> {
         self.ensure_shared_attached(address, output.len(), false);
         loop {
@@ -802,6 +1036,10 @@ impl<Space: UserSpace> UserMemory for LinuxMemory<'_, Space> {
                 Ok(()) => return Ok(()),
                 Err(NativeError::Swapped) => self
                     .fault_in_range(address, output.len())
+                    .await
+                    .map_err(|_| MemoryFault)?,
+                Err(NativeError::BackingFault) => self
+                    .fault_in_backing_range(address, output.len(), false)
                     .await
                     .map_err(|_| MemoryFault)?,
                 Err(_) => return Err(MemoryFault),
@@ -819,6 +1057,10 @@ impl<Space: UserSpace> UserMemory for LinuxMemory<'_, Space> {
                 Ok(()) => return Ok(()),
                 Err(NativeError::Swapped) => self
                     .fault_in_range(address, output.len())
+                    .await
+                    .map_err(|_| MemoryFault)?,
+                Err(NativeError::BackingFault) => self
+                    .fault_in_backing_range(address, output.len(), false)
                     .await
                     .map_err(|_| MemoryFault)?,
                 Err(_) => return Err(MemoryFault),
@@ -858,6 +1100,10 @@ impl<Space: UserSpace> UserMemory for LinuxMemory<'_, Space> {
                     .fault_in_range(address, bytes.len())
                     .await
                     .map_err(|_| MemoryFault)?,
+                Err(NativeError::BackingFault) => self
+                    .fault_in_backing_range(address, bytes.len(), true)
+                    .await
+                    .map_err(|_| MemoryFault)?,
                 Err(NativeError::NotMapped)
                     if !expanded && self.expand_stack_for(address, bytes.len()) =>
                 {
@@ -877,6 +1123,10 @@ impl<Space: UserSpace> UserMemory for LinuxMemory<'_, Space> {
                     .fault_in_range(address, 4)
                     .await
                     .map_err(|_| MemoryFault)?,
+                Err(NativeError::BackingFault) => self
+                    .fault_in_backing_range(address, 4, false)
+                    .await
+                    .map_err(|_| MemoryFault)?,
                 Err(_) => return Err(MemoryFault),
             }
         }
@@ -886,7 +1136,7 @@ impl<Space: UserSpace> UserMemory for LinuxMemory<'_, Space> {
         self.ensure_shared_attached(address, 4, false);
         match self.space.atomic_load_u32(VirtAddr::new(address as usize)) {
             Ok(value) => Ok(Some(value)),
-            Err(NativeError::Swapped) => Ok(None),
+            Err(NativeError::Swapped | NativeError::BackingFault) => Ok(None),
             Err(_) => Err(MemoryFault),
         }
     }
@@ -901,6 +1151,10 @@ impl<Space: UserSpace> UserMemory for LinuxMemory<'_, Space> {
                 Ok(()) => return Ok(()),
                 Err(NativeError::Swapped) => self
                     .fault_in_range(address, 4)
+                    .await
+                    .map_err(|_| MemoryFault)?,
+                Err(NativeError::BackingFault) => self
+                    .fault_in_backing_range(address, 4, true)
                     .await
                     .map_err(|_| MemoryFault)?,
                 Err(_) => return Err(MemoryFault),
@@ -924,6 +1178,10 @@ impl<Space: UserSpace> UserMemory for LinuxMemory<'_, Space> {
                 Ok(result) => return Ok(result),
                 Err(NativeError::Swapped) => self
                     .fault_in_range(address, 4)
+                    .await
+                    .map_err(|_| MemoryFault)?,
+                Err(NativeError::BackingFault) => self
+                    .fault_in_backing_range(address, 4, true)
                     .await
                     .map_err(|_| MemoryFault)?,
                 Err(_) => return Err(MemoryFault),
@@ -975,7 +1233,9 @@ fn map_error(error: NativeError) -> MapError {
     }
 }
 
-impl<Space: UserSpace> VirtualMemory for LinuxMemory<'_, Space> {
+impl<Space: UserSpace, Resolver: BackingFaultResolver> VirtualMemory
+    for LinuxMemory<'_, Space, Resolver>
+{
     fn lowest_address(&self) -> u64 {
         self.user.start.raw() as u64
     }
@@ -1097,8 +1357,18 @@ impl<Space: UserSpace> VirtualMemory for LinuxMemory<'_, Space> {
                             _ => MapError::Address,
                         })?;
                 }
+                Err(NativeError::BackingFault) => {
+                    self.fault_in_backing_range(address, bytes.len(), true)
+                        .await
+                        .map_err(|err| match err {
+                            BackingFaultError::OutOfMemory => MapError::OutOfMemory,
+                            BackingFaultError::Bus | BackingFaultError::NotMapped => {
+                                MapError::Address
+                            }
+                        })?;
+                }
                 Err(NativeError::OutOfMemory) => return Err(MapError::OutOfMemory),
-                Err(NativeError::Address | NativeError::NotMapped | NativeError::BackingFault) => {
+                Err(NativeError::Address | NativeError::NotMapped) => {
                     return Err(MapError::Address);
                 }
                 Err(error @ (NativeError::Overlap | NativeError::Register)) => {
@@ -1106,6 +1376,10 @@ impl<Space: UserSpace> VirtualMemory for LinuxMemory<'_, Space> {
                 }
             }
         }
+    }
+
+    fn supports_demand_file_mapping(&self) -> bool {
+        self.space.supports_demand_backing() && self.backing.handles_backing()
     }
 
     fn create_shared_anonymous(&mut self) -> u64 {
@@ -1351,7 +1625,7 @@ impl<Space: UserSpace> VirtualMemory for LinuxMemory<'_, Space> {
     }
 }
 
-impl<Space: UserSpace> LinuxMemory<'_, Space> {
+impl<Space: UserSpace, Resolver> LinuxMemory<'_, Space, Resolver> {
     fn attach_object_range(
         &self,
         address: u64,
@@ -1478,7 +1752,7 @@ where
     VsockImpl: crate::ComponentVsockService,
 {
     Linux {
-        executable: LinuxExecutable,
+        executable: Box<LinuxExecutable>,
         exe_path: String,
         argv: Vec<String>,
         env: Vec<String>,
@@ -1621,7 +1895,11 @@ where
             .map(|handle| (handle, self.swap_registration.space_id()))
     }
 
-    fn linux_memory(&self, stack_growth: Option<VirtRange>) -> LinuxMemory<'_, Space> {
+    fn linux_memory(
+        &self,
+        stack_growth: Option<VirtRange>,
+    ) -> LinuxMemory<'_, Space, ContainerBacking<'_, CpuImpl, Net, StorageImpl, VsockImpl, Space>>
+    {
         LinuxMemory {
             space: &*self.space,
             user: self.user,
@@ -1629,6 +1907,7 @@ where
             shared_mem: Some(&self.shared_mem),
             shared_files: Some(self.container.shared_files()),
             swap: self.swap_pair(),
+            backing: ContainerBacking { shared: self },
         }
     }
 
@@ -3144,7 +3423,7 @@ where
             .shared
             .container
             .filesystem()
-            .stat_resolved(&file.path)
+            .stat_descriptor(file)
             .await
         {
             Ok(info) => Ok(container_info_to_stat(&info)),
@@ -3235,7 +3514,7 @@ where
             .shared
             .container
             .filesystem()
-            .read_at(&file.path, offset, max_bytes)
+            .read_descriptor_at(file, offset, max_bytes)
             .await
         {
             Ok(bytes) => {
@@ -6219,16 +6498,12 @@ where
         }
         let current_path = resolved.container_path().to_owned();
 
-        let contents = resolved
-            .check_exec_and_read(&current_creds)
+        let (file_desc, file_size, head) = resolved
+            .check_exec_and_open(&current_creds)
             .await
             .map_err(map_fs_op_error_to_exec)?;
 
-        let raw_slice = match &contents {
-            FileContents::Boot(boot) => boot.as_slice(),
-            FileContents::Written(written) => written.as_ref(),
-        };
-        if let Some((interp, opt_arg)) = parse_shebang(raw_slice) {
+        if let Some((interp, opt_arg)) = parse_shebang(&head) {
             if depth == MAX_SHEBANG_DEPTH {
                 return Err(ExecError::Loop);
             }
@@ -6249,64 +6524,95 @@ where
             continue;
         }
 
-        let source = ProgramSource::from_file(contents);
-        match source {
-            ProgramSource::LinuxElf(bytes) => {
-                let parsed_main = LinuxExecutable::load(&shared.cpu, bytes.clone())
+        if is_linux_elf(&head) {
+            let native = shared
+                .cpu
+                .native()
+                .map_err(|reason| map_program_error_to_exec(&native_unavailable(reason)))?;
+            let abi = Abi::for_instruction_set(native.instruction_set())
+                .ok_or(ExecError::InvalidFormat)?;
+            let limit = user_end(native);
+            let main_headers =
+                parse_elf_file_headers(fs, &file_desc, file_size, &head, abi, limit, false)
+                    .await
                     .map_err(|error| map_program_error_to_exec(&error))?;
-                let interp_path = parsed_main
-                    .interpreter_path(&shared.cpu)
-                    .map_err(|error| map_program_error_to_exec(&error))?;
-                let interpreter = if let Some(interp_path) = interp_path {
-                    let interp_base_dir = cwd.lock().clone();
-                    let chroot_interp = apply_chroot_to_exec_path(&root_dir, &interp_path);
-                    Some(
-                        Box::pin(read_interpreter_in_container(
-                            fs,
-                            &interp_base_dir,
-                            &chroot_interp,
-                            &current_creds,
-                        ))
-                        .await
-                        .map_err(map_fs_op_error_to_exec)?,
-                    )
-                } else {
-                    None
-                };
-                let execfn = if spec.path.is_empty() {
-                    current_path.clone()
-                } else {
-                    spec.path.clone()
-                };
-                let executable = LinuxExecutable::load_with_interpreter(
-                    &shared.cpu,
-                    bytes,
-                    interpreter,
-                    Some(execfn),
-                )
-                .map_err(|error| map_program_error_to_exec(&error))?;
-                // Compute post-execve credentials strictly for the final binary
-                // (never an intermediate `#!` script, `fs/binfmt_script.c`),
-                // respecting `NO_SUID`, `PR_SET_NO_NEW_PRIVS`, and the
-                // container's `ProcessAuthority` capability ceiling.
-                let next_creds = resolved
-                    .exec_credentials(&current_creds, shared.container.authority_cap_ceiling())
+            let interpreter = if let Some(interp_path) = main_headers.interpreter() {
+                let interp_base_dir = cwd.lock().clone();
+                let chroot_interp = apply_chroot_to_exec_path(&root_dir, interp_path);
+                let (interp_file, interp_size, interp_head) =
+                    Box::pin(open_interpreter_in_container(
+                        fs,
+                        &interp_base_dir,
+                        &chroot_interp,
+                        &current_creds,
+                    ))
                     .await
                     .map_err(map_fs_op_error_to_exec)?;
-                let secure = syscall::permissions::exec_is_secure(&current_creds, &next_creds);
-                let exe_path = current_path.clone();
-                if argv.is_empty() {
-                    argv.push(current_path);
-                }
-                return Ok(PreparedExec::Linux {
-                    executable,
-                    exe_path,
-                    argv,
-                    env: envp,
-                    credentials: next_creds,
-                    secure,
-                });
+                let interp_headers = parse_elf_file_headers(
+                    fs,
+                    &interp_file,
+                    interp_size,
+                    &interp_head,
+                    abi,
+                    limit,
+                    true,
+                )
+                .await
+                .map_err(|error| map_program_error_to_exec(&error))?;
+                Some(ElfSource::File {
+                    headers: interp_headers,
+                    file: interp_file,
+                    file_size: interp_size,
+                })
+            } else {
+                None
+            };
+            let execfn = if spec.path.is_empty() {
+                current_path.clone()
+            } else {
+                spec.path.clone()
+            };
+            let executable = LinuxExecutable {
+                image: ElfSource::File {
+                    headers: main_headers,
+                    file: file_desc,
+                    file_size,
+                },
+                interpreter,
+                path: Some(execfn),
+                abi,
+                secure: false,
+            };
+            // Compute post-execve credentials strictly for the final binary
+            // (never an intermediate `#!` script, `fs/binfmt_script.c`),
+            // respecting `NO_SUID`, `PR_SET_NO_NEW_PRIVS`, and the
+            // container's `ProcessAuthority` capability ceiling.
+            let next_creds = resolved
+                .exec_credentials(&current_creds, shared.container.authority_cap_ceiling())
+                .await
+                .map_err(map_fs_op_error_to_exec)?;
+            let secure = syscall::permissions::exec_is_secure(&current_creds, &next_creds);
+            let exe_path = current_path.clone();
+            if argv.is_empty() {
+                argv.push(current_path);
             }
+            return Ok(PreparedExec::Linux {
+                executable: Box::new(executable),
+                exe_path,
+                argv,
+                env: envp,
+                credentials: next_creds,
+                secure,
+            });
+        }
+
+        let contents = resolved
+            .check_exec_and_read(&current_creds)
+            .await
+            .map_err(map_fs_op_error_to_exec)?;
+        let source = ProgramSource::from_file(contents);
+        match source {
+            ProgramSource::LinuxElf(_) => return Err(ExecError::InvalidFormat),
             other => {
                 if shared.exec_runtime.wasm.is_none() {
                     return Err(ExecError::InvalidFormat);
@@ -7054,6 +7360,305 @@ where
     }
 }
 
+/// Resolves one demand-paged backing fault (`page_va`) inside `space` using
+/// `container`'s filesystem, [`crate::FilePageCache`], and `shared_mem`.
+///
+/// Shared between hardware page faults (`handle_backing_fault`) and kernel
+/// syscall memory copies (`ContainerBacking::resolve_page`) so both follow the
+/// exact same EOF (`SIGBUS`), clean page-cache sharing, private COW, and
+/// `MAP_SHARED` coherence rules.
+async fn resolve_backing_page_in_container<Space: UserSpace, StorageImpl: crate::Storage>(
+    space: &Space,
+    shared_mem: &spin::Mutex<SharedMemoryTable>,
+    container: &crate::LinuxContainer<StorageImpl>,
+    dns_servers: &[crate::NetworkIpAddress],
+    vma: syscall::VmaBacking<FsDescriptor>,
+    page_va: VirtAddr,
+    for_write: bool,
+) -> Result<(), BackingFaultError> {
+    let page_size = PhysFrame::SIZE as u64;
+    match vma {
+        syscall::VmaBacking::SharedAnon {
+            start,
+            object_id,
+            object_offset,
+        } => {
+            let Some(obj) = shared_mem.lock().get_object(object_id) else {
+                return Err(BackingFaultError::NotMapped);
+            };
+            let page_idx = object_offset.saturating_add(page_va.raw() as u64 - start) / page_size;
+            let frame = obj.get_or_alloc_frame(page_idx).map_err(|err| match err {
+                NativeError::OutOfMemory => BackingFaultError::OutOfMemory,
+                other => panic!("allocating shared anonymous frame at {page_va:?}: {other}"),
+            })?;
+            match space.attach_shared_frame(page_va, frame) {
+                Ok(()) => Ok(()),
+                Err(NativeError::OutOfMemory) => Err(BackingFaultError::OutOfMemory),
+                Err(NativeError::NotMapped) => Err(BackingFaultError::NotMapped),
+                Err(error) => panic!("attaching shared anonymous frame at {page_va:?}: {error}"),
+            }
+        }
+        syscall::VmaBacking::File(vma) => {
+            let page_file_off = vma
+                .file_offset
+                .saturating_add(page_va.raw() as u64 - vma.start);
+            let is_memfd = vma
+                .file
+                .identity
+                .is_some_and(|id| container.memfds().owns_identity(id));
+            let file_size = if is_memfd {
+                let id = vma.file.identity.expect("checked memfd identity");
+                container
+                    .memfds()
+                    .stat(id)
+                    .map(|s| s.size)
+                    .map_err(|_| BackingFaultError::Bus)?
+            } else {
+                match container.filesystem().stat_descriptor(&vma.file).await {
+                    Ok(info) => info.metadata.size,
+                    Err(syscall::FsOpError::Fs(FsError::NoEntry)) => container
+                        .synthetic_etc_file(&vma.file.path, dns_servers)
+                        .map(|bytes| bytes.len() as u64)
+                        .ok_or(BackingFaultError::Bus)?,
+                    Err(_) => return Err(BackingFaultError::Bus),
+                }
+            };
+            let eof_page = file_size
+                .checked_add(page_size - 1)
+                .map_or(u64::MAX, |n| n & !(page_size - 1));
+            if file_size == 0 || page_file_off >= eof_page {
+                return Err(BackingFaultError::Bus);
+            }
+            let page_idx = page_file_off / page_size;
+
+            if vma.is_shared {
+                let Some(obj) = shared_mem.lock().get_object(vma.shared_object) else {
+                    return Err(BackingFaultError::Bus);
+                };
+                if let Some(frame) = obj.get_frame(page_idx) {
+                    return match space.attach_shared_frame(page_va, frame) {
+                        Ok(()) => Ok(()),
+                        Err(NativeError::OutOfMemory) => Err(BackingFaultError::OutOfMemory),
+                        Err(NativeError::NotMapped) => Err(BackingFaultError::NotMapped),
+                        Err(error) => {
+                            panic!("attaching shared file frame at {page_va:?}: {error}")
+                        }
+                    };
+                }
+                // On a strictly read-only mount with `!VM_MAYWRITE`, no process
+                // can write through `MAP_SHARED` or `write(2)`, so we can share
+                // the immutable clean `FilePageCache` frame directly with zero
+                // duplicate frame allocation.
+                if !is_memfd
+                    && !vma.may_write
+                    && !container.filesystem().is_writable_path(&vma.file.path)
+                    && let Ok(Some(clean)) = container
+                        .filesystem()
+                        .read_page_cached(&vma.file, page_idx)
+                        .await
+                {
+                    return match space.attach_cow_frame(page_va, clean) {
+                        Ok(()) | Err(NativeError::Overlap) => Ok(()),
+                        Err(NativeError::OutOfMemory) => Err(BackingFaultError::OutOfMemory),
+                        Err(NativeError::NotMapped) => Err(BackingFaultError::NotMapped),
+                        Err(error) => {
+                            panic!("attaching read-only shared file frame at {page_va:?}: {error}")
+                        }
+                    };
+                }
+                let frame_res = if is_memfd {
+                    obj.get_or_alloc_frame(page_idx)
+                } else {
+                    match container
+                        .filesystem()
+                        .read_page_cached(&vma.file, page_idx)
+                        .await
+                    {
+                        Ok(Some(clean)) => obj.load_from_clean_frame(page_idx, clean),
+                        Ok(None) => {
+                            let bytes = read_backing_bytes_in_container(
+                                container,
+                                dns_servers,
+                                &vma.file,
+                                page_file_off,
+                                PhysFrame::SIZE,
+                            )
+                            .await
+                            .ok_or(BackingFaultError::Bus)?;
+                            obj.load_file_page(page_idx, &bytes)
+                        }
+                        Err(crate::PageCacheError::OutOfMemory) => Err(NativeError::OutOfMemory),
+                        Err(crate::PageCacheError::Io(_)) => return Err(BackingFaultError::Bus),
+                    }
+                };
+                let frame = frame_res.map_err(|err| match err {
+                    NativeError::OutOfMemory => BackingFaultError::OutOfMemory,
+                    other => panic!("loading shared file frame at {page_va:?}: {other}"),
+                })?;
+                return match space.attach_shared_frame(page_va, frame) {
+                    Ok(()) => Ok(()),
+                    Err(NativeError::OutOfMemory) => Err(BackingFaultError::OutOfMemory),
+                    Err(NativeError::NotMapped) => Err(BackingFaultError::NotMapped),
+                    Err(error) => panic!("attaching shared file frame at {page_va:?}: {error}"),
+                };
+            }
+
+            // `MAP_PRIVATE` file mapping or demand-paged ELF `PT_LOAD` / `PT_INTERP`.
+            let valid_in_page = match vma.file_limit {
+                Some(limit) if page_file_off >= limit => 0usize,
+                Some(limit) => limit.saturating_sub(page_file_off).min(page_size) as usize,
+                None => PhysFrame::SIZE,
+            };
+            if valid_in_page == 0 {
+                let frame = crate::SharedPageObject::allocate_frame_from_bytes(&[])
+                    .map_err(|_| BackingFaultError::OutOfMemory)?;
+                return match space.install_private_frame(page_va, frame) {
+                    Ok(()) | Err(NativeError::Overlap) => Ok(()),
+                    Err(NativeError::OutOfMemory) => Err(BackingFaultError::OutOfMemory),
+                    Err(NativeError::NotMapped) => Err(BackingFaultError::NotMapped),
+                    Err(error) => {
+                        panic!("installing zeroed private file frame at {page_va:?}: {error}")
+                    }
+                };
+            }
+            let needs_zero_tail = valid_in_page < PhysFrame::SIZE
+                && file_size > page_file_off.saturating_add(valid_in_page as u64);
+            let has_dirty_shared = !is_memfd
+                && vma.file.identity.is_some_and(|id| {
+                    container
+                        .shared_files()
+                        .get(id.domain().raw(), id.local())
+                        .is_some_and(|obj| obj.is_page_dirty(page_idx))
+                });
+
+            if !is_memfd && !has_dirty_shared {
+                match container
+                    .filesystem()
+                    .read_page_cached(&vma.file, page_idx)
+                    .await
+                {
+                    Ok(Some(clean)) => {
+                        if needs_zero_tail {
+                            let priv_frame =
+                                crate::SharedPageObject::copy_frame_prefix(&clean, valid_in_page)
+                                    .map_err(|_| BackingFaultError::OutOfMemory)?;
+                            return match space.install_private_frame(page_va, priv_frame) {
+                                Ok(()) | Err(NativeError::Overlap) => Ok(()),
+                                Err(NativeError::OutOfMemory) => {
+                                    Err(BackingFaultError::OutOfMemory)
+                                }
+                                Err(NativeError::NotMapped) => Err(BackingFaultError::NotMapped),
+                                Err(error) => {
+                                    panic!(
+                                        "installing tail private file frame at {page_va:?}: {error}"
+                                    )
+                                }
+                            };
+                        }
+                        if for_write {
+                            let priv_frame = crate::SharedPageObject::copy_frame(&clean)
+                                .map_err(|_| BackingFaultError::OutOfMemory)?;
+                            return match space.install_private_frame(page_va, priv_frame) {
+                                Ok(()) | Err(NativeError::Overlap) => Ok(()),
+                                Err(NativeError::OutOfMemory) => {
+                                    Err(BackingFaultError::OutOfMemory)
+                                }
+                                Err(NativeError::NotMapped) => Err(BackingFaultError::NotMapped),
+                                Err(error) => {
+                                    panic!(
+                                        "installing writable private file frame at {page_va:?}: {error}"
+                                    )
+                                }
+                            };
+                        }
+                        return match space.attach_cow_frame(page_va, clean) {
+                            Ok(()) | Err(NativeError::Overlap) => Ok(()),
+                            Err(NativeError::OutOfMemory) => Err(BackingFaultError::OutOfMemory),
+                            Err(NativeError::NotMapped) => Err(BackingFaultError::NotMapped),
+                            Err(error) => {
+                                panic!("attaching cached COW file frame at {page_va:?}: {error}")
+                            }
+                        };
+                    }
+                    Ok(None) => {}
+                    Err(crate::PageCacheError::OutOfMemory) => {
+                        return Err(BackingFaultError::OutOfMemory);
+                    }
+                    Err(crate::PageCacheError::Io(_)) => return Err(BackingFaultError::Bus),
+                }
+            }
+
+            // Fallback path for memfds, non-cacheable files, or pages with
+            // unflushed `MAP_SHARED` dirty overlays.
+            let bytes = read_backing_bytes_in_container(
+                container,
+                dns_servers,
+                &vma.file,
+                page_file_off,
+                valid_in_page,
+            )
+            .await
+            .ok_or(BackingFaultError::Bus)?;
+            let priv_frame = crate::SharedPageObject::allocate_frame_from_bytes(&bytes)
+                .map_err(|_| BackingFaultError::OutOfMemory)?;
+            match space.install_private_frame(page_va, priv_frame) {
+                Ok(()) | Err(NativeError::Overlap) => Ok(()),
+                Err(NativeError::OutOfMemory) => Err(BackingFaultError::OutOfMemory),
+                Err(NativeError::NotMapped) => Err(BackingFaultError::NotMapped),
+                Err(error) => panic!("installing private file frame at {page_va:?}: {error}"),
+            }
+        }
+    }
+}
+
+async fn read_backing_bytes_in_container<StorageImpl: crate::Storage>(
+    container: &crate::LinuxContainer<StorageImpl>,
+    dns_servers: &[crate::NetworkIpAddress],
+    file: &FsDescriptor,
+    offset: u64,
+    max_bytes: usize,
+) -> Option<Bytes> {
+    if let Some(id) = file.identity
+        && container.memfds().owns_identity(id)
+    {
+        return container.memfds().read_at(id, offset, max_bytes).ok();
+    }
+    match container
+        .filesystem()
+        .read_descriptor_at(file, offset, max_bytes)
+        .await
+    {
+        Ok(bytes) => {
+            if !bytes.is_empty()
+                && let Some(id) = file.identity
+                && container
+                    .shared_files()
+                    .get(id.domain().raw(), id.local())
+                    .is_some()
+            {
+                let mut buf = bytes.to_vec();
+                container.shared_files().overlay_file_read(
+                    id.domain().raw(),
+                    id.local(),
+                    offset,
+                    &mut buf,
+                );
+                return Some(Bytes::from(buf));
+            }
+            Some(bytes)
+        }
+        Err(syscall::FsOpError::Fs(FsError::NoEntry)) => {
+            let bytes = container.synthetic_etc_file(&file.path, dns_servers)?;
+            let start = usize::try_from(offset)
+                .unwrap_or(bytes.len())
+                .min(bytes.len());
+            let end = start.saturating_add(max_bytes).min(bytes.len());
+            Some(Bytes::copy_from_slice(&bytes[start..end]))
+        }
+        Err(_) => None,
+    }
+}
+
 /// Resolves a demand-backing fault (`NativeError::BackingFault`) on an
 /// uncommitted `MAP_SHARED` or file-backed VMA page, delivering `SIGBUS` when
 /// the page lies beyond the backing file's end. Returns `true` when the thread
@@ -7068,7 +7673,7 @@ async fn handle_backing_fault<CpuImpl, Net, StorageImpl, VsockImpl>(
         VsockImpl,
         <CpuImpl::Native as NativeExecution>::Space,
     >,
-    platform: &LinuxThreadPlatform<
+    _platform: &LinuxThreadPlatform<
         CpuImpl,
         Net,
         StorageImpl,
@@ -7086,139 +7691,41 @@ where
     VsockImpl: crate::ComponentVsockService,
 {
     let page_va = address.page_floor();
-    match process.lookup_vma(address.raw() as u64) {
-        Some(syscall::VmaBacking::SharedAnon {
-            start,
-            object_id,
-            object_offset,
-        }) => {
-            let obj = shared.shared_mem.lock().get_object(object_id);
-            let Some(obj) = obj else {
-                return handle_unresolvable_fault(process, context, shared, instance_id, fault)
-                    .await;
-            };
-            let page_idx =
-                object_offset.saturating_add(page_va.raw() as u64 - start) / PhysFrame::SIZE as u64;
-            match obj.get_or_alloc_frame(page_idx) {
-                Ok(frame) => match shared.space.attach_shared_frame(page_va, frame) {
-                    Ok(()) => false,
-                    Err(NativeError::OutOfMemory) => {
-                        shared.record_fatal(native_error(NativeError::OutOfMemory));
-                        process.terminate_group(helios_unix::ChildTermination::Killed);
-                        true
-                    }
-                    Err(NativeError::NotMapped) => {
-                        handle_unresolvable_fault(process, context, shared, instance_id, fault)
-                            .await
-                    }
-                    Err(error) => {
-                        panic!("attaching shared anonymous frame at {page_va:?}: {error}")
-                    }
-                },
-                Err(NativeError::OutOfMemory) => {
-                    shared.record_fatal(native_error(NativeError::OutOfMemory));
-                    process.terminate_group(helios_unix::ChildTermination::Killed);
-                    true
-                }
-                Err(error) => panic!("allocating shared anonymous frame at {page_va:?}: {error}"),
-            }
+    let Some(vma) = process.lookup_vma(address.raw() as u64) else {
+        return handle_unresolvable_fault(process, context, shared, instance_id, fault).await;
+    };
+    let for_write = matches!(
+        fault.kind,
+        FaultKind::Page { access, .. } if access.contains(PageFlags::WRITE)
+    );
+    let dns_servers = shared
+        .runtime_state
+        .network_service()
+        .map(|service| service.dns_servers())
+        .unwrap_or_default();
+    match resolve_backing_page_in_container(
+        &*shared.space,
+        &shared.shared_mem,
+        &shared.container,
+        &dns_servers,
+        vma,
+        page_va,
+        for_write,
+    )
+    .await
+    {
+        Ok(()) => false,
+        Err(BackingFaultError::Bus) => {
+            handle_bus_fault(process, context, shared, instance_id, address).await
         }
-        Some(syscall::VmaBacking::File(vma)) => {
-            let page_file_off = vma
-                .file_offset
-                .saturating_add(page_va.raw() as u64 - vma.start);
-            let Ok(meta) = syscall::Filesystem::stat_file(platform, &vma.file).await else {
-                return handle_bus_fault(process, context, shared, instance_id, address).await;
-            };
-            let eof_page = meta
-                .size
-                .checked_add(PhysFrame::SIZE as u64 - 1)
-                .map_or(u64::MAX, |n| n & !(PhysFrame::SIZE as u64 - 1));
-            if meta.size == 0 || page_file_off >= eof_page {
-                return handle_bus_fault(process, context, shared, instance_id, address).await;
-            }
-            if vma.is_shared {
-                let obj = shared.shared_mem.lock().get_object(vma.shared_object);
-                let Some(obj) = obj else {
-                    return handle_bus_fault(process, context, shared, instance_id, address).await;
-                };
-                let page_idx = page_file_off / PhysFrame::SIZE as u64;
-                let frame_res = if let Some(frame) = obj.get_frame(page_idx) {
-                    Ok(frame)
-                } else {
-                    match syscall::Filesystem::read_at(
-                        platform,
-                        &vma.file,
-                        page_file_off,
-                        PhysFrame::SIZE,
-                    )
-                    .await
-                    {
-                        Ok(bytes) => obj.load_file_page(page_idx, &bytes),
-                        Err(_) => {
-                            return handle_bus_fault(
-                                process,
-                                context,
-                                shared,
-                                instance_id,
-                                address,
-                            )
-                            .await;
-                        }
-                    }
-                };
-                match frame_res {
-                    Ok(frame) => match shared.space.attach_shared_frame(page_va, frame) {
-                        Ok(()) => false,
-                        Err(NativeError::OutOfMemory) => {
-                            shared.record_fatal(native_error(NativeError::OutOfMemory));
-                            process.terminate_group(helios_unix::ChildTermination::Killed);
-                            true
-                        }
-                        Err(NativeError::NotMapped) => {
-                            handle_unresolvable_fault(process, context, shared, instance_id, fault)
-                                .await
-                        }
-                        Err(error) => {
-                            panic!("attaching shared file frame at {page_va:?}: {error}")
-                        }
-                    },
-                    Err(NativeError::OutOfMemory) => {
-                        shared.record_fatal(native_error(NativeError::OutOfMemory));
-                        process.terminate_group(helios_unix::ChildTermination::Killed);
-                        true
-                    }
-                    Err(error) => panic!("loading shared file frame at {page_va:?}: {error}"),
-                }
-            } else {
-                let Ok(bytes) = syscall::Filesystem::read_at(
-                    platform,
-                    &vma.file,
-                    page_file_off,
-                    PhysFrame::SIZE,
-                )
-                .await
-                else {
-                    return handle_bus_fault(process, context, shared, instance_id, address).await;
-                };
-                match crate::SharedPageObject::allocate_frame_from_bytes(&bytes)
-                    .and_then(|frame| shared.space.install_private_frame(page_va, frame))
-                {
-                    Ok(()) => false,
-                    Err(NativeError::OutOfMemory) => {
-                        shared.record_fatal(native_error(NativeError::OutOfMemory));
-                        process.terminate_group(helios_unix::ChildTermination::Killed);
-                        true
-                    }
-                    Err(NativeError::NotMapped) => {
-                        handle_unresolvable_fault(process, context, shared, instance_id, fault)
-                            .await
-                    }
-                    Err(error) => panic!("installing private file frame at {page_va:?}: {error}"),
-                }
-            }
+        Err(BackingFaultError::NotMapped) => {
+            handle_unresolvable_fault(process, context, shared, instance_id, fault).await
         }
-        None => handle_unresolvable_fault(process, context, shared, instance_id, fault).await,
+        Err(BackingFaultError::OutOfMemory) => {
+            shared.record_fatal(native_error(NativeError::OutOfMemory));
+            process.terminate_group(helios_unix::ChildTermination::Killed);
+            true
+        }
     }
 }
 
@@ -7266,9 +7773,9 @@ where
 }
 
 #[inline(never)]
-fn flush_shared_mappings_boxed<'a, CpuImpl, Net, StorageImpl, VsockImpl>(
+fn flush_shared_mappings_boxed<'a, CpuImpl, Net, StorageImpl, VsockImpl, Resolver>(
     process: &'a Process<LinuxResources<Net, VsockImpl>>,
-    memory: &'a LinuxMemory<'a, <CpuImpl::Native as NativeExecution>::Space>,
+    memory: &'a LinuxMemory<'a, <CpuImpl::Native as NativeExecution>::Space, Resolver>,
     platform: &'a mut LinuxThreadPlatform<
         CpuImpl,
         Net,
@@ -7277,13 +7784,16 @@ fn flush_shared_mappings_boxed<'a, CpuImpl, Net, StorageImpl, VsockImpl>(
         <CpuImpl::Native as NativeExecution>::Space,
     >,
 ) -> core::pin::Pin<
-    Box<impl core::future::Future<Output = ()> + use<'a, CpuImpl, Net, StorageImpl, VsockImpl>>,
+    Box<
+        impl core::future::Future<Output = ()> + use<'a, CpuImpl, Net, StorageImpl, VsockImpl, Resolver>,
+    >,
 >
 where
     CpuImpl: Cpu + Clone,
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
     VsockImpl: crate::ComponentVsockService,
+    Resolver: BackingFaultResolver,
 {
     Box::pin(process.flush_shared_mappings(memory, platform))
 }
@@ -7820,6 +8330,18 @@ fn map_sigreturn_trampoline<Space: UserSpace>(
     }
 }
 
+/// One demand-paged file-backed ELF segment VMA produced by `map_linux_image`
+/// and registered on the process's VMA table before execution begins.
+struct InitialFileVma {
+    start: u64,
+    len: u64,
+    file: FsDescriptor,
+    file_offset: u64,
+    file_limit: Option<u64>,
+    may_exec: bool,
+    writable: bool,
+}
+
 struct MappedLinuxImage<Native: NativeExecution> {
     space: Arc<Native::Space>,
     context: Native::Context,
@@ -7830,6 +8352,7 @@ struct MappedLinuxImage<Native: NativeExecution> {
     sigreturn_trampoline: u64,
     program_break: u64,
     maps: Vec<crate::ProcMapEntry>,
+    initial_vmas: Vec<InitialFileVma>,
     auxv: Vec<u8>,
 }
 
@@ -7949,10 +8472,10 @@ fn build_live_proc_maps<Space: UserSpace>(
             let offset = shared_entry.map_or(0, |m| m.offset.saturating_add(s - m.start));
             let pathname = if let Some(name) = meta_entry.and_then(|m| m.anon_name.as_deref()) {
                 alloc::format!("[anon:{name}]")
-            } else if shared_entry.is_some() {
-                String::new()
             } else if let Some(init) = init_entry {
                 init.pathname.clone()
+            } else if shared_entry.is_some() {
+                String::new()
             } else if brk_start < brk_end && s >= brk_start && e <= brk_end {
                 String::from("[heap]")
             } else {
@@ -7985,6 +8508,34 @@ fn build_live_proc_maps<Space: UserSpace>(
         }
     }
     out
+}
+
+fn parsed_image_from_memory(
+    bytes: &[u8],
+    abi: Abi,
+    user_end: u64,
+    as_interpreter: bool,
+) -> Result<elf::ParsedImage, ProgramExecError> {
+    let header_info =
+        elf::HeaderInfo::parse(bytes, bytes.len() as u64, abi).map_err(image_error)?;
+    let phdr_end = header_info.phoff as usize + header_info.phdr_bytes_len;
+    let (mut parsed, interp_range) = elf::ParsedImage::parse_headers(
+        header_info,
+        &bytes[header_info.phoff as usize..phdr_end],
+        bytes.len() as u64,
+        user_end,
+    )
+    .map_err(image_error)?;
+    if let Some((interp_off, interp_len)) = interp_range {
+        if as_interpreter {
+            return Err(image_error(elf::Error::InvalidInterpreter));
+        }
+        let start = interp_off as usize;
+        parsed
+            .set_interpreter_bytes(&bytes[start..start + interp_len])
+            .map_err(image_error)?;
+    }
+    Ok(parsed)
 }
 
 fn map_elf_segments<Space: UserSpace>(
@@ -8026,9 +8577,174 @@ fn map_elf_segments<Space: UserSpace>(
     Ok(())
 }
 
-fn map_linux_image<Native: NativeExecution>(
+/// Maps a file-backed ELF image (`ElfSource::File`) on demand: page-congruent
+/// `PT_LOAD` prefixes reserve `RegionKind::PrivateFile` with zero upfront
+/// frames (faulting lazily through [`crate::FilePageCache`] and sharing clean
+/// read-only/executable frames across processes), while pure `.bss` tails
+/// reserve demand-zero `RegionKind::PrivateAnonymous`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "maps a validated file-backed ELF image into a user address space with optional container fs fallback, placement bias, pathname, and proc/VMA collectors"
+)]
+async fn map_elf_file_segments<Space: UserSpace, StorageImpl: crate::Storage>(
+    space: &Space,
+    container_fs: &crate::ContainerFilesystem<StorageImpl>,
+    headers: &elf::ParsedImage,
+    file: &FsDescriptor,
+    load_bias: u64,
+    pathname: &str,
+    maps: &mut Vec<crate::ProcMapEntry>,
+    initial_vmas: &mut Vec<InitialFileVma>,
+) -> Result<(), ProgramExecError> {
+    let page_size = PhysFrame::SIZE as u64;
+    let mask = page_size - 1;
+    let demand_capable = space.supports_demand_backing();
+    for seg in headers.load_segments_at(load_bias) {
+        let mut flags = PageFlags::READ;
+        flags.set(PageFlags::WRITE, seg.writable);
+        flags.set(PageFlags::EXECUTE, seg.executable);
+        if demand_capable {
+            match seg.demand_plan() {
+                elf::DemandSegmentPlan::PageAligned {
+                    file_vaddr,
+                    file_map_len,
+                    file_start,
+                    file_limit,
+                    anon_vaddr,
+                    anon_len,
+                } => {
+                    if file_map_len > 0 {
+                        space
+                            .map_region(
+                                page_range(file_vaddr, file_map_len),
+                                flags,
+                                RegionKind::PrivateFile,
+                            )
+                            .map_err(native_error)?;
+                        initial_vmas.push(InitialFileVma {
+                            start: file_vaddr,
+                            len: file_map_len,
+                            file: file.clone(),
+                            file_offset: file_start,
+                            file_limit: Some(file_limit),
+                            may_exec: true,
+                            writable: seg.writable,
+                        });
+                        maps.push(crate::ProcMapEntry {
+                            start: file_vaddr,
+                            end: file_vaddr.saturating_add(file_map_len),
+                            readable: true,
+                            writable: seg.writable,
+                            executable: seg.executable,
+                            shared: false,
+                            offset: file_start,
+                            pathname: String::from(pathname),
+                        });
+                    }
+                    if anon_len > 0 {
+                        space
+                            .map_region(
+                                page_range(anon_vaddr, anon_len),
+                                flags,
+                                RegionKind::PrivateAnonymous,
+                            )
+                            .map_err(native_error)?;
+                        maps.push(crate::ProcMapEntry {
+                            start: anon_vaddr,
+                            end: anon_vaddr.saturating_add(anon_len),
+                            readable: true,
+                            writable: seg.writable,
+                            executable: seg.executable,
+                            shared: false,
+                            offset: 0,
+                            pathname: String::from(pathname),
+                        });
+                    }
+                }
+                elf::DemandSegmentPlan::UnalignedCopy {
+                    vaddr,
+                    file_offset,
+                    file_size,
+                    memory_size,
+                } => {
+                    let bytes = if file_size > 0 {
+                        container_fs
+                            .read_descriptor_at(file, file_offset, file_size as usize)
+                            .await
+                            .map_err(map_fs_op_error_to_program)?
+                    } else {
+                        Bytes::new()
+                    };
+                    let range = VirtRange::new(VirtAddr::new(vaddr as usize), memory_size as usize);
+                    space.map(range, &bytes, flags).map_err(native_error)?;
+                    let start = vaddr & !mask;
+                    let end = vaddr
+                        .saturating_add(memory_size)
+                        .next_multiple_of(page_size);
+                    maps.push(crate::ProcMapEntry {
+                        start,
+                        end,
+                        readable: true,
+                        writable: seg.writable,
+                        executable: seg.executable,
+                        shared: false,
+                        offset: 0,
+                        pathname: String::from(pathname),
+                    });
+                }
+            }
+        } else {
+            // Synthetic in-memory test doubles without demand-backing support
+            // receive segment bytes directly.
+            let page_off = seg.vaddr & mask;
+            let (addr, mem_len, read_off, read_len) = if seg.file_size > 0
+                && seg.file_offset >= page_off
+                && page_off == (seg.file_offset & mask)
+            {
+                (
+                    seg.vaddr - page_off,
+                    page_off + seg.memory_size,
+                    seg.file_offset - page_off,
+                    page_off + seg.file_size,
+                )
+            } else {
+                (seg.vaddr, seg.memory_size, seg.file_offset, seg.file_size)
+            };
+            let bytes = if read_len > 0 {
+                container_fs
+                    .read_descriptor_at(file, read_off, read_len as usize)
+                    .await
+                    .map_err(map_fs_op_error_to_program)?
+            } else {
+                Bytes::new()
+            };
+            let range = VirtRange::new(VirtAddr::new(addr as usize), mem_len as usize);
+            space.map(range, &bytes, flags).map_err(native_error)?;
+            let start = addr & !mask;
+            let end = addr.saturating_add(mem_len).next_multiple_of(page_size);
+            maps.push(crate::ProcMapEntry {
+                start,
+                end,
+                readable: true,
+                writable: seg.writable,
+                executable: seg.executable,
+                shared: false,
+                offset: read_off,
+                pathname: String::from(pathname),
+            });
+        }
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "maps a validated Linux executable and optional interpreter with container fs, entropy, argv, env, credentials, and AT_SECURE flag"
+)]
+async fn map_linux_image<Native: NativeExecution, StorageImpl: crate::Storage>(
     native: &Native,
     entropy: &crate::RootEntropy,
+    container_fs: &crate::ContainerFilesystem<StorageImpl>,
     executable: &LinuxExecutable,
     argv: &[String],
     environment: &[String],
@@ -8036,13 +8752,26 @@ fn map_linux_image<Native: NativeExecution>(
     secure: bool,
 ) -> Result<MappedLinuxImage<Native>, ProgramExecError> {
     let limit = user_end(native);
-    let image = Image::parse(&executable.image, executable.abi, limit).map_err(image_error)?;
-    let interp_image = match &executable.interpreter {
-        Some(bytes) => {
-            Some(Image::parse_interpreter(bytes, executable.abi, limit).map_err(image_error)?)
+    let main_parsed = match &executable.image {
+        ElfSource::Memory(bytes) => {
+            Image::parse(bytes, executable.abi, limit).map_err(image_error)?;
+            parsed_image_from_memory(bytes, executable.abi, limit, false)?
         }
+        ElfSource::File { headers, .. } => headers.clone(),
+    };
+    let interp_parsed = match &executable.interpreter {
+        Some(ElfSource::Memory(bytes)) => {
+            Image::parse_interpreter(bytes, executable.abi, limit).map_err(image_error)?;
+            Some(parsed_image_from_memory(
+                bytes,
+                executable.abi,
+                limit,
+                true,
+            )?)
+        }
+        Some(ElfSource::File { headers, .. }) => Some(headers.clone()),
         None => {
-            if image.interpreter().is_some() {
+            if main_parsed.interpreter().is_some() {
                 return Err(image_error(elf::Error::InvalidInterpreter));
             }
             None
@@ -8055,9 +8784,9 @@ fn map_linux_image<Native: NativeExecution>(
         map_sigreturn_trampoline(&*space, user, executable.abi).map_err(native_error)?;
 
     let page_size = PhysFrame::SIZE as u64;
-    let placement = elf::plan_placement(
-        &image,
-        interp_image.as_ref(),
+    let placement = elf::plan_placement_parsed(
+        &main_parsed,
+        interp_parsed.as_ref(),
         user.start.raw() as u64,
         top,
         page_size,
@@ -8065,20 +8794,60 @@ fn map_linux_image<Native: NativeExecution>(
     .map_err(image_error)?;
 
     let mut maps = Vec::new();
+    let mut initial_vmas = Vec::new();
     let exe_map_name = executable
         .path
         .as_deref()
         .or_else(|| argv.first().map(String::as_str))
         .unwrap_or("");
-    map_elf_segments(
-        &*space,
-        &image,
-        placement.main_bias,
-        exe_map_name,
-        &mut maps,
-    )?;
-    if let (Some(interp), Some(interp_bias)) = (&interp_image, placement.interpreter_bias) {
-        map_elf_segments(&*space, interp, interp_bias, "[interp]", &mut maps)?;
+    match &executable.image {
+        ElfSource::Memory(bytes) => {
+            let image = Image::parse(bytes, executable.abi, limit).map_err(image_error)?;
+            map_elf_segments(
+                &*space,
+                &image,
+                placement.main_bias,
+                exe_map_name,
+                &mut maps,
+            )?;
+        }
+        ElfSource::File { headers, file, .. } => {
+            map_elf_file_segments(
+                &*space,
+                container_fs,
+                headers,
+                file,
+                placement.main_bias,
+                exe_map_name,
+                &mut maps,
+                &mut initial_vmas,
+            )
+            .await?;
+        }
+    }
+    if let (Some(interp_src), Some(interp_bias)) =
+        (&executable.interpreter, placement.interpreter_bias)
+    {
+        match interp_src {
+            ElfSource::Memory(bytes) => {
+                let interp =
+                    Image::parse_interpreter(bytes, executable.abi, limit).map_err(image_error)?;
+                map_elf_segments(&*space, &interp, interp_bias, "[interp]", &mut maps)?;
+            }
+            ElfSource::File { headers, file, .. } => {
+                map_elf_file_segments(
+                    &*space,
+                    container_fs,
+                    headers,
+                    file,
+                    interp_bias,
+                    "[interp]",
+                    &mut maps,
+                    &mut initial_vmas,
+                )
+                .await?;
+            }
+        }
     }
 
     let arguments: Vec<&[u8]> = argv.iter().map(String::as_bytes).collect();
@@ -8165,6 +8934,7 @@ fn map_linux_image<Native: NativeExecution>(
         sigreturn_trampoline,
         program_break: placement.program_break,
         maps,
+        initial_vmas,
         auxv: stack.auxv,
     })
 }
@@ -8314,21 +9084,34 @@ where
                     secure,
                 } => {
                     let native = cpu.native().map_err(native_unavailable)?;
-                    let mapped = map_linux_image(
+                    let mapped = Box::pin(map_linux_image(
                         native,
                         shared.runtime_state.root_entropy(),
+                        shared.container.filesystem(),
                         &executable,
                         &argv,
                         &env,
                         &credentials,
                         secure,
-                    )?;
+                    ))
+                    .await?;
                     let mut exec_platform =
                         LinuxThreadPlatform::new(shared.clone(), exec_proc.pid());
                     let now_secs =
                         (syscall::System::realtime_nanos(&exec_platform) / 1_000_000_000) as i64;
                     exec_proc.detach_sysv_shm(now_secs, &mut exec_platform);
                     exec_proc.commit_linux_exec(mapped.program_break, credentials);
+                    for vma in mapped.initial_vmas {
+                        exec_proc.register_private_file_vma(
+                            vma.start,
+                            vma.len,
+                            vma.file,
+                            vma.file_offset,
+                            vma.file_limit,
+                            vma.may_exec,
+                            vma.writable,
+                        );
+                    }
                     exec_proc.sync_memfds(&exec_platform);
                     shared.container.memfds().reap_unreferenced();
                     drop(exec_platform);
@@ -8731,30 +9514,80 @@ where
                         .map(|preopen| preopen.guest_name())
                 })
                 .unwrap_or("/");
-            load_in_container_boxed(
-                &cpu,
-                &container,
-                base_dir,
-                executable.image,
-                executable.path,
-                &credentials,
-            )
-            .await?
+            match executable.image {
+                ElfSource::Memory(bytes) => {
+                    load_in_container_boxed(
+                        &cpu,
+                        &container,
+                        base_dir,
+                        bytes,
+                        executable.path,
+                        &credentials,
+                    )
+                    .await?
+                }
+                ElfSource::File {
+                    headers,
+                    file,
+                    file_size,
+                } => {
+                    let interp_path = headers
+                        .interpreter()
+                        .expect("checked interpreter_path is_some");
+                    let limit = user_end(native);
+                    let (interp_file, interp_size, interp_head) =
+                        Box::pin(open_interpreter_in_container(
+                            container.filesystem(),
+                            base_dir,
+                            interp_path,
+                            &credentials,
+                        ))
+                        .await
+                        .map_err(map_fs_op_error_to_program)?;
+                    let interp_headers = Box::pin(parse_elf_file_headers(
+                        container.filesystem(),
+                        &interp_file,
+                        interp_size,
+                        &interp_head,
+                        executable.abi,
+                        limit,
+                        true,
+                    ))
+                    .await?;
+                    LinuxExecutable {
+                        image: ElfSource::File {
+                            headers,
+                            file,
+                            file_size,
+                        },
+                        interpreter: Some(ElfSource::File {
+                            headers: interp_headers,
+                            file: interp_file,
+                            file_size: interp_size,
+                        }),
+                        path: executable.path,
+                        abi: executable.abi,
+                        secure: executable.secure,
+                    }
+                }
+            }
         } else {
             executable
         };
     let initial_secure = executable.secure
         || credentials.user.effective != credentials.user.real
         || credentials.group.effective != credentials.group.real;
-    let mapped = map_linux_image(
+    let mapped = Box::pin(map_linux_image(
         native,
         exec_context.runtime_state.root_entropy(),
+        container.filesystem(),
         &executable,
         &argv,
         &environment,
         &credentials,
         initial_secure,
-    )?;
+    ))
+    .await?;
 
     let process_guard = container.allocate_process().map_err(|_| ProgramExecError {
         kind: ProgramExecErrorKind::OutOfMemory,
@@ -8815,6 +9648,17 @@ where
             ..Start::default()
         },
     );
+    for vma in mapped.initial_vmas {
+        process.register_private_file_vma(
+            vma.start,
+            vma.len,
+            vma.file,
+            vma.file_offset,
+            vma.file_limit,
+            vma.may_exec,
+            vma.writable,
+        );
+    }
     let exe_path = executable
         .path
         .clone()
@@ -8945,6 +9789,7 @@ mod tests {
             shared_mem: None,
             shared_files: None,
             swap: None,
+            backing: NoBackingResolver,
         };
 
         let rw_addr = 0x10_000u64;
@@ -9098,6 +9943,7 @@ mod tests {
             shared_mem: None,
             shared_files: None,
             swap: None,
+            backing: NoBackingResolver,
         };
         let mut process = Process::new(Abi::X86_64, NonZeroU32::new(1).unwrap(), 0x50_0000);
         let mut call = |number: u64, arguments: [u64; 6]| -> u64 {
@@ -9271,6 +10117,7 @@ mod tests {
             shared_mem: None,
             shared_files: None,
             swap: None,
+            backing: NoBackingResolver,
         };
         let mut process = Process::new(Abi::Aarch64, NonZeroU32::new(1).unwrap(), image_end as u64);
         let (mut thread, mut output) = (DummyThread, DummyOutput);
@@ -9827,6 +10674,7 @@ mod tests {
             shared_mem: None,
             shared_files: None,
             swap: None,
+            backing: NoBackingResolver,
         };
         let mut call = |number: u64,
                         arguments: [u64; 6],
@@ -10077,15 +10925,16 @@ mod tests {
                 &creds,
             ))
             .expect("load dynamic PIE");
-            let mapped = map_linux_image(
+            let mapped = poll_ready(map_linux_image(
                 &cpu,
                 &entropy,
+                container.filesystem(),
                 &loaded,
                 &[String::from("custom-argv0")],
                 &[String::from("PATH=/bin")],
                 &creds,
                 false,
-            )
+            ))
             .expect("map dynamic PIE");
 
             // Parse auxv directly out of the mapped NativeSpace stack.
@@ -10137,7 +10986,39 @@ mod tests {
                 .read(VirtAddr::new(at_phdr as usize), &mut phdr_bytes)
                 .unwrap();
             assert_eq!(&phdr_bytes, &pie_main[64..120]);
-            // Interpreter bytes at AT_BASE match the interpreter ELF magic.
+            // Interpreter segment is demand-paged (uncommitted until touched);
+            // resolve page 0 through FilePageCache and verify the ELF magic.
+            assert_eq!(
+                mapped
+                    .space
+                    .resolve_fault(VirtAddr::new(at_base as usize), PageFlags::READ),
+                Err(NativeError::BackingFault)
+            );
+            let interp_vma = mapped
+                .initial_vmas
+                .iter()
+                .find(|v| at_base >= v.start && at_base < v.start + v.len)
+                .expect("demand-paged interpreter VMA registered");
+            let interp_shared_mem = spin::Mutex::new(SharedMemoryTable::new());
+            poll_ready(resolve_backing_page_in_container(
+                &*mapped.space,
+                &interp_shared_mem,
+                &container,
+                &[],
+                syscall::VmaBacking::File(syscall::FileVmaLookup {
+                    start: interp_vma.start,
+                    len: interp_vma.len,
+                    file: interp_vma.file.clone(),
+                    file_offset: interp_vma.file_offset,
+                    file_limit: interp_vma.file_limit,
+                    is_shared: false,
+                    may_write: true,
+                    shared_object: 0,
+                }),
+                VirtAddr::new(at_base as usize),
+                false,
+            ))
+            .expect("fault in demand-paged interpreter page");
             let mut interp_magic = [0u8; 4];
             mapped
                 .space
@@ -10155,7 +11036,7 @@ mod tests {
             assert!(mapped.program_break < at_base);
             // `mapped.auxv` matches the binary auxiliary vector placed on the initial stack.
             assert_eq!(mapped.auxv.len(), 15 * 16);
-            for (idx, chunk) in mapped.auxv.chunks_exact(16).enumerate() {
+            for (idx, chunk) in mapped.auxv.as_chunks::<16>().0.iter().enumerate() {
                 let tag = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
                 let val = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
                 if idx + 1 == 15 {
@@ -10455,6 +11336,7 @@ mod tests {
             shared_mem: Some(&shared_mem),
             shared_files: Some(&shared_files),
             swap: None,
+            backing: NoBackingResolver,
         };
         let mut call = |number: u64,
                         arguments: [u64; 6],
@@ -10675,6 +11557,7 @@ mod tests {
                 shared_mem: None,
                 shared_files: None,
                 swap: Some(swap_pair.clone()),
+                backing: NoBackingResolver,
             };
             let ret = poll_ready(syscall::dispatch(
                 &mut process,
@@ -10711,6 +11594,7 @@ mod tests {
             shared_mem: None,
             shared_files: None,
             swap: Some(swap_pair.clone()),
+            backing: NoBackingResolver,
         };
         let mut read_thread = DummyThread;
         let mut read_output = DummyOutput;
@@ -10795,6 +11679,7 @@ mod tests {
             shared_mem: None,
             shared_files: None,
             swap: Some(swap_pair),
+            backing: NoBackingResolver,
         };
         assert_eq!(memory.try_atomic_load_u32(base + 2 * page), Ok(None));
         {
@@ -11124,6 +12009,7 @@ mod tests {
             shared_mem: None,
             shared_files: None,
             swap: None,
+            backing: NoBackingResolver,
         };
         let name_addr = base;
         poll_ready(mem.write(name_addr, b"v8_heap\0")).unwrap();
@@ -11305,5 +12191,1225 @@ mod tests {
             .find(|entry| entry.fd == fd as i32)
             .expect("inotify fd in /proc snapshot");
         assert_eq!(entry.target, "anon_inode:inotify");
+    }
+
+    #[test]
+    fn demand_paged_file_mmap_shares_clean_frames_cow_coherence_sigbus_madvise_and_authority() {
+        use helios_hal::fs::{
+            FileSystem as _, FilledWrite as _, FsPath, NodeKind, OpenFlags, PreparedWrite as _,
+            WritePosition,
+        };
+        use helios_linux::syscall::{self, Credentials, FileAccess, FileStat, UtsField, dispatch};
+
+        use crate::linux_container::{
+            ContainerConfig, ContainerId, ContainerMountSharing, ContainerMountSpec, LinuxContainer,
+        };
+        use crate::test_support::UnsupportedStorage;
+        use crate::vfs::{BOOT_DEVICE, MountTable, Namespace, SharedOwner};
+        use crate::{
+            BootFs, DirectoryAuthorityRights, EmbeddedBootFs, ProcessAuthority, StoragePayer,
+        };
+
+        ensure_pool();
+        let page = PhysFrame::SIZE as u64;
+        let payer = StoragePayer::for_test();
+
+        let boot_fs = BootFs::new(EmbeddedBootFs::new(&[], &[]), BOOT_DEVICE);
+        let host_ns = Namespace::<UnsupportedStorage>::new(MountTable::new(boot_fs, 8));
+        let write_host_file = |dir: &str, name: &str, data: &[u8]| {
+            let root = host_ns.resolve("/").expect("resolve host root");
+            poll_ready(async {
+                let _ = root
+                    .fs()
+                    .create_directory(FsPath::new(dir).expect("dir"), 0, &payer)
+                    .await;
+                let rel = alloc::format!("{dir}/{name}");
+                let path = FsPath::new(&rel).expect("path");
+                root.fs()
+                    .open(path, OpenFlags::CREATE | OpenFlags::TRUNCATE, 0, &payer)
+                    .await
+                    .expect("create host file");
+                let prep = root
+                    .fs()
+                    .prepare_write(path, WritePosition::At(0), data.len(), 0, &payer)
+                    .await
+                    .expect("prepare host write");
+                prep.fill(|off, dst| dst.copy_from_slice(&data[off..off + dst.len()]))
+                    .submit()
+                    .await
+                    .expect("submit host write");
+            });
+        };
+
+        let mut data_bytes = alloc::vec![0u8; 4 * PhysFrame::SIZE + 500];
+        for p in 0..4usize {
+            let tag = b'A' + p as u8;
+            data_bytes[p * PhysFrame::SIZE..(p + 1) * PhysFrame::SIZE].fill(tag);
+        }
+        data_bytes[4 * PhysFrame::SIZE..].fill(b'T');
+        write_host_file("rw_src", "data.bin", &data_bytes);
+
+        let mut shared_bytes = alloc::vec![b'S'; 2 * PhysFrame::SIZE];
+        shared_bytes[..16].copy_from_slice(b"INITIAL-SHARED--");
+        shared_bytes[2048..2064].copy_from_slice(b"MIDPAGE-INITIAL-");
+        write_host_file("rw_src", "shared.bin", &shared_bytes);
+
+        let ro_bytes = alloc::vec![b'R'; 4 * PhysFrame::SIZE];
+        write_host_file("ro_src", "assets.pak", &ro_bytes);
+        write_host_file("noexec_src", "lib.bin", &[0x90u8; PhysFrame::SIZE]);
+
+        let root_auth = ProcessAuthority::root();
+        let container = Arc::new(
+            poll_ready(LinuxContainer::create(
+                ContainerId::new(core::num::NonZeroU64::new(10).unwrap()),
+                &root_auth,
+                &host_ns,
+                ProcessAuthority::root(),
+                ContainerConfig {
+                    root: ContainerMountSpec {
+                        source_path: String::from("/rw_src"),
+                        target_path: String::from("/"),
+                        rights: DirectoryAuthorityRights::READ
+                            | DirectoryAuthorityRights::WRITE
+                            | DirectoryAuthorityRights::EXECUTE,
+                        sharing: ContainerMountSharing::Shared,
+                    },
+                    mounts: alloc::vec![
+                        ContainerMountSpec {
+                            source_path: String::from("/ro_src"),
+                            target_path: String::from("/ro"),
+                            rights: DirectoryAuthorityRights::READ,
+                            sharing: ContainerMountSharing::Shared,
+                        },
+                        ContainerMountSpec {
+                            source_path: String::from("/noexec_src"),
+                            target_path: String::from("/noexec"),
+                            rights: DirectoryAuthorityRights::READ,
+                            sharing: ContainerMountSharing::Shared,
+                        },
+                    ],
+                    shared_owner: SharedOwner { uid: 0, gid: 0 },
+                    credentials: Credentials::root(),
+                    hostname: UtsField::from_bytes(b"pagecache-a").unwrap(),
+                    domainname: UtsField::from_bytes(b"").unwrap(),
+                },
+            ))
+            .expect("create container"),
+        );
+
+        let creds = Credentials::root();
+        let open_container_desc = |path: &str, write: bool| -> FsDescriptor {
+            let (info, container_path, mount_hold) = poll_ready(container.filesystem().open_at(
+                "/",
+                path,
+                syscall::OpenRequest {
+                    read: true,
+                    write,
+                    create: false,
+                    exclusive: false,
+                    truncate: false,
+                    append: false,
+                    directory: false,
+                    nofollow: false,
+                    nonblock: false,
+                    noctty: false,
+                    sync: false,
+                    dsync: false,
+                    path_only: false,
+                    mode: 0,
+                    umask: 0,
+                },
+                &creds,
+                0,
+                &payer,
+            ))
+            .expect("open container path");
+            let mut flags = FsDescriptorFlags::READ;
+            if write {
+                flags |= FsDescriptorFlags::WRITE;
+            }
+            FsDescriptor {
+                path: container_path,
+                kind: crate::ComponentFsNodeKind::File,
+                flags,
+                identity: Some(crate::vfs::object_identity(&info.metadata)),
+                mount: mount_hold,
+                open: None,
+                drm: Default::default(),
+                close_watch: None,
+            }
+        };
+
+        struct MiniRes;
+        impl Resources for MiniRes {
+            type File = FsDescriptor;
+            type Network = helios_unix::NoNetwork;
+            type Data = u64;
+            type Inotify = helios_unix::NoInotify;
+        }
+        struct MiniBacking<'a> {
+            space: &'a NativeSpace<DummyTables>,
+            shared_mem: &'a Mutex<SharedMemoryTable>,
+            container: &'a Arc<LinuxContainer<UnsupportedStorage>>,
+            maps: syscall::ProcMapsSource<MiniRes>,
+        }
+        impl BackingFaultResolver for MiniBacking<'_> {
+            fn handles_backing(&self) -> bool {
+                true
+            }
+            async fn resolve_page(
+                &self,
+                page_va: VirtAddr,
+                for_write: bool,
+            ) -> Result<(), BackingFaultError> {
+                let vma = self
+                    .maps
+                    .lookup_vma(page_va.raw() as u64)
+                    .ok_or(BackingFaultError::NotMapped)?;
+                resolve_backing_page_in_container(
+                    self.space,
+                    self.shared_mem,
+                    self.container,
+                    &[],
+                    vma,
+                    page_va,
+                    for_write,
+                )
+                .await
+            }
+        }
+        struct MiniHost<'a> {
+            container: &'a Arc<LinuxContainer<UnsupportedStorage>>,
+            shared_mem: &'a Mutex<SharedMemoryTable>,
+            space: &'a NativeSpace<DummyTables>,
+            payer: &'a StoragePayer,
+        }
+        impl syscall::Network<helios_unix::NoNetwork> for MiniHost<'_> {
+            fn to_ip(&self, a: core::convert::Infallible) -> syscall::IpAddr {
+                match a {}
+            }
+            fn encode_ip(&self, _: syscall::IpAddr) -> core::convert::Infallible {
+                unreachable!()
+            }
+        }
+        impl syscall::Stdio for MiniHost<'_> {
+            async fn write(
+                &mut self,
+                _: syscall::Stream,
+                b: &[u8],
+            ) -> Result<usize, syscall::WriteError> {
+                Ok(b.len())
+            }
+            async fn read_input(&mut self, _: usize) -> Result<Bytes, syscall::Denied> {
+                Err(syscall::Denied)
+            }
+        }
+        impl syscall::Clock for MiniHost<'_> {
+            fn now_nanos(&self) -> u64 {
+                0
+            }
+            async fn sleep_until(&self, _: u64) {}
+        }
+        impl syscall::System for MiniHost<'_> {
+            fn realtime_nanos(&self) -> u64 {
+                0
+            }
+            fn set_realtime_nanos(&mut self, _: u64) -> Result<(), syscall::Denied> {
+                Err(syscall::Denied)
+            }
+            fn cpu_nanos(&self) -> u64 {
+                0
+            }
+            fn fill_random(&mut self, _: &mut [u8]) {}
+            fn memory(&self) -> syscall::MemoryTotals {
+                syscall::MemoryTotals {
+                    total_bytes: 0,
+                    free_bytes: 0,
+                }
+            }
+            fn process_count(&self) -> u32 {
+                2
+            }
+            fn kernel_version(&self) -> &str {
+                "test"
+            }
+        }
+        impl syscall::Tty for MiniHost<'_> {}
+        impl syscall::Drm<MiniRes> for MiniHost<'_> {}
+        impl syscall::Filesystem<MiniRes> for MiniHost<'_> {
+            fn file_access(&self, file: &FsDescriptor) -> FileAccess {
+                match (
+                    file.flags.contains(FsDescriptorFlags::READ),
+                    file.flags.contains(FsDescriptorFlags::WRITE),
+                ) {
+                    (true, true) => FileAccess::ReadWrite,
+                    (true, false) => FileAccess::ReadOnly,
+                    (false, true) => FileAccess::WriteOnly,
+                    (false, false) => FileAccess::PathOnly,
+                }
+            }
+            fn can_exec_file(&self, file: &FsDescriptor) -> bool {
+                self.container.filesystem().can_exec(&file.path)
+            }
+            fn same_file(&self, a: &FsDescriptor, b: &FsDescriptor) -> bool {
+                a.identity.is_some() && a.identity == b.identity
+            }
+            async fn stat_file(&self, file: &FsDescriptor) -> Result<FileStat, syscall::FsOpError> {
+                let info = self.container.filesystem().stat_descriptor(file).await?;
+                Ok(FileStat {
+                    dev: info.metadata.id.device.raw(),
+                    ino: info.metadata.id.inode,
+                    kind: NodeKind::File,
+                    permissions: info.unix.permissions,
+                    nlink: 1,
+                    uid: info.unix.uid,
+                    gid: info.unix.gid,
+                    rdev: info.rdev,
+                    size: info.metadata.size,
+                    access_nanos: 0,
+                    modified_nanos: 0,
+                    status_nanos: 0,
+                })
+            }
+            async fn read_at(
+                &self,
+                file: &FsDescriptor,
+                offset: u64,
+                max_bytes: usize,
+            ) -> Result<Bytes, syscall::FsOpError> {
+                self.container
+                    .filesystem()
+                    .read_descriptor_at(file, offset, max_bytes)
+                    .await
+            }
+            async fn write_at(
+                &mut self,
+                file: &FsDescriptor,
+                position: WritePosition,
+                bytes: &[u8],
+                creds: &Credentials,
+            ) -> Result<helios_hal::fs::Landed, syscall::FsOpError> {
+                let landed = self
+                    .container
+                    .filesystem()
+                    .write_at(&file.path, position, bytes, creds, 0, self.payer)
+                    .await?;
+                if landed.len > 0
+                    && let Some(id) = file.identity
+                {
+                    self.container.shared_files().apply_file_write(
+                        id.domain().raw(),
+                        id.local(),
+                        landed.offset,
+                        &bytes[..landed.len],
+                    );
+                }
+                Ok(landed)
+            }
+            async fn set_size_file(
+                &mut self,
+                file: &FsDescriptor,
+                size: u64,
+                creds: &Credentials,
+            ) -> Result<(), syscall::FsOpError> {
+                self.container
+                    .filesystem()
+                    .set_size(&file.path, size, creds, 0, self.payer)
+                    .await?;
+                if let Some(id) = file.identity {
+                    let key = (id.domain().raw(), id.local());
+                    self.container.shared_files().truncate(key.0, key.1, size);
+                    let page_u64 = PhysFrame::SIZE as u64;
+                    let eof_page = size.div_ceil(page_u64) * page_u64;
+                    let ranges = self.shared_mem.lock().pages_beyond_eof(key, eof_page);
+                    for (start, end) in ranges {
+                        let _ = self.space.discard(page_range(start, end - start));
+                    }
+                }
+                Ok(())
+            }
+            async fn sync(&self, _: &FsDescriptor, _: bool) -> Result<(), syscall::FsOpError> {
+                Ok(())
+            }
+        }
+        struct MiniThread;
+        impl syscall::Thread<MiniRes> for MiniThread {
+            fn thread_pointer(&self) -> u64 {
+                0
+            }
+            fn set_thread_pointer(&mut self, _: u64) -> Result<(), syscall::Denied> {
+                Err(syscall::Denied)
+            }
+            fn spawn_thread(
+                &mut self,
+                _: Process<MiniRes>,
+                _: syscall::SpawnedThread,
+            ) -> Result<(), syscall::SpawnError> {
+                unreachable!()
+            }
+        }
+
+        let user = VirtRange::new(
+            VirtAddr::new(PhysFrame::SIZE),
+            (1usize << 32) - PhysFrame::SIZE,
+        );
+        let space_a = Arc::new(NativeSpace::new(DummyTables, page, 1u64 << 32));
+        let space_b = Arc::new(NativeSpace::new(DummyTables, page, 1u64 << 32));
+        let shared_mem_a = Arc::new(Mutex::new(SharedMemoryTable::new()));
+        let shared_mem_b = Arc::new(Mutex::new(SharedMemoryTable::new()));
+
+        let insert_file = |descs: &mut Descriptors<MiniRes>, desc: FsDescriptor| -> u64 {
+            descs
+                .insert_entry(helios_unix::FileDescriptorEntry::new(
+                    helios_unix::FileDescriptor::File(helios_unix::OpenFile::new(desc)),
+                    false,
+                ))
+                .expect("insert fd") as u64
+        };
+        let make_proc = |pid: u32| {
+            let mut descs = syscall::standard_streams::<MiniRes>();
+            let fd_data = insert_file(&mut descs, open_container_desc("/data.bin", true));
+            let fd_shared = insert_file(&mut descs, open_container_desc("/shared.bin", true));
+            let fd_ro = insert_file(&mut descs, open_container_desc("/ro/assets.pak", false));
+            let fd_noexec = insert_file(&mut descs, open_container_desc("/noexec/lib.bin", false));
+            let proc = Process::with_descriptors(
+                Abi::X86_64,
+                NonZeroU32::new(pid).unwrap(),
+                0x50_0000,
+                descs,
+                Start::default(),
+            );
+            (proc, fd_data, fd_shared, fd_ro, fd_noexec)
+        };
+        let (mut proc_a, fd_data_a, fd_shared_a, fd_ro_a, fd_noexec_a) = make_proc(1);
+        let (mut proc_b, fd_data_b, fd_shared_b, fd_ro_b, _fd_noexec_b) = make_proc(2);
+
+        const SYS_MMAP: u64 = 9;
+        const SYS_MPROTECT: u64 = 10;
+        const SYS_MSYNC: u64 = 26;
+        const SYS_MADVISE: u64 = 28;
+        const SYS_FTRUNCATE: u64 = 77;
+        const PROT_READ: u64 = 1;
+        const PROT_RW: u64 = 3;
+        const PROT_RX: u64 = 5;
+        const MAP_SHARED: u64 = 0x01;
+        const MAP_PRIVATE: u64 = 0x02;
+        const MS_SYNC: u64 = 4;
+        const MADV_DONTNEED: u64 = 4;
+        const MADV_DONTFORK: u64 = 10;
+        const MADV_GUARD_INSTALL: u64 = 102;
+        const EACCES_NEG: u64 = (-13i64) as u64;
+
+        let run_syscall = |proc: &mut Process<MiniRes>,
+                           space: &Arc<NativeSpace<DummyTables>>,
+                           shared_mem: &Arc<Mutex<SharedMemoryTable>>,
+                           number: u64,
+                           arguments: [u64; 6]|
+         -> u64 {
+            let maps = proc.maps_source();
+            let mut memory = LinuxMemory {
+                space: &**space,
+                user,
+                stack_growth: None,
+                shared_mem: Some(&**shared_mem),
+                shared_files: Some(container.shared_files()),
+                swap: None,
+                backing: MiniBacking {
+                    space,
+                    shared_mem,
+                    container: &container,
+                    maps,
+                },
+            };
+            let mut host = MiniHost {
+                container: &container,
+                shared_mem,
+                space,
+                payer: &payer,
+            };
+            let mut thread = MiniThread;
+            match poll_ready(dispatch(
+                proc,
+                syscall::Call { number, arguments },
+                &mut memory,
+                &mut thread,
+                &mut host,
+            )) {
+                ControlFlow::Continue(syscall::SyscallOutcome::Return(v)) => v,
+                other => panic!("unexpected syscall outcome: {other:?}"),
+            }
+        };
+
+        // 1. Demand-paged MAP_PRIVATE: mapping 7 pages of a 4.1-page file commits ZERO frames!
+        let priv_a = run_syscall(
+            &mut proc_a,
+            &space_a,
+            &shared_mem_a,
+            SYS_MMAP,
+            [0x100_0000, 7 * page, PROT_RW, MAP_PRIVATE, fd_data_a, 0],
+        );
+        let priv_b = run_syscall(
+            &mut proc_b,
+            &space_b,
+            &shared_mem_b,
+            SYS_MMAP,
+            [0x100_0000, 7 * page, PROT_RW, MAP_PRIVATE, fd_data_b, 0],
+        );
+        assert_eq!(priv_a, 0x100_0000);
+        assert_eq!(priv_b, 0x100_0000);
+        assert_eq!(
+            space_a.resident_bytes(),
+            0,
+            "MAP_PRIVATE must not eagerly commit frames"
+        );
+        assert_eq!(
+            space_b.resident_bytes(),
+            0,
+            "MAP_PRIVATE must not eagerly commit frames"
+        );
+
+        // 2. Fault page 0 read-only in both processes: both share the exact same
+        //    physical frame from FilePageCache; untouched pages 1..3 remain uncommitted.
+        let fault_page = |proc: &Process<MiniRes>,
+                          space: &Arc<NativeSpace<DummyTables>>,
+                          shared_mem: &Arc<Mutex<SharedMemoryTable>>,
+                          addr: u64,
+                          for_write: bool| {
+            let vma = proc.lookup_vma(addr).ok_or(BackingFaultError::NotMapped)?;
+            poll_ready(resolve_backing_page_in_container(
+                &**space,
+                shared_mem,
+                &container,
+                &[],
+                vma,
+                VirtAddr::new(addr as usize),
+                for_write,
+            ))
+        };
+        fault_page(&proc_a, &space_a, &shared_mem_a, priv_a, false).expect("fault A p0");
+        fault_page(&proc_b, &space_b, &shared_mem_b, priv_b, false).expect("fault B p0");
+        let ptr_a0 = space_a
+            .resident_frame_ptr(VirtAddr::new(priv_a as usize))
+            .expect("p0 resident in A");
+        let ptr_b0 = space_b
+            .resident_frame_ptr(VirtAddr::new(priv_b as usize))
+            .expect("p0 resident in B");
+        assert_eq!(
+            ptr_a0, ptr_b0,
+            "two processes mapping the same file MAP_PRIVATE must share clean FilePageCache physical frame"
+        );
+        assert_eq!(space_a.resident_bytes(), page);
+        assert!(
+            space_a
+                .resident_frame_ptr(VirtAddr::new((priv_a + page) as usize))
+                .is_none()
+        );
+
+        // 3. Partial tail page 4 zero-fills past 500 bytes; page 5 beyond EOF -> BackingFaultError::Bus -> SIGBUS.
+        fault_page(&proc_a, &space_a, &shared_mem_a, priv_a + 4 * page, false)
+            .expect("fault partial tail page 4");
+        let mut tail = alloc::vec![0xFFu8; PhysFrame::SIZE];
+        space_a
+            .read(VirtAddr::new((priv_a + 4 * page) as usize), &mut tail)
+            .expect("read tail");
+        assert!(tail[..500].iter().all(|&b| b == b'T'));
+        assert!(
+            tail[500..].iter().all(|&b| b == 0),
+            "bytes past EOF must zero-fill"
+        );
+        assert_eq!(
+            fault_page(&proc_a, &space_a, &shared_mem_a, priv_a + 5 * page, false),
+            Err(BackingFaultError::Bus),
+            "page completely beyond EOF must raise SIGBUS"
+        );
+        let mut ctx = NativeTestContext {
+            entry: VirtAddr::new(0x40_0000),
+            stack: VirtAddr::new(0x50_0000),
+        };
+        let mut mem_a_bus = LinuxMemory {
+            space: &*space_a,
+            user,
+            stack_growth: None,
+            shared_mem: Some(&*shared_mem_a),
+            shared_files: Some(container.shared_files()),
+            swap: None,
+            backing: NoBackingResolver,
+        };
+        assert_eq!(
+            poll_ready(proc_a.deliver_bus_fault(priv_a + 5 * page, &mut ctx, &mut mem_a_bus, 0)),
+            SignalDelivery::Terminated {
+                signal: helios_unix::Signal::SIGBUS,
+                core_dumped: true,
+            }
+        );
+
+        // 4. MAP_PRIVATE write in A triggers COW to a distinct private frame; B & FilePageCache stay clean.
+        space_a
+            .resolve_fault(VirtAddr::new(priv_a as usize), PageFlags::WRITE)
+            .expect("COW write fault on A p0");
+        space_a
+            .write(VirtAddr::new(priv_a as usize), b"PRIVATE-WRITE-A!")
+            .expect("write A p0");
+        let ptr_a0_cow = space_a
+            .resident_frame_ptr(VirtAddr::new(priv_a as usize))
+            .expect("A p0 resident after COW");
+        assert_ne!(
+            ptr_a0_cow, ptr_b0,
+            "COW write must allocate a process-private frame"
+        );
+        let mut probe_b = [0u8; 16];
+        space_b
+            .read(VirtAddr::new(priv_b as usize), &mut probe_b)
+            .expect("read B p0");
+        assert_eq!(
+            &probe_b, &[b'A'; 16],
+            "B must still observe unmodified clean bytes"
+        );
+
+        // 5. MADV_DONTNEED on MAP_PRIVATE drops private frame immediately and next fault reloads shared clean frame!
+        assert_eq!(
+            run_syscall(
+                &mut proc_a,
+                &space_a,
+                &shared_mem_a,
+                SYS_MADVISE,
+                [priv_a, page, MADV_DONTNEED, 0, 0, 0],
+            ),
+            0
+        );
+        assert!(
+            space_a
+                .resident_frame_ptr(VirtAddr::new(priv_a as usize))
+                .is_none(),
+            "MADV_DONTNEED on demand-paged MAP_PRIVATE discards without eager reload"
+        );
+        fault_page(&proc_a, &space_a, &shared_mem_a, priv_a, false)
+            .expect("re-fault after MADV_DONTNEED");
+        assert_eq!(
+            space_a.resident_frame_ptr(VirtAddr::new(priv_a as usize)),
+            Some(ptr_b0),
+            "re-faulted page after MADV_DONTNEED shares clean FilePageCache frame again"
+        );
+        let mut probe_a = [0u8; 16];
+        space_a
+            .read(VirtAddr::new(priv_a as usize), &mut probe_a)
+            .expect("read A p0 after MADV_DONTNEED");
+        assert_eq!(&probe_a, &[b'A'; 16]);
+
+        // 6. MADV_GUARD_INSTALL returns EINVAL on file-backed mappings (Linux v6.12)
+        //    and installs guards on private anonymous mappings; MADV_DONTFORK is recorded.
+        const EINVAL_NEG: u64 = (-22i64) as u64;
+        const MAP_ANONYMOUS: u64 = 0x20;
+        assert_eq!(
+            run_syscall(
+                &mut proc_a,
+                &space_a,
+                &shared_mem_a,
+                SYS_MADVISE,
+                [priv_a + 2 * page, page, MADV_GUARD_INSTALL, 0, 0, 0],
+            ),
+            EINVAL_NEG,
+            "MADV_GUARD_INSTALL on file-backed VMA must return EINVAL per Linux v6.12"
+        );
+        let anon_a = run_syscall(
+            &mut proc_a,
+            &space_a,
+            &shared_mem_a,
+            SYS_MMAP,
+            [
+                0x180_0000,
+                2 * page,
+                PROT_RW,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+                u64::MAX,
+                0,
+            ],
+        );
+        assert_eq!(anon_a, 0x180_0000);
+        assert_eq!(
+            run_syscall(
+                &mut proc_a,
+                &space_a,
+                &shared_mem_a,
+                SYS_MADVISE,
+                [anon_a + page, page, MADV_GUARD_INSTALL, 0, 0, 0],
+            ),
+            0
+        );
+        assert_eq!(
+            space_a.resolve_fault(VirtAddr::new((anon_a + page) as usize), PageFlags::READ),
+            Err(NativeError::NotMapped),
+            "MADV_GUARD_INSTALL guard page must fault with NotMapped"
+        );
+        assert_eq!(
+            run_syscall(
+                &mut proc_a,
+                &space_a,
+                &shared_mem_a,
+                SYS_MADVISE,
+                [priv_a + 3 * page, page, MADV_DONTFORK, 0, 0, 0],
+            ),
+            0
+        );
+
+        // 7. Read-only mount MAP_SHARED | PROT_READ shares exact FilePageCache physical frames with zero eager commit.
+        let ro_a = run_syscall(
+            &mut proc_a,
+            &space_a,
+            &shared_mem_a,
+            SYS_MMAP,
+            [0x200_0000, 4 * page, PROT_READ, MAP_SHARED, fd_ro_a, 0],
+        );
+        let ro_b = run_syscall(
+            &mut proc_b,
+            &space_b,
+            &shared_mem_b,
+            SYS_MMAP,
+            [0x200_0000, 4 * page, PROT_READ, MAP_SHARED, fd_ro_b, 0],
+        );
+        assert_eq!(ro_a, 0x200_0000);
+        assert_eq!(ro_b, 0x200_0000);
+        assert!(
+            space_a
+                .resident_frame_ptr(VirtAddr::new(ro_a as usize))
+                .is_none()
+        );
+        fault_page(&proc_a, &space_a, &shared_mem_a, ro_a, false).expect("fault ro A");
+        fault_page(&proc_b, &space_b, &shared_mem_b, ro_b, false).expect("fault ro B");
+        assert_eq!(
+            space_a.resident_frame_ptr(VirtAddr::new(ro_a as usize)),
+            space_b.resident_frame_ptr(VirtAddr::new(ro_b as usize)),
+            "read-only mount MAP_SHARED must share exact immutable FilePageCache frame"
+        );
+
+        // 8. Writable MAP_SHARED: zero eager commit, cross-process write visibility,
+        //    concurrent write(2) coherence + msync dirty-run writeback, and ftruncate -> SIGBUS.
+        let sh_a = run_syscall(
+            &mut proc_a,
+            &space_a,
+            &shared_mem_a,
+            SYS_MMAP,
+            [0x300_0000, 2 * page, PROT_RW, MAP_SHARED, fd_shared_a, 0],
+        );
+        let sh_b = run_syscall(
+            &mut proc_b,
+            &space_b,
+            &shared_mem_b,
+            SYS_MMAP,
+            [0x300_0000, 2 * page, PROT_RW, MAP_SHARED, fd_shared_b, 0],
+        );
+        assert_eq!(sh_a, 0x300_0000);
+        assert_eq!(sh_b, 0x300_0000);
+        assert!(
+            space_a
+                .resident_frame_ptr(VirtAddr::new(sh_a as usize))
+                .is_none()
+        );
+        assert!(
+            space_b
+                .resident_frame_ptr(VirtAddr::new(sh_b as usize))
+                .is_none()
+        );
+
+        fault_page(&proc_a, &space_a, &shared_mem_a, sh_a, true).expect("fault sh_a p0");
+        fault_page(&proc_b, &space_b, &shared_mem_b, sh_b, false).expect("fault sh_b p0");
+        space_a
+            .write(VirtAddr::new(sh_a as usize), b"MMAP-SHARED-DIRT")
+            .expect("write sh_a");
+        let mut sh_seen = [0u8; 16];
+        space_b
+            .read(VirtAddr::new(sh_b as usize), &mut sh_seen)
+            .expect("read sh_b");
+        assert_eq!(&sh_seen, b"MMAP-SHARED-DIRT");
+
+        // Concurrent write(2) updates [2048..2064] and invalidates FilePageCache.
+        let sh_desc = open_container_desc("/shared.bin", true);
+        let landed = poll_ready(container.filesystem().write_at(
+            &sh_desc.path,
+            WritePosition::At(2048),
+            b"CONCURRENT-WRITE",
+            &creds,
+            0,
+            &payer,
+        ))
+        .expect("concurrent write_at");
+        assert_eq!(landed.len, 16);
+        let sh_id = sh_desc.identity.expect("shared.bin identity");
+        container.shared_files().apply_file_write(
+            sh_id.domain().raw(),
+            sh_id.local(),
+            2048,
+            b"CONCURRENT-WRITE",
+        );
+
+        // msync(MS_SYNC) flushes only the MAP_SHARED dirty run [0..16] without clobbering [2048..2064].
+        assert_eq!(
+            run_syscall(
+                &mut proc_a,
+                &space_a,
+                &shared_mem_a,
+                SYS_MSYNC,
+                [sh_a, 2 * page, MS_SYNC, 0, 0, 0],
+            ),
+            0
+        );
+        let flushed_head = poll_ready(container.filesystem().read_at("/shared.bin", 0, 16))
+            .expect("read head after msync");
+        let flushed_mid = poll_ready(container.filesystem().read_at("/shared.bin", 2048, 16))
+            .expect("read mid after msync");
+        assert_eq!(&flushed_head[..], b"MMAP-SHARED-DIRT");
+        assert_eq!(&flushed_mid[..], b"CONCURRENT-WRITE");
+
+        // ftruncate(fd_shared, 4096) invalidates page 1 -> next access raises SIGBUS.
+        fault_page(&proc_a, &space_a, &shared_mem_a, sh_a + page, false)
+            .expect("fault sh_a p1 before truncate");
+        assert_eq!(
+            run_syscall(
+                &mut proc_a,
+                &space_a,
+                &shared_mem_a,
+                SYS_FTRUNCATE,
+                [fd_shared_a, page, 0, 0, 0, 0],
+            ),
+            0
+        );
+        assert!(
+            space_a
+                .resident_frame_ptr(VirtAddr::new((sh_a + page) as usize))
+                .is_none(),
+            "ftruncate must discard mapped MAP_SHARED page beyond new EOF"
+        );
+        assert_eq!(
+            fault_page(&proc_a, &space_a, &shared_mem_a, sh_a + page, false),
+            Err(BackingFaultError::Bus),
+            "accessing truncated page beyond EOF must raise SIGBUS"
+        );
+
+        // 9. Authority check: /noexec mount denies PROT_EXEC mmap with EPERM
+        //    and mprotect(PROT_EXEC) with EACCES per Linux do_mmap/do_mprotect_pkey.
+        const EPERM_NEG: u64 = (-1i64) as u64;
+        assert_eq!(
+            run_syscall(
+                &mut proc_a,
+                &space_a,
+                &shared_mem_a,
+                SYS_MMAP,
+                [0x400_0000, page, PROT_RX, MAP_PRIVATE, fd_noexec_a, 0],
+            ),
+            EPERM_NEG
+        );
+        let noexec_ro = run_syscall(
+            &mut proc_a,
+            &space_a,
+            &shared_mem_a,
+            SYS_MMAP,
+            [0x400_0000, page, PROT_READ, MAP_PRIVATE, fd_noexec_a, 0],
+        );
+        assert_eq!(noexec_ro, 0x400_0000);
+        assert_eq!(
+            run_syscall(
+                &mut proc_a,
+                &space_a,
+                &shared_mem_a,
+                SYS_MPROTECT,
+                [noexec_ro, page, PROT_RX, 0, 0, 0],
+            ),
+            EACCES_NEG
+        );
+
+        container.page_cache().clear();
+    }
+
+    #[test]
+    fn demand_paged_elf_pt_load_and_interp_share_frames_zero_fill_bss_and_cow_data() {
+        use helios_hal::fs::{
+            FileSystem as _, FilledWrite as _, FsPath, OpenFlags, PreparedWrite as _, WritePosition,
+        };
+        use helios_linux::syscall::{Credentials, UtsField};
+
+        use crate::linux_container::{
+            ContainerConfig, ContainerId, ContainerMountSharing, ContainerMountSpec, LinuxContainer,
+        };
+        use crate::test_support::{UnsupportedStorage, test_root_entropy};
+        use crate::vfs::{BOOT_DEVICE, MountTable, Namespace, SharedOwner};
+        use crate::{
+            BootFs, DirectoryAuthorityRights, EmbeddedBootFs, ProcessAuthority, StoragePayer,
+        };
+
+        ensure_pool();
+        let page = PhysFrame::SIZE as u64;
+        let payer = StoragePayer::for_test();
+
+        let mut main_elf = alloc::vec![0u8; 3 * PhysFrame::SIZE];
+        let interp_path = b"/lib/ld-demand.so\0";
+        main_elf[0x300..0x300 + interp_path.len()].copy_from_slice(interp_path);
+        main_elf[0x1000..0x2000].fill(0xC3);
+        main_elf[0x2000..0x2200].fill(0xAB);
+        main_elf[0x2200..0x3000].fill(0xDD);
+
+        let push_phdr = |buf: &mut Vec<[u8; 56]>,
+                         p_type: u32,
+                         p_flags: u32,
+                         p_offset: u64,
+                         p_vaddr: u64,
+                         p_filesz: u64,
+                         p_memsz: u64,
+                         p_align: u64| {
+            let mut h = [0u8; 56];
+            h[0..4].copy_from_slice(&p_type.to_le_bytes());
+            h[4..8].copy_from_slice(&p_flags.to_le_bytes());
+            h[8..16].copy_from_slice(&p_offset.to_le_bytes());
+            h[16..24].copy_from_slice(&p_vaddr.to_le_bytes());
+            h[24..32].copy_from_slice(&p_vaddr.to_le_bytes());
+            h[32..40].copy_from_slice(&p_filesz.to_le_bytes());
+            h[40..48].copy_from_slice(&p_memsz.to_le_bytes());
+            h[48..56].copy_from_slice(&p_align.to_le_bytes());
+            buf.push(h);
+        };
+        let mut phdrs = Vec::new();
+        push_phdr(
+            &mut phdrs,
+            3, /* PT_INTERP */
+            4,
+            0x300,
+            0x300,
+            interp_path.len() as u64,
+            interp_path.len() as u64,
+            1,
+        );
+        push_phdr(&mut phdrs, 1, 5, 0, 0, 2 * page, 2 * page, page);
+        push_phdr(&mut phdrs, 1, 6, 2 * page, 3 * page, 512, 2 * page, page);
+
+        main_elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        main_elf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        main_elf[18..20].copy_from_slice(&Abi::X86_64.elf_machine().to_le_bytes());
+        main_elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        main_elf[24..32].copy_from_slice(&0x1000u64.to_le_bytes()); // entry
+        main_elf[32..40].copy_from_slice(&64u64.to_le_bytes()); // phoff
+        main_elf[52..54].copy_from_slice(&64u16.to_le_bytes());
+        main_elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        main_elf[56..58].copy_from_slice(&(phdrs.len() as u16).to_le_bytes());
+        for (i, h) in phdrs.iter().enumerate() {
+            main_elf[64 + i * 56..64 + (i + 1) * 56].copy_from_slice(h);
+        }
+
+        // Build a 2-page ET_DYN interpreter with full-page RO/RX .text so both
+        // processes share its clean FilePageCache physical frames directly.
+        let mut interp_elf = alloc::vec![0u8; 2 * PhysFrame::SIZE];
+        interp_elf[0x1000..0x2000].fill(0x90);
+        let mut interp_phdrs = Vec::new();
+        push_phdr(&mut interp_phdrs, 1, 5, 0, 0, 2 * page, 2 * page, page);
+        interp_elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        interp_elf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        interp_elf[18..20].copy_from_slice(&Abi::X86_64.elf_machine().to_le_bytes());
+        interp_elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        interp_elf[24..32].copy_from_slice(&0x1000u64.to_le_bytes());
+        interp_elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+        interp_elf[52..54].copy_from_slice(&64u16.to_le_bytes());
+        interp_elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        interp_elf[56..58].copy_from_slice(&(interp_phdrs.len() as u16).to_le_bytes());
+        interp_elf[64..64 + 56].copy_from_slice(&interp_phdrs[0]);
+
+        let boot_fs = BootFs::new(EmbeddedBootFs::new(&[], &[]), BOOT_DEVICE);
+        let host_ns = Namespace::<UnsupportedStorage>::new(MountTable::new(boot_fs, 8));
+        let root_fs = host_ns.resolve("/").expect("resolve host root");
+        poll_ready(async {
+            for dir in ["root", "root/bin", "root/lib"] {
+                root_fs
+                    .fs()
+                    .create_directory(FsPath::new(dir).expect("dir"), 0, &payer)
+                    .await
+                    .expect("mkdir");
+            }
+            for (rel, bytes) in [
+                ("root/bin/app", main_elf.as_slice()),
+                ("root/lib/ld-demand.so", interp_elf.as_slice()),
+            ] {
+                let path = FsPath::new(rel).expect("path");
+                root_fs
+                    .fs()
+                    .open(path, OpenFlags::CREATE | OpenFlags::TRUNCATE, 0, &payer)
+                    .await
+                    .expect("create elf");
+                let prep = root_fs
+                    .fs()
+                    .prepare_write(path, WritePosition::At(0), bytes.len(), 0, &payer)
+                    .await
+                    .expect("prep elf write");
+                prep.fill(|off, dst| dst.copy_from_slice(&bytes[off..off + dst.len()]))
+                    .submit()
+                    .await
+                    .expect("submit elf write");
+            }
+        });
+
+        let root_auth = ProcessAuthority::root();
+        let container = Arc::new(
+            poll_ready(LinuxContainer::create(
+                ContainerId::new(core::num::NonZeroU64::new(11).unwrap()),
+                &root_auth,
+                &host_ns,
+                ProcessAuthority::root(),
+                ContainerConfig {
+                    root: ContainerMountSpec {
+                        source_path: String::from("/root"),
+                        target_path: String::from("/"),
+                        rights: DirectoryAuthorityRights::READ | DirectoryAuthorityRights::EXECUTE,
+                        sharing: ContainerMountSharing::Shared,
+                    },
+                    mounts: Vec::new(),
+                    shared_owner: SharedOwner { uid: 0, gid: 0 },
+                    credentials: Credentials::root(),
+                    hostname: UtsField::from_bytes(b"elf-demand").unwrap(),
+                    domainname: UtsField::from_bytes(b"").unwrap(),
+                },
+            ))
+            .expect("create elf container"),
+        );
+
+        let cpu = NativeTestCpu {
+            isa: helios_hal::native::InstructionSet::X86_64,
+            user_end: 1usize << 32,
+        };
+        let entropy = test_root_entropy();
+        let creds = Credentials::root();
+
+        let (exec_path, exec_desc, exec_size, exec_head) = poll_ready(
+            container
+                .filesystem()
+                .open_executable_at("/", "/bin/app", &creds),
+        )
+        .expect("open executable");
+        assert_eq!(exec_size, main_elf.len() as u64);
+        assert!(exec_head.len() <= PhysFrame::SIZE);
+
+        let loaded = poll_ready(LinuxExecutable::load_file_in_container(
+            &cpu,
+            &container,
+            "/",
+            exec_desc,
+            exec_size,
+            exec_head,
+            Some(exec_path),
+            &creds,
+        ))
+        .expect("load demand ELF");
+
+        type ElfTestRes = LinuxResources<crate::test_support::TestNetworkService, crate::NoVsock>;
+        let map_proc = |pid: u32| {
+            let mapped = poll_ready(map_linux_image(
+                &cpu,
+                &entropy,
+                container.filesystem(),
+                &loaded,
+                &[String::from("/bin/app")],
+                &[],
+                &creds,
+                false,
+            ))
+            .expect("map demand ELF");
+            let proc = Process::<ElfTestRes>::new(
+                Abi::X86_64,
+                NonZeroU32::new(pid).unwrap(),
+                mapped.program_break,
+            );
+            for vma in &mapped.initial_vmas {
+                proc.register_private_file_vma(
+                    vma.start,
+                    vma.len,
+                    vma.file.clone(),
+                    vma.file_offset,
+                    vma.file_limit,
+                    vma.may_exec,
+                    vma.writable,
+                );
+            }
+            (mapped, proc)
+        };
+
+        let (mapped_a, proc_a) = map_proc(1);
+        let (mapped_b, proc_b) = map_proc(2);
+        let shared_mem_a = Mutex::new(SharedMemoryTable::new());
+        let shared_mem_b = Mutex::new(SharedMemoryTable::new());
+
+        let main_text_base = mapped_a
+            .maps
+            .iter()
+            .find(|m| m.pathname == "/bin/app" && m.executable)
+            .expect("main .text map")
+            .start;
+        let main_data_base = mapped_a
+            .maps
+            .iter()
+            .find(|m| m.pathname == "/bin/app" && m.writable)
+            .expect("main .data map")
+            .start;
+        let main_bss_page = main_data_base + page;
+        let interp_base = mapped_a
+            .maps
+            .iter()
+            .find(|m| m.pathname == "[interp]")
+            .expect("interp map")
+            .start;
+
+        // 1. Immediately after exec, zero ELF / interpreter pages are committed!
+        for addr in [
+            main_text_base,
+            main_text_base + page,
+            main_data_base,
+            main_bss_page,
+            interp_base,
+        ] {
+            assert!(
+                mapped_a
+                    .space
+                    .resident_frame_ptr(VirtAddr::new(addr as usize))
+                    .is_none(),
+                "ELF page at {addr:#x} must remain uncommitted until touched"
+            );
+        }
+
+        // 2. Fault .text page 1 and interpreter page 0 in both A and B -> exact physical frame sharing!
+        let fault_elf = |proc: &Process<ElfTestRes>,
+                         space: &NativeSpace<DummyTables>,
+                         sm: &Mutex<SharedMemoryTable>,
+                         addr: u64,
+                         for_write: bool| {
+            let vma = proc.lookup_vma(addr).expect("ELF VMA exists");
+            poll_ready(resolve_backing_page_in_container(
+                space,
+                sm,
+                &container,
+                &[],
+                vma,
+                VirtAddr::new(addr as usize),
+                for_write,
+            ))
+            .expect("fault ELF page")
+        };
+        fault_elf(
+            &proc_a,
+            &mapped_a.space,
+            &shared_mem_a,
+            main_text_base + page,
+            false,
+        );
+        fault_elf(
+            &proc_b,
+            &mapped_b.space,
+            &shared_mem_b,
+            main_text_base + page,
+            false,
+        );
+        assert_eq!(
+            mapped_a
+                .space
+                .resident_frame_ptr(VirtAddr::new((main_text_base + page) as usize)),
+            mapped_b
+                .space
+                .resident_frame_ptr(VirtAddr::new((main_text_base + page) as usize)),
+            "two processes executing the same ELF must share .text physical frames"
+        );
+        assert!(
+            mapped_a
+                .space
+                .resident_frame_ptr(VirtAddr::new(main_text_base as usize))
+                .is_none()
+        );
+        let mut text_byte = [0u8; 4];
+        mapped_a
+            .space
+            .read(
+                VirtAddr::new((main_text_base + page) as usize),
+                &mut text_byte,
+            )
+            .expect("read .text");
+        assert_eq!(text_byte, [0xC3; 4]);
+
+        fault_elf(&proc_a, &mapped_a.space, &shared_mem_a, interp_base, false);
+        fault_elf(&proc_b, &mapped_b.space, &shared_mem_b, interp_base, false);
+        assert_eq!(
+            mapped_a
+                .space
+                .resident_frame_ptr(VirtAddr::new(interp_base as usize)),
+            mapped_b
+                .space
+                .resident_frame_ptr(VirtAddr::new(interp_base as usize)),
+            "two processes using the same PT_INTERP must share interpreter physical frames"
+        );
+
+        // 3. Partial .data/.bss tail page: first 512 bytes = 0xAB, remaining 3584 bytes = 0x00
+        //    (clamped by file_limit despite 0xDD bytes following p_filesz in the ELF file!).
+        fault_elf(
+            &proc_a,
+            &mapped_a.space,
+            &shared_mem_a,
+            main_data_base,
+            false,
+        );
+        fault_elf(
+            &proc_b,
+            &mapped_b.space,
+            &shared_mem_b,
+            main_data_base,
+            false,
+        );
+        let mut data_page = alloc::vec![0xFFu8; PhysFrame::SIZE];
+        mapped_a
+            .space
+            .read(VirtAddr::new(main_data_base as usize), &mut data_page)
+            .expect("read .data");
+        assert!(data_page[..512].iter().all(|&b| b == 0xAB));
+        assert!(
+            data_page[512..].iter().all(|&b| b == 0),
+            "bytes past p_filesz in partial .data/.bss page must zero-fill even when file continues"
+        );
+
+        // 4. Writing .data in A does not affect B.
+        mapped_a
+            .space
+            .write(VirtAddr::new(main_data_base as usize), b"PROC-A-DATA!")
+            .expect("write A .data");
+        let mut b_head = [0u8; 12];
+        mapped_b
+            .space
+            .read(VirtAddr::new(main_data_base as usize), &mut b_head)
+            .expect("read B .data");
+        assert_eq!(&b_head, &[0xAB; 12]);
+
+        // 5. Pure anonymous .bss page faults in zero-filled on demand.
+        mapped_a
+            .space
+            .resolve_fault(VirtAddr::new(main_bss_page as usize), PageFlags::READ)
+            .expect("fault pure .bss");
+        let mut bss_probe = [0xFFu8; 64];
+        mapped_a
+            .space
+            .read(VirtAddr::new(main_bss_page as usize), &mut bss_probe)
+            .expect("read .bss");
+        assert!(bss_probe.iter().all(|&b| b == 0));
+
+        // 6. Live /proc/<pid>/maps preserves ELF and interpreter pathnames!
+        let user = cpu.user_range();
+        let live_maps = build_live_proc_maps(
+            &*mapped_a.space,
+            user,
+            &mapped_a.maps,
+            &proc_a.maps_source().snapshot(),
+        );
+        assert!(
+            live_maps
+                .iter()
+                .any(|m| m.start == main_text_base && m.pathname == "/bin/app"),
+            "live /proc/maps must preserve /bin/app pathname: {live_maps:?}"
+        );
+        assert!(
+            live_maps
+                .iter()
+                .any(|m| m.start == interp_base && m.pathname == "[interp]"),
+            "live /proc/maps must preserve [interp] pathname: {live_maps:?}"
+        );
+
+        container.page_cache().clear();
     }
 }

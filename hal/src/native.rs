@@ -586,10 +586,37 @@ pub unsafe trait UserSpace: Send + Sync + 'static {
         self.map_anywhere(hint, byte_len, flags)
     }
 
+    /// Whether this address space raises [`NativeError::BackingFault`] for
+    /// uncommitted [`RegionKind::PrivateFile`] and [`RegionKind::Shared`]
+    /// pages, enabling lazy demand-paged backing resolution.
+    fn supports_demand_backing(&self) -> bool {
+        false
+    }
+
+    /// Returns the page-aligned address of the first uncommitted page inside
+    /// `range` that belongs to a backing-fault region
+    /// ([`RegionKind::PrivateFile`] or [`RegionKind::Shared`]), if any.
+    fn first_backing_fault_in(&self, _range: VirtRange) -> Option<VirtAddr> {
+        None
+    }
+
     /// Installs `frame` as a shared writable frame at mapped page `base`,
     /// preserving the region's user flags (including `WRITE` when set) and
     /// keeping the frame shared across [`Self::clone_cow`].
     fn attach_shared_frame(
+        &self,
+        _base: VirtAddr,
+        _frame: Arc<SharedFrame>,
+    ) -> Result<(), NativeError> {
+        Err(NativeError::NotMapped)
+    }
+
+    /// Installs `frame` as a read-only copy-on-write frame at mapped
+    /// uncommitted page `base`. The hardware translation drops
+    /// [`PageFlags::WRITE`] even when the region allows writes, so any write
+    /// faults and copies onto a private frame without mutating `frame`, while
+    /// clean reads and instruction fetches share `frame` across address spaces.
+    fn attach_cow_frame(
         &self,
         _base: VirtAddr,
         _frame: Arc<SharedFrame>,
@@ -891,7 +918,19 @@ unsafe impl UserSpace for Infallible {
         match *self {}
     }
 
+    fn supports_demand_backing(&self) -> bool {
+        match *self {}
+    }
+
+    fn first_backing_fault_in(&self, _: VirtRange) -> Option<VirtAddr> {
+        match *self {}
+    }
+
     fn attach_shared_frame(&self, _: VirtAddr, _: Arc<SharedFrame>) -> Result<(), NativeError> {
+        match *self {}
+    }
+
+    fn attach_cow_frame(&self, _: VirtAddr, _: Arc<SharedFrame>) -> Result<(), NativeError> {
         match *self {}
     }
 

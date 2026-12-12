@@ -942,6 +942,18 @@ where
             .map_err(|error| map_write_error(crate::wasmtime_adapter::wasi::fs_error_code(error)))?
         {
             WriteProgress::Done(landed) => {
+                if landed.len > 0
+                    && let Some(cache) = resolved.page_cache()
+                    && cache.has_cached_or_in_flight()
+                    && let Ok(meta) =
+                        helios_hal::fs::FileSystem::stat(resolved.fs(), resolved.path()).await
+                {
+                    cache.invalidate_range(
+                        crate::FileCacheKey::new(meta.id.device, meta.id.inode),
+                        landed.offset,
+                        landed.len as u64,
+                    );
+                }
                 if landed.len != total_len {
                     return Err(map_aot_fs_error(fs_types::ErrorCode::InsufficientSpace));
                 }

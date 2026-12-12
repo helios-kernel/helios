@@ -23,6 +23,7 @@ use helios_hal::vmm::SwapToken;
 use spin::{Mutex, Once};
 
 use super::SwapHandle;
+use crate::memory::FilePageCache;
 use crate::memory::owner::MemoryOwner;
 
 struct RegisteredEntry<Space> {
@@ -36,6 +37,7 @@ struct NativeSpaceRegistryInner<Space> {
     spaces: Mutex<BTreeMap<u64, RegisteredEntry<Space>>>,
     teardown_orphans: Mutex<Vec<SwapToken>>,
     swap_handle: Once<SwapHandle>,
+    page_cache: Once<FilePageCache>,
 }
 
 /// Concrete, zero-`dyn` registry of live native user address spaces shared
@@ -66,6 +68,7 @@ impl<Space> NativeSpaceRegistry<Space> {
                 spaces: Mutex::new(BTreeMap::new()),
                 teardown_orphans: Mutex::new(Vec::new()),
                 swap_handle: Once::new(),
+                page_cache: Once::new(),
             }),
         }
     }
@@ -80,6 +83,18 @@ impl<Space> NativeSpaceRegistry<Space> {
     /// The [`SwapHandle`] attached to this registry, if swap is online.
     pub fn swap_handle(&self) -> Option<SwapHandle> {
         self.inner.swap_handle.get().cloned()
+    }
+
+    /// Attaches the machine's [`FilePageCache`] so [`SwapService`](super::SwapService)
+    /// reclaims clean cached file pages under user-memory pressure before
+    /// swapping out anonymous process memory.
+    pub fn attach_page_cache(&self, page_cache: FilePageCache) {
+        self.inner.page_cache.call_once(|| page_cache);
+    }
+
+    /// The [`FilePageCache`] attached to this registry, if any.
+    pub fn page_cache(&self) -> Option<&FilePageCache> {
+        self.inner.page_cache.get()
     }
 
     /// Registers a live native user address space with `owner` and initial

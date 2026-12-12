@@ -1561,13 +1561,15 @@ extern "C" fn aarch64_kernel_main() -> ! {
         enable_spi(sound.interrupt, sound.trigger);
         routes.set_sound(sound.interrupt, sound.device);
     }
+    let native_spaces = kernel.native_spaces();
+    native_spaces.attach_page_cache(debug_state.root_namespace().page_cache().clone());
     let (swap_handle, swap_disk) = helios_kernel::install_swap::<_, block::SwapBackend>(
         kernel.spawner(),
         kernel.timer(),
         cpu,
         debug_state.uptime_clock(),
         debug_state.instance_registry(),
-        kernel.native_spaces(),
+        native_spaces,
     );
     debug_state.install_swap(swap_handle);
     for block in block::install(

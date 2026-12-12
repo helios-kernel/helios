@@ -3392,6 +3392,34 @@ impl<StorageImpl: crate::Storage> Preview1ChunkedFile for ResolvedFileChunks<'_,
             Err(refusal) => return Ok(Err(refusal)),
         };
         let landed = gather.submit_staged(memory, write).await?;
+        let landed = match landed {
+            Ok(landed) => {
+                if landed.len > 0
+                    && let Some(cache) = self.file.page_cache()
+                    && cache.has_cached_or_in_flight()
+                {
+                    let meta = match self.file.open() {
+                        Some(handle) => {
+                            helios_hal::fs::FileSystem::stat_handle(self.file.fs(), handle)
+                                .await
+                                .ok()
+                        }
+                        None => helios_hal::fs::FileSystem::stat(self.file.fs(), self.file.path())
+                            .await
+                            .ok(),
+                    };
+                    if let Some(meta) = meta {
+                        cache.invalidate_range(
+                            crate::FileCacheKey::new(meta.id.device, meta.id.inode),
+                            landed.offset,
+                            landed.len as u64,
+                        );
+                    }
+                }
+                Ok(landed)
+            }
+            Err(error) => Err(error),
+        };
         Ok(landed.map_err(wasi_fs::fs_error_code).and_then(|landed| {
             Ok(ChunkLanded {
                 end: landed.end().ok_or(fs_types::ErrorCode::Overflow)?,

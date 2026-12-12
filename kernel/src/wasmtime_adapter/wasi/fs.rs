@@ -372,6 +372,15 @@ where
         .open(resolved.path(), open_mode, now, payer)
         .await
         .map_err(fs_error_code)?;
+    if open_mode.contains(OpenFlags::TRUNCATE)
+        && opened.metadata.kind == NodeKind::File
+        && let Some(cache) = resolved.page_cache()
+    {
+        cache.truncate(
+            crate::FileCacheKey::new(opened.metadata.id.device, opened.metadata.id.inode),
+            0,
+        );
+    }
     let kind = node_kind(opened.metadata.kind);
     let is_dir = opened.metadata.kind == helios_hal::fs::NodeKind::Directory;
     let hub = resolved.fs().watch_hub().clone();
@@ -881,7 +890,24 @@ where
             helios_hal::fs::write_with(fs, resolved.path(), position, len, now, payer, source).await
         }
     };
-    result.map_err(fs_error_code)
+    let landed = result.map_err(fs_error_code)?;
+    if landed.len > 0
+        && let Some(cache) = resolved.page_cache()
+        && cache.has_cached_or_in_flight()
+    {
+        let meta = match resolved.open() {
+            Some(handle) => fs.stat_handle(handle).await.ok(),
+            None => fs.stat(resolved.path()).await.ok(),
+        };
+        if let Some(meta) = meta {
+            cache.invalidate_range(
+                crate::FileCacheKey::new(meta.id.device, meta.id.inode),
+                landed.offset,
+                landed.len as u64,
+            );
+        }
+    }
+    Ok(landed)
 }
 
 pub(crate) async fn set_size<StorageImpl>(
@@ -901,7 +927,14 @@ where
         Some(handle) => fs.set_size_handle(handle, size, now, payer).await,
         None => fs.set_size(resolved.path(), size, now, payer).await,
     };
-    result.map_err(fs_error_code)
+    result.map_err(fs_error_code)?;
+    if let Some(id) = descriptor.identity {
+        namespace.page_cache().truncate(
+            crate::FileCacheKey::new(helios_hal::fs::DeviceId::new(id.domain().raw()), id.local()),
+            size,
+        );
+    }
+    Ok(())
 }
 
 /// Sets the times of the object `target` names; `None` leaves one alone.
