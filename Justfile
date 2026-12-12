@@ -269,7 +269,16 @@ miri-sync:
 loom-sync:
     #!/usr/bin/env bash
     set -euo pipefail
-    RUSTFLAGS="--cfg loom" cargo test -p helios-sync --features runtime --test loom
+    RUSTFLAGS="--cfg loom" cargo nextest run -p helios-sync --features runtime --test loom
+
+# Run `helios-sync` unit, state-machine, and multi-thread stress tests under
+# ThreadSanitizer with an instrumented `std`.
+tsan-sync:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    host_triple="$(rustc -vV | sed -n 's/^host: //p')"
+    CARGO_PROFILE_DEV_PANIC=unwind RUSTFLAGS="-Z sanitizer=thread" \
+        cargo nextest run -Z build-std --target "${host_triple}" -p helios-sync --features runtime
 
 test-libraries-user:
     #!/usr/bin/env bash
