@@ -1194,12 +1194,13 @@ where
         let max_frame_len = device.max_frame_len();
         // One NetworkShard per processor. Each shard owns an
         // independent Stack, socket slabs, DHCP/DNS state, and port
-        // allocator. Routes / ARP / neighbour entries are still
-        // per-shard (each Stack maintains its own caches off the
-        // RX path it observes); cross-shard route / DNS broadcasts
-        // are a follow-up. The `transaction_id` is staggered per
-        // shard so DHCP DISCOVER messages from different shards do
-        // not race over the same XID.
+        // allocator. Interface configuration runs on the default shard.
+        // The shared control plane lazily replicates addresses, routes,
+        // resolvers, neighbour entries and multicast memberships into
+        // every stack. A shard publishes what it learns back, with
+        // neighbour entries merged per address. Every Stack keeps a
+        // shard-local copy so packet processing does not read the shared
+        // control plane.
         let shard_count = pool.locality().processor_count();
         assert_eq!(
             shard_count,

@@ -17,6 +17,8 @@ pub mod abi;
 #[cfg(feature = "runtime")]
 pub mod elf;
 #[cfg(feature = "runtime")]
+pub mod seccomp;
+#[cfg(feature = "runtime")]
 pub mod signal_frame;
 #[cfg(feature = "runtime")]
 pub mod syscall;

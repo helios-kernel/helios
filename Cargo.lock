@@ -3635,6 +3635,7 @@ dependencies = [
  "object 0.41.0",
  "spin",
  "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]

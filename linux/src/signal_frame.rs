@@ -58,6 +58,7 @@ pub const CLD_KILLED: i32 = 2;
 pub const CLD_DUMPED: i32 = 3;
 pub const CLD_STOPPED: i32 = 5;
 pub const CLD_CONTINUED: i32 = 6;
+pub const SYS_SECCOMP: i32 = 1;
 
 /// Size of Linux `siginfo_t` (`SI_MAX_SIZE`, `include/uapi/asm-generic/siginfo.h`).
 pub const SIGINFO_SIZE: usize = 128;
@@ -140,6 +141,13 @@ pub enum SigInfoPayload {
     /// Queued user signal (`pidfd_send_signal` / `rt_sigqueueinfo` with custom
     /// `siginfo_t` carrying `si_pid`, `si_uid`, and `si_value`).
     Queue { pid: u32, uid: u32, value: u64 },
+    /// Seccomp `SECCOMP_RET_TRAP` `SIGSYS` (`SYS_SECCOMP`,
+    /// `include/uapi/asm-generic/siginfo.h` `_sigsys`).
+    Sys {
+        call_addr: u64,
+        syscall: i32,
+        arch: u32,
+    },
     /// Kernel-originated signal with no extra fields (`SI_KERNEL`, `SI_TIMER`).
     None,
 }
@@ -187,6 +195,21 @@ impl SigInfo {
             errno: 0,
             code: SI_TIMER,
             payload: SigInfoPayload::None,
+        }
+    }
+
+    /// Constructs `SIGSYS` `siginfo_t` for `SECCOMP_RET_TRAP`
+    /// (`kernel/signal.c` `force_sig_seccomp`).
+    pub const fn from_seccomp(call_addr: u64, syscall: i32, arch: u32, data: u16) -> Self {
+        Self {
+            signo: Signal::SIGSYS,
+            errno: data as i32,
+            code: SYS_SECCOMP,
+            payload: SigInfoPayload::Sys {
+                call_addr,
+                syscall,
+                arch,
+            },
         }
     }
 
@@ -284,6 +307,17 @@ impl SigInfo {
                 write_u32(&mut bytes, 20, uid);
                 write_u64(&mut bytes, 24, value);
             }
+            SigInfoPayload::Sys {
+                call_addr,
+                syscall,
+                arch,
+            } => {
+                // `struct _sigsys` in LP64 `siginfo_t`:
+                // `_call_addr` at offset 16 (8B), `_syscall` at 24 (4B), `_arch` at 28 (4B).
+                write_u64(&mut bytes, 16, call_addr);
+                write_i32(&mut bytes, 24, syscall);
+                write_u32(&mut bytes, 28, arch);
+            }
             SigInfoPayload::None => {}
         }
         bytes
@@ -314,6 +348,16 @@ impl SigInfo {
                 write_u32(&mut bytes, 16, uid);
                 write_i32(&mut bytes, 44, value as i32);
                 write_u64(&mut bytes, 48, value);
+            }
+            SigInfoPayload::Sys {
+                call_addr,
+                syscall,
+                arch,
+            } => {
+                // `struct signalfd_siginfo`: `ssi_syscall` at 84, `ssi_call_addr` at 88, `ssi_arch` at 96.
+                write_i32(&mut bytes, 84, syscall);
+                write_u64(&mut bytes, 88, call_addr);
+                write_u32(&mut bytes, 96, arch);
             }
             SigInfoPayload::None => {}
         }
