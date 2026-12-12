@@ -22,8 +22,10 @@ where
         restore: Box<CoreModuleRestore<Net, VsockImpl>>,
     },
     /// A Linux executable (`ET_EXEC` or `ET_DYN`) the native host runs.
+    /// Boxed because `LinuxExecutable` holds parsed ELF metadata and backing
+    /// descriptors while `ProgramExecutable` is moved through every launch path.
     #[cfg(feature = "linux")]
-    Linux(LinuxExecutable),
+    Linux(Box<LinuxExecutable>),
 }
 
 pub(super) struct CoreModuleRestore<
@@ -610,7 +612,7 @@ where
                         spawner,
                         launched_instance,
                         output_mode,
-                        executable,
+                        executable: *executable,
                     },
                     &timeline,
                 )

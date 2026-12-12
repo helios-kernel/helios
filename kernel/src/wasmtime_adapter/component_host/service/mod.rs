@@ -798,21 +798,17 @@ where
     StorageImpl: crate::Storage,
 {
     let mut current_path = path.to_owned();
-    let (final_path, bytes) = {
+    let (final_path, file_desc, file_size, head) = {
         let mut resolved = None;
         for depth in 0..=MAX_SHEBANG_DEPTH {
-            let (resolved_path, contents) = Box::pin(container.filesystem().read_executable_at(
-                base_dir,
-                &current_path,
-                creds,
-            ))
+            let (resolved_path, descriptor, file_size, head) = Box::pin(
+                container
+                    .filesystem()
+                    .open_executable_at(base_dir, &current_path, creds),
+            )
             .await
             .map_err(map_fs_op_error_to_program)?;
-            let bytes = match contents {
-                FileContents::Boot(boot) => Bytes::copy_from_slice(boot.as_slice()),
-                FileContents::Written(written) => written,
-            };
-            if let Some((interp, opt_arg)) = parse_shebang(&bytes) {
+            if let Some((interp, opt_arg)) = parse_shebang(&head) {
                 if depth == MAX_SHEBANG_DEPTH {
                     return Err(ProgramExecError {
                         kind: ProgramExecErrorKind::InvalidPath,
@@ -823,7 +819,7 @@ where
                 current_path = interp;
                 continue;
             }
-            resolved = Some((resolved_path, bytes));
+            resolved = Some((resolved_path, descriptor, file_size, head));
             break;
         }
         resolved.ok_or(ProgramExecError {
@@ -832,18 +828,20 @@ where
         })?
     };
     timeline.record(cpu, LaunchPhase::SourceRead);
-    if !is_linux_elf(&bytes) {
+    if !is_linux_elf(&head) {
         return Err(ProgramExecError {
             kind: ProgramExecErrorKind::InvalidBinary,
             detail: ProgramExecErrorDetail::LinuxImageInvalid(crate::LinuxImageRefusal::Malformed),
         });
     }
     timeline.record(cpu, LaunchPhase::LoadBegin);
-    let mut loaded = Box::pin(LinuxExecutable::load_in_container(
+    let mut loaded = Box::pin(LinuxExecutable::load_file_in_container(
         cpu,
         container,
         base_dir,
-        bytes,
+        file_desc,
+        file_size,
+        head,
         Some(final_path.clone()),
         creds,
     ))
@@ -2333,7 +2331,11 @@ where
         if let Some(container_launch) = launch.container.as_mut() {
             container_launch.credentials = Some(next_creds);
         }
-        self.spawn_loaded(exec_context, ProgramExecutable::Linux(executable), launch)
+        self.spawn_loaded(
+            exec_context,
+            ProgramExecutable::Linux(Box::new(executable)),
+            launch,
+        )
     }
 
     /// Loads a Linux executable strictly from `container`'s own filesystem,
@@ -2382,7 +2384,7 @@ where
         }
         self.exec_loaded_buffered(
             exec_context,
-            ProgramExecutable::Linux(executable),
+            ProgramExecutable::Linux(Box::new(executable)),
             stdin,
             launch,
         )
@@ -2489,7 +2491,11 @@ where
         if let Some(container_launch) = launch.container.as_mut() {
             container_launch.credentials = Some(next_creds);
         }
-        self.spawn_loaded(exec_context, ProgramExecutable::Linux(executable), launch)
+        self.spawn_loaded(
+            exec_context,
+            ProgramExecutable::Linux(Box::new(executable)),
+            launch,
+        )
     }
 
     /// Runs a Linux executable or `#!` script to completion inside a freshly
@@ -2540,7 +2546,7 @@ where
         }
         self.exec_loaded_buffered(
             exec_context,
-            ProgramExecutable::Linux(executable),
+            ProgramExecutable::Linux(Box::new(executable)),
             stdin,
             launch,
         )
@@ -2930,8 +2936,8 @@ where
                         detail: ProgramExecErrorDetail::HintNotAllowedForPrecompiledArtifact,
                     });
                 }
-                let loaded =
-                    LinuxExecutable::load(&exec_context.cpu, image).map(ProgramExecutable::Linux);
+                let loaded = LinuxExecutable::load(&exec_context.cpu, image)
+                    .map(|exec| ProgramExecutable::Linux(Box::new(exec)));
                 timeline.record(&self.inner.clock_cpu, LaunchPhase::LoadComplete);
                 return loaded;
             }

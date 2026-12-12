@@ -440,6 +440,58 @@ impl<'a, S: Storage> ContainerResolved<'a, S> {
 
     /// Checks that `creds` may execute this resolved regular file (enforcing
     /// mount `READ | EXECUTE` authority and private-mount `MAY_EXEC` DAC/ACL
+    /// rules) and opens it for demand-paged execution without copying the
+    /// entire binary into heap memory.
+    ///
+    /// Returns `(descriptor, file_size, initial_header_bytes)` where
+    /// `initial_header_bytes` holds at most the first 4 KiB of the file for
+    /// bounded `#!` / ELF64 header inspection.
+    pub async fn check_exec_and_open(
+        &self,
+        creds: &Credentials,
+    ) -> Result<(crate::FsDescriptor, u64, Bytes), FsOpError> {
+        let required = DirectoryAuthorityRights::READ | DirectoryAuthorityRights::EXECUTE;
+        if !self.authority_rights().contains(required) {
+            return Err(FsError::NotPermitted.into());
+        }
+        let meta = self.inode_meta().await?;
+        if meta.kind != NodeKind::File {
+            return Err(FsError::NotPermitted.into());
+        }
+        self.check_permission(creds, permissions::MAY_EXEC).await?;
+        let opened = self
+            .fs()
+            .open(
+                self.fs_path(),
+                OpenFlags::empty(),
+                0,
+                &crate::StoragePayer::kernel(),
+            )
+            .await?;
+        let file_size = opened.metadata.size;
+        let head_len = (file_size as usize).min(helios_hal::pmm::PhysFrame::SIZE);
+        let head = if head_len > 0 {
+            self.fs()
+                .read_handle_at(&opened.handle, 0, head_len)
+                .await?
+        } else {
+            Bytes::new()
+        };
+        let descriptor = crate::FsDescriptor {
+            path: self.container_path().to_owned(),
+            kind: crate::ComponentFsNodeKind::File,
+            flags: crate::FsDescriptorFlags::READ,
+            identity: Some(crate::vfs::object_identity(&opened.metadata)),
+            mount: self.mount_hold(),
+            open: Some(opened.handle),
+            drm: crate::vfs::DrmAttachment::NONE,
+            close_watch: None,
+        };
+        Ok((descriptor, file_size, head))
+    }
+
+    /// Checks that `creds` may execute this resolved regular file (enforcing
+    /// mount `READ | EXECUTE` authority and private-mount `MAY_EXEC` DAC/ACL
     /// rules) and reads its entire image (`fs/exec.c` `do_open_execat`).
     pub async fn check_exec_and_read(
         &self,
@@ -650,9 +702,150 @@ pub struct ContainerFilesystem<S: Storage> {
     ptys: PtyRegistry,
     fifos: FifoRegistry,
     proc_registry: ProcRegistry,
+    page_cache: crate::FilePageCache,
 }
 
 impl<S: Storage> ContainerFilesystem<S> {
+    /// Shared machine-wide clean file page cache backing this container's
+    /// mounts (keyed by stable `(DeviceId, inode)`).
+    pub fn page_cache(&self) -> &crate::FilePageCache {
+        &self.page_cache
+    }
+
+    /// Whether the mount backing `container_path` grants write access.
+    pub fn is_writable_path(&self, container_path: &str) -> bool {
+        self.resolve(container_path)
+            .is_ok_and(|resolved| resolved.grant().rights.contains(FileSystemRights::WRITE))
+    }
+
+    /// Stats an open container [`crate::FsDescriptor`], preferring its retained
+    /// [`crate::MountedOpenHandle`] when present so unlinked executables and
+    /// mapped files remain valid.
+    pub async fn stat_descriptor(
+        &self,
+        file: &crate::FsDescriptor,
+    ) -> Result<ContainerNodeInfo, FsOpError> {
+        let resolved = self.resolve(&file.path)?;
+        if let Some(handle) = file.open.as_ref() {
+            let metadata = resolved.fs().stat_handle(handle).await?;
+            let unix_md = resolved
+                .fs()
+                .unix_metadata(resolved.fs_path())
+                .await
+                .map_err(UnixFsError::into_fs_error)?;
+            let unix = resolved.container_view(metadata.kind, unix_md.attributes);
+            let rdev = if resolved.is_private() {
+                u64::from(unix_md.rdev)
+            } else {
+                0
+            };
+            return Ok(ContainerNodeInfo {
+                metadata,
+                unix,
+                rdev,
+                flags: resolved.flags(),
+                mount_point: resolved.mount_point().to_owned(),
+                grant: resolved.grant(),
+            });
+        }
+        Ok(resolved.describe().await?)
+    }
+
+    /// Reads up to `max_bytes` at `offset` from an open container
+    /// [`crate::FsDescriptor`], using its retained open handle when present.
+    pub async fn read_descriptor_at(
+        &self,
+        file: &crate::FsDescriptor,
+        offset: u64,
+        max_bytes: usize,
+    ) -> Result<Bytes, FsOpError> {
+        let resolved = self.resolve(&file.path)?;
+        resolved.require_read()?;
+        if let Some(handle) = file.open.as_ref() {
+            Ok(resolved
+                .fs()
+                .read_handle_at(handle, offset, max_bytes)
+                .await?)
+        } else {
+            Ok(resolved
+                .fs()
+                .read_at(resolved.fs_path(), offset, max_bytes)
+                .await?)
+        }
+    }
+
+    /// Loads one 4 KiB clean page at `page_index` for `file` through the
+    /// shared [`crate::FilePageCache`], returning an immutable
+    /// `Arc<SharedFrame>` allocated from the user memory pool.
+    pub async fn read_page_cached(
+        &self,
+        file: &crate::FsDescriptor,
+        page_index: u64,
+    ) -> Result<
+        Option<alloc::sync::Arc<helios_hal::native::SharedFrame>>,
+        crate::PageCacheError<FsOpError>,
+    > {
+        let Some(id) = file.identity else {
+            return Ok(None);
+        };
+        let resolved = self
+            .resolve(&file.path)
+            .map_err(|err| crate::PageCacheError::Io(err.into()))?;
+        resolved
+            .require_read()
+            .map_err(|err| crate::PageCacheError::Io(err.into()))?;
+        if !resolved.fs().is_page_cacheable() {
+            return Ok(None);
+        }
+        let key = crate::FileCacheKey::new(DeviceId::new(id.domain().raw()), id.local());
+        let frame = if let Some(handle) = file.open.as_ref() {
+            resolved
+                .fs()
+                .read_cached_handle_page(&self.page_cache, handle, key, page_index)
+                .await
+        } else {
+            resolved
+                .fs()
+                .read_cached_page(&self.page_cache, resolved.fs_path(), key, page_index)
+                .await
+        }
+        .map_err(|err| match err {
+            crate::PageCacheError::OutOfMemory => crate::PageCacheError::OutOfMemory,
+            crate::PageCacheError::Io(fs_err) => crate::PageCacheError::Io(fs_err.into()),
+        })?;
+        Ok(Some(frame))
+    }
+
+    /// Resolves `raw_path` relative to `base_dir` for `creds`, enforcing
+    /// directory search (`MAY_EXEC`), mount `READ | EXECUTE` authority, and
+    /// private-mount DAC/ACL `MAY_EXEC`, and opens it for demand-paged
+    /// execution without copying the entire file into heap memory.
+    pub async fn open_executable_at(
+        &self,
+        base_dir: &str,
+        raw_path: &str,
+        creds: &Credentials,
+    ) -> Result<(String, crate::FsDescriptor, u64, Bytes), FsOpError> {
+        let (resolved, trailing_slash) =
+            self.walk_path_for(base_dir, raw_path, true, creds).await?;
+        let meta = resolved.fs().stat(resolved.fs_path()).await?;
+        if meta.kind == NodeKind::Symlink {
+            return Err(FsError::Loop.into());
+        }
+        if meta.kind == NodeKind::Directory {
+            return Err(FsError::NotPermitted.into());
+        }
+        if trailing_slash {
+            return Err(FsError::NotDirectory.into());
+        }
+        if meta.kind != NodeKind::File {
+            return Err(FsError::NotPermitted.into());
+        }
+        let path = resolved.container_path().to_owned();
+        let (descriptor, file_size, head) = resolved.check_exec_and_open(creds).await?;
+        Ok((path, descriptor, file_size, head))
+    }
+
     /// Every mount visible inside this container.
     pub fn mounts(&self) -> &[ContainerMount<S>] {
         &self.mounts
@@ -1547,6 +1740,10 @@ impl<S: Storage> ContainerFilesystem<S> {
                         .fs()
                         .open(resolved.fs_path(), flags, now, payer)
                         .await?;
+                    if request.truncate && !is_proc {
+                        self.page_cache
+                            .truncate(crate::FileCacheKey::new(meta.id.device, meta.id.inode), 0);
+                    }
                 }
             }
             Err(FsError::NoEntry) => {
@@ -1674,6 +1871,15 @@ impl<S: Storage> ContainerFilesystem<S> {
         )
         .await?;
         if landed.len > 0 && !is_proc {
+            if self.page_cache.has_cached_or_in_flight()
+                && let Ok(meta) = resolved.fs().stat(resolved.fs_path()).await
+            {
+                self.page_cache.invalidate_range(
+                    crate::FileCacheKey::new(meta.id.device, meta.id.inode),
+                    landed.offset,
+                    landed.len as u64,
+                );
+            }
             resolved.strip_privs_on_write(creds, now, payer).await?;
         }
         Ok(landed)
@@ -1704,10 +1910,20 @@ impl<S: Storage> ContainerFilesystem<S> {
         } else {
             resolved.strip_privs_on_write(creds, now, payer).await?;
         }
-        Ok(resolved
+        resolved
             .fs()
             .set_size(resolved.fs_path(), size, now, payer)
-            .await?)
+            .await?;
+        if !is_proc
+            && self.page_cache.has_cached_or_in_flight()
+            && let Ok(meta) = resolved.fs().stat(resolved.fs_path()).await
+        {
+            self.page_cache.truncate(
+                crate::FileCacheKey::new(meta.id.device, meta.id.inode),
+                size,
+            );
+        }
+        Ok(())
     }
 
     /// Truncates or zero-extends the file at `raw_path` relative to `base_dir`.
@@ -1739,10 +1955,20 @@ impl<S: Storage> ContainerFilesystem<S> {
                 .await?;
             resolved.strip_privs_on_write(creds, now, payer).await?;
         }
-        Ok(resolved
+        resolved
             .fs()
             .set_size(resolved.fs_path(), size, now, payer)
-            .await?)
+            .await?;
+        if !is_proc
+            && self.page_cache.has_cached_or_in_flight()
+            && let Ok(meta) = resolved.fs().stat(resolved.fs_path()).await
+        {
+            self.page_cache.truncate(
+                crate::FileCacheKey::new(meta.id.device, meta.id.inode),
+                size,
+            );
+        }
+        Ok(())
     }
 
     /// Updates access/modified timestamps at `raw_path` relative to `base_dir`.
@@ -4088,6 +4314,7 @@ impl<S: Storage> LinuxContainer<S> {
                 ptys,
                 fifos,
                 proc_registry,
+                page_cache: caller_namespace.page_cache().clone(),
             },
             shared_owner: config.shared_owner,
             default_credentials,
@@ -4221,6 +4448,7 @@ impl<S: Storage> LinuxContainer<S> {
                 ptys,
                 fifos,
                 proc_registry,
+                page_cache: namespace.page_cache().clone(),
             },
             shared_owner,
             default_credentials,
@@ -4335,6 +4563,7 @@ impl<S: Storage> LinuxContainer<S> {
                 ptys,
                 fifos,
                 proc_registry,
+                page_cache: namespace.page_cache().clone(),
             },
             shared_owner,
             default_credentials,
@@ -4379,6 +4608,11 @@ impl<S: Storage> LinuxContainer<S> {
     /// Container-wide page cache for coherent file-backed `MAP_SHARED` mappings.
     pub fn shared_files(&self) -> &SharedFileCache {
         &self.shared_files
+    }
+
+    /// Machine-wide clean file page cache backing this container's mounts.
+    pub fn page_cache(&self) -> &crate::FilePageCache {
+        self.filesystem.page_cache()
     }
 
     /// Container-isolated `memfd_create(2)` registry.

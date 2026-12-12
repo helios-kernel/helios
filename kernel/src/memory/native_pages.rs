@@ -474,8 +474,19 @@ struct SharedObjectPage {
     /// Clean 4 KiB baseline frame allocated from the user memory pool for
     /// file-backed `MAP_SHARED` objects so writeback emits only modified byte
     /// ranges and never clobbers concurrent `write(2)` updates or untouched
-    /// bytes. `None` for anonymous shared objects.
-    clean: Option<SharedFrame>,
+    /// bytes. May initially share an immutable [`FilePageCache`] frame and
+    /// copy-on-write on mutation. `None` for anonymous shared objects.
+    clean: Option<Arc<SharedFrame>>,
+}
+
+fn ensure_clean_unique(clean: &mut Arc<SharedFrame>) -> Option<NonNull<u8>> {
+    if Arc::get_mut(clean).is_some() {
+        return Some(clean.as_ptr());
+    }
+    let copy = SharedPageObject::copy_frame(clean).ok()?;
+    let ptr = copy.as_ptr();
+    *clean = Arc::new(copy);
+    Some(ptr)
 }
 
 struct SharedObjectState {
@@ -521,6 +532,60 @@ impl SharedPageObject {
             }
         }
         Ok(frame)
+    }
+
+    /// Allocates a fresh user-pool [`SharedFrame`] containing an exact 4 KiB
+    /// copy of `source`.
+    pub fn copy_frame(source: &SharedFrame) -> Result<SharedFrame, NativeError> {
+        let frame = allocate_shared_frame()?;
+        // SAFETY: `source` and `frame` each own a valid, disjoint 4 KiB page.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                source.as_ptr().as_ptr(),
+                frame.as_ptr().as_ptr(),
+                PhysFrame::SIZE,
+            );
+        }
+        Ok(frame)
+    }
+
+    /// Allocates a fresh zeroed user-pool [`SharedFrame`] and copies the first
+    /// `valid_bytes` (clamped to `PhysFrame::SIZE`) from `source`, leaving the
+    /// remaining tail zero-filled (used for partial ELF `.data`/`.bss` pages).
+    pub fn copy_frame_prefix(
+        source: &SharedFrame,
+        valid_bytes: usize,
+    ) -> Result<SharedFrame, NativeError> {
+        let frame = allocate_shared_frame()?;
+        let n = valid_bytes.min(PhysFrame::SIZE);
+        if n > 0 {
+            // SAFETY: `source` and `frame` each own a valid, disjoint 4 KiB
+            // page and `n <= PhysFrame::SIZE`.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    source.as_ptr().as_ptr(),
+                    frame.as_ptr().as_ptr(),
+                    n,
+                );
+            }
+        }
+        Ok(frame)
+    }
+
+    /// Safely copies up to `dst.len()` bytes from an immutable [`SharedFrame`]
+    /// starting at `offset` (bounded to `PhysFrame::SIZE`), returning the count
+    /// of bytes copied.
+    pub fn read_frame_slice(source: &SharedFrame, offset: usize, dst: &mut [u8]) -> usize {
+        if offset >= PhysFrame::SIZE || dst.is_empty() {
+            return 0;
+        }
+        let n = dst.len().min(PhysFrame::SIZE - offset);
+        // SAFETY: `offset < PhysFrame::SIZE`, keeping `src_ptr` within the 4 KiB frame.
+        let src_ptr = unsafe { source.as_ptr().as_ptr().add(offset) };
+        // SAFETY: `offset + n <= PhysFrame::SIZE` and `source` stays alive for this call.
+        let src = unsafe { core::slice::from_raw_parts(src_ptr, n) };
+        dst[..n].copy_from_slice(src);
+        n
     }
 
     /// Creates an anonymous shared memory object (`MAP_SHARED | MAP_ANONYMOUS`,
@@ -571,7 +636,7 @@ impl SharedPageObject {
         }
         let frame = Arc::new(allocate_shared_frame()?);
         let clean = if state.track_dirty {
-            Some(allocate_shared_frame()?)
+            Some(Arc::new(allocate_shared_frame()?))
         } else {
             None
         };
@@ -620,7 +685,7 @@ impl SharedPageObject {
                     );
                 }
             }
-            Some(clean_frame)
+            Some(Arc::new(clean_frame))
         } else {
             None
         };
@@ -630,6 +695,52 @@ impl SharedPageObject {
             .pages
             .insert(page_index, SharedObjectPage { frame, clean });
         Ok(cloned)
+    }
+
+    /// Populates `page_index` from an already-loaded immutable clean `source`
+    /// frame (e.g. from [`crate::FilePageCache`]) if `page_index` is not yet
+    /// resident. Allocates a mutable live [`SharedFrame`] copied from `source`
+    /// and shares `source` directly as the clean baseline without duplicating
+    /// the baseline frame.
+    pub fn load_from_clean_frame(
+        &self,
+        page_index: u64,
+        source: Arc<SharedFrame>,
+    ) -> Result<Arc<SharedFrame>, NativeError> {
+        let mut state = self.inner.lock();
+        if let Some(slot) = state.pages.get(&page_index) {
+            return Ok(Arc::clone(&slot.frame));
+        }
+        let live = Arc::new(Self::copy_frame(&source)?);
+        let clean = if state.track_dirty {
+            Some(source)
+        } else {
+            None
+        };
+        let cloned = Arc::clone(&live);
+        state
+            .pages
+            .insert(page_index, SharedObjectPage { frame: live, clean });
+        Ok(cloned)
+    }
+
+    /// Returns whether `page_index` currently has a resident frame whose bytes
+    /// diverge from its clean baseline (unflushed `MAP_SHARED` modifications).
+    pub fn is_page_dirty(&self, page_index: u64) -> bool {
+        let state = self.inner.lock();
+        let Some(slot) = state.pages.get(&page_index) else {
+            return false;
+        };
+        let Some(clean) = &slot.clean else {
+            return false;
+        };
+        // SAFETY: both `slot.frame` and `clean` own valid 4 KiB direct-mapped frames.
+        let live_slice =
+            unsafe { core::slice::from_raw_parts(slot.frame.as_ptr().as_ptr(), PAGE as usize) };
+        // SAFETY: `clean` owns a valid 4 KiB direct-mapped frame while `state` is locked.
+        let clean_slice =
+            unsafe { core::slice::from_raw_parts(clean.as_ptr().as_ptr(), PAGE as usize) };
+        live_slice != clean_slice
     }
 
     /// Extracts all resident frames as uniquely owned `SharedFrame`s when this
@@ -651,14 +762,14 @@ impl SharedPageObject {
         if bytes.is_empty() {
             return;
         }
-        let state = self.inner.lock();
+        let mut state = self.inner.lock();
         let mut done = 0usize;
         while done < bytes.len() {
             let pos = file_offset.saturating_add(done as u64);
             let page_index = pos / PAGE;
             let into_page = (pos % PAGE) as usize;
             let step = (bytes.len() - done).min(PAGE as usize - into_page);
-            if let Some(slot) = state.pages.get(&page_index) {
+            if let Some(slot) = state.pages.get_mut(&page_index) {
                 let src = &bytes[done..done + step];
                 // SAFETY: `into_page <= PAGE`, keeping `dst` within the 4 KiB frame.
                 let dst = unsafe { slot.frame.as_ptr().as_ptr().add(into_page) };
@@ -667,11 +778,13 @@ impl SharedPageObject {
                 unsafe {
                     core::ptr::copy_nonoverlapping(src.as_ptr(), dst, step);
                 }
-                if let Some(clean) = &slot.clean {
+                if let Some(clean) = &mut slot.clean
+                    && let Some(clean_base) = ensure_clean_unique(clean)
+                {
                     // SAFETY: `into_page <= PAGE`, keeping `clean_dst` within `clean`.
-                    let clean_dst = unsafe { clean.as_ptr().as_ptr().add(into_page) };
-                    // SAFETY: `into_page + step <= PAGE`, and `clean` is owned
-                    // exclusively under `state`.
+                    let clean_dst = unsafe { clean_base.as_ptr().add(into_page) };
+                    // SAFETY: `into_page + step <= PAGE`, and `clean` is uniquely
+                    // owned under `state`.
                     unsafe {
                         core::ptr::copy_nonoverlapping(src.as_ptr(), clean_dst, step);
                     }
@@ -724,9 +837,11 @@ impl SharedPageObject {
             unsafe {
                 core::ptr::write_bytes(dst, 0, zero_len);
             }
-            if let Some(clean) = &slot.clean {
+            if let Some(clean) = &mut slot.clean
+                && let Some(clean_base) = ensure_clean_unique(clean)
+            {
                 // SAFETY: `tail_offset < PAGE` within `clean`'s 4 KiB frame.
-                let clean_dst = unsafe { clean.as_ptr().as_ptr().add(tail_offset) };
+                let clean_dst = unsafe { clean_base.as_ptr().add(tail_offset) };
                 // SAFETY: `tail_offset + zero_len == PAGE` within `clean`'s 4 KiB frame.
                 unsafe {
                     core::ptr::write_bytes(clean_dst, 0, zero_len);
@@ -790,19 +905,20 @@ impl SharedPageObject {
         if bytes.is_empty() {
             return;
         }
-        let state = self.inner.lock();
+        let mut state = self.inner.lock();
         let mut done = 0usize;
         while done < bytes.len() {
             let pos = file_offset.saturating_add(done as u64);
             let page_index = pos / PAGE;
             let into_page = (pos % PAGE) as usize;
             let step = (bytes.len() - done).min(PAGE as usize - into_page);
-            if let Some(slot) = state.pages.get(&page_index)
-                && let Some(clean) = &slot.clean
+            if let Some(slot) = state.pages.get_mut(&page_index)
+                && let Some(clean) = &mut slot.clean
+                && let Some(clean_base) = ensure_clean_unique(clean)
             {
                 let src = &bytes[done..done + step];
                 // SAFETY: `into_page <= PAGE` inside `clean`'s 4 KiB frame.
-                let clean_dst = unsafe { clean.as_ptr().as_ptr().add(into_page) };
+                let clean_dst = unsafe { clean_base.as_ptr().add(into_page) };
                 // SAFETY: `into_page + step <= PAGE` inside `clean`'s 4 KiB frame.
                 unsafe {
                     core::ptr::copy_nonoverlapping(src.as_ptr(), clean_dst, step);
@@ -1060,6 +1176,20 @@ impl<Tables: UserTranslation> NativeSpace<Tables> {
         }
     }
 
+    /// Returns the kernel direct-map pointer of the resident frame mapped at
+    /// page `base`, if any (useful for verifying physical frame sharing across
+    /// address spaces).
+    pub fn resident_frame_ptr(&self, base: VirtAddr) -> Option<NonNull<u8>> {
+        let base = base.page_floor().raw() as u64;
+        self.shared
+            .state
+            .lock()
+            .pages
+            .frames
+            .get(&base)
+            .and_then(FrameRef::resident_ptr)
+    }
+
     /// Runs a TLB shootdown over `[first, last)` whenever any slice of this
     /// space may be executing on another processor.
     fn invalidate_if_active(&self, tables: &Tables, first: u64, last: u64) {
@@ -1262,9 +1392,18 @@ impl<Tables: UserTranslation> SpaceState<Tables> {
         space: &NativeSpace<Tables>,
         first: u64,
         last: u64,
+        fault_uncommitted_backing: bool,
     ) -> Result<(), NativeError> {
         if self.pages.first_swapped_in_span(first, last).is_some() {
             return Err(NativeError::Swapped);
+        }
+        if fault_uncommitted_backing
+            && self
+                .pages
+                .first_uncommitted_backing_in(first, last)
+                .is_some()
+        {
+            return Err(NativeError::BackingFault);
         }
         for base in (first..last).step_by(PAGE as usize) {
             let (_, region) = self
@@ -1370,7 +1509,7 @@ unsafe impl<Tables: UserTranslation> UserSpace for NativeSpace<Tables> {
             return Ok(());
         }
         let (first, last) = state.pages.span(address, bytes.len() as u64)?;
-        state.ensure_writable_range(self, first, last)?;
+        state.ensure_writable_range(self, first, last, true)?;
         state.pages.write(address, bytes, PageFlags::WRITE)?;
         state.sync_executable_range(first, last);
         Ok(())
@@ -1386,7 +1525,7 @@ unsafe impl<Tables: UserTranslation> UserSpace for NativeSpace<Tables> {
             return Ok(());
         }
         let (first, last) = state.pages.span(address, bytes.len() as u64)?;
-        state.ensure_writable_range(self, first, last)?;
+        state.ensure_writable_range(self, first, last, false)?;
         state.pages.write(address, bytes, PageFlags::empty())?;
         state.sync_executable_range(first, last);
         Ok(())
@@ -1409,7 +1548,13 @@ unsafe impl<Tables: UserTranslation> UserSpace for NativeSpace<Tables> {
         let frame = match state.pages.frames.get(&first) {
             Some(FrameRef::Swapped(_)) => return Err(NativeError::Swapped),
             Some(frame_ref) => frame_ref.resident_ptr().ok_or(NativeError::NotMapped)?,
-            None => return Ok(0),
+            None => match region.kind {
+                RegionKind::PrivateAnonymous => return Ok(0),
+                RegionKind::PrivateFile | RegionKind::Shared => {
+                    return Err(NativeError::BackingFault);
+                }
+                RegionKind::Device => return Err(NativeError::NotMapped),
+            },
         };
         let offset = (address - first) as usize;
         // SAFETY: `offset < PAGE`, so the offset stays within `first`'s 4 KiB frame.
@@ -1436,7 +1581,13 @@ unsafe impl<Tables: UserTranslation> UserSpace for NativeSpace<Tables> {
         }
         match state.pages.frames.get(&first) {
             Some(FrameRef::Swapped(_)) => return Err(NativeError::Swapped),
-            None => state.commit(first, region.flags, region.kind)?,
+            None => match region.kind {
+                RegionKind::PrivateAnonymous => state.commit(first, region.flags, region.kind)?,
+                RegionKind::PrivateFile | RegionKind::Shared => {
+                    return Err(NativeError::BackingFault);
+                }
+                RegionKind::Device => return Err(NativeError::NotMapped),
+            },
             Some(_) => state.break_cow_page(self, first, region.flags)?,
         }
         let frame = state
@@ -1478,7 +1629,13 @@ unsafe impl<Tables: UserTranslation> UserSpace for NativeSpace<Tables> {
         }
         match state.pages.frames.get(&first) {
             Some(FrameRef::Swapped(_)) => return Err(NativeError::Swapped),
-            None => state.commit(first, region.flags, region.kind)?,
+            None => match region.kind {
+                RegionKind::PrivateAnonymous => state.commit(first, region.flags, region.kind)?,
+                RegionKind::PrivateFile | RegionKind::Shared => {
+                    return Err(NativeError::BackingFault);
+                }
+                RegionKind::Device => return Err(NativeError::NotMapped),
+            },
             Some(_) => state.break_cow_page(self, first, region.flags)?,
         }
         let frame = state
@@ -1870,6 +2027,20 @@ unsafe impl<Tables: UserTranslation> UserSpace for NativeSpace<Tables> {
         Ok(VirtRange::new(VirtAddr::new(start as usize), byte_len))
     }
 
+    fn supports_demand_backing(&self) -> bool {
+        true
+    }
+
+    fn first_backing_fault_in(&self, range: VirtRange) -> Option<VirtAddr> {
+        let (first, last) = page_span(range).ok()?;
+        self.shared
+            .state
+            .lock()
+            .pages
+            .first_uncommitted_backing_in(first, last)
+            .map(|base| VirtAddr::new(base as usize))
+    }
+
     fn attach_shared_frame(
         &self,
         base: VirtAddr,
@@ -1880,6 +2051,9 @@ unsafe impl<Tables: UserTranslation> UserSpace for NativeSpace<Tables> {
             return Err(NativeError::Address);
         }
         let mut state = self.shared.state.lock();
+        if state.pages.guards.contains(&base) {
+            return Err(NativeError::NotMapped);
+        }
         let (_, region) = state.pages.region_at(base).ok_or(NativeError::NotMapped)?;
         if region.kind == RegionKind::Device {
             return Err(NativeError::Overlap);
@@ -1938,12 +2112,42 @@ unsafe impl<Tables: UserTranslation> UserSpace for NativeSpace<Tables> {
         Ok(())
     }
 
+    fn attach_cow_frame(&self, base: VirtAddr, frame: Arc<SharedFrame>) -> Result<(), NativeError> {
+        let base = base.raw() as u64;
+        if !base.is_multiple_of(PAGE) {
+            return Err(NativeError::Address);
+        }
+        let mut state = self.shared.state.lock();
+        if state.pages.guards.contains(&base) {
+            return Err(NativeError::NotMapped);
+        }
+        let (_, region) = state.pages.region_at(base).ok_or(NativeError::NotMapped)?;
+        if region.kind == RegionKind::Device {
+            return Err(NativeError::Overlap);
+        }
+        if state.pages.frames.contains_key(&base) {
+            return Err(NativeError::Overlap);
+        }
+        let flags = region.flags;
+        let hw_flags = hardware_flags(flags, true);
+        if hw_flags.contains(PageFlags::EXECUTE) {
+            state.tables.sync_executable_frame(frame.as_ptr());
+        }
+        let phys = state.tables.physical(frame.as_ptr());
+        state.tables.install(base, phys, hw_flags)?;
+        state.pages.insert_frame_ref(base, FrameRef::Cow(frame));
+        Ok(())
+    }
+
     fn install_private_frame(&self, base: VirtAddr, frame: SharedFrame) -> Result<(), NativeError> {
         let base = base.raw() as u64;
         if !base.is_multiple_of(PAGE) {
             return Err(NativeError::Address);
         }
         let mut state = self.shared.state.lock();
+        if state.pages.guards.contains(&base) {
+            return Err(NativeError::NotMapped);
+        }
         let (_, region) = state.pages.region_at(base).ok_or(NativeError::NotMapped)?;
         if state.pages.frames.contains_key(&base) {
             return Err(NativeError::Overlap);
@@ -2407,6 +2611,39 @@ impl NativePages {
         self.frames
             .range(first..last)
             .find_map(|(&base, frame)| frame.is_swapped().then_some(base))
+    }
+
+    fn first_uncommitted_backing_in(&self, first: u64, last: u64) -> Option<u64> {
+        if first >= last {
+            return None;
+        }
+        let mut cursor = first;
+        while cursor < last {
+            let Some((_, region)) = self.region_at(cursor) else {
+                match self.regions.range(cursor..last).next() {
+                    Some((&next_start, _)) => {
+                        cursor = next_start;
+                        continue;
+                    }
+                    None => break,
+                }
+            };
+            let seg_end = region.end.min(last);
+            if matches!(region.kind, RegionKind::PrivateFile | RegionKind::Shared) {
+                let mut page = cursor;
+                for (&base, _) in self.frames.range(cursor..seg_end) {
+                    if page < base {
+                        return Some(page);
+                    }
+                    page = base + PAGE;
+                }
+                if page < seg_end {
+                    return Some(page);
+                }
+            }
+            cursor = seg_end;
+        }
+        None
     }
 
     /// The page-aligned span `[address, address + length)` touches, refused
@@ -2873,6 +3110,9 @@ impl NativePages {
         let (first, last) = self.span(address, length as u64)?;
         if self.first_swapped_in_span(first, last).is_some() {
             return Err(NativeError::Swapped);
+        }
+        if self.first_uncommitted_backing_in(first, last).is_some() {
+            return Err(NativeError::BackingFault);
         }
         if self
             .frames

@@ -422,6 +422,10 @@ pub(super) enum MappingBacking<F> {
     PrivateFile {
         file: F,
         file_offset: u64,
+        /// Optional exclusive byte limit in `file` (used for ELF `PT_LOAD`
+        /// segments whose `p_offset + p_filesz` falls mid-page before the
+        /// backing file's actual EOF so `.bss` tail bytes zero-fill cleanly).
+        file_limit: Option<u64>,
     },
     SharedAnon {
         object_id: u64,
@@ -447,9 +451,14 @@ impl<F: Clone> MappingBacking<F> {
                 file_offset: file_offset.saturating_add(delta),
                 object_id: *object_id,
             },
-            Self::PrivateFile { file, file_offset } => Self::PrivateFile {
+            Self::PrivateFile {
+                file,
+                file_offset,
+                file_limit,
+            } => Self::PrivateFile {
                 file: file.clone(),
                 file_offset: file_offset.saturating_add(delta),
+                file_limit: *file_limit,
             },
             Self::SharedAnon {
                 object_id,
@@ -488,7 +497,9 @@ pub struct FileVmaLookup<F> {
     pub len: u64,
     pub file: F,
     pub file_offset: u64,
+    pub file_limit: Option<u64>,
     pub is_shared: bool,
+    pub may_write: bool,
     pub shared_object: u64,
 }
 
@@ -583,12 +594,12 @@ fn unmap_clipped<M: VirtualMemory>(start: u64, end: u64, memory: &mut M) {
     }
 }
 
-/// Looks up the tracked VMA containing `address`, if any.
-pub(super) fn lookup_vma<R: Resources>(
-    process: &Process<R>,
+/// Looks up the tracked VMA containing `address` inside `shared_mappings`, if any.
+pub(super) fn lookup_vma_in<F: Clone>(
+    shared_mappings: &spin::Mutex<Vec<SharedFileMapping<F>>>,
     address: u64,
-) -> Option<VmaBacking<R::File>> {
-    let guard = process.shared.shared_mappings.lock();
+) -> Option<VmaBacking<F>> {
+    let guard = shared_mappings.lock();
     for m in guard.iter() {
         if address >= m.start && address < m.end() {
             return Some(match &m.backing {
@@ -601,19 +612,25 @@ pub(super) fn lookup_vma<R: Resources>(
                     len: m.len,
                     file: file.clone(),
                     file_offset: *file_offset,
+                    file_limit: None,
                     is_shared: true,
+                    may_write: m.may_write,
                     shared_object: *object_id,
                 }),
-                MappingBacking::PrivateFile { file, file_offset } => {
-                    VmaBacking::File(FileVmaLookup {
-                        start: m.start,
-                        len: m.len,
-                        file: file.clone(),
-                        file_offset: *file_offset,
-                        is_shared: false,
-                        shared_object: 0,
-                    })
-                }
+                MappingBacking::PrivateFile {
+                    file,
+                    file_offset,
+                    file_limit,
+                } => VmaBacking::File(FileVmaLookup {
+                    start: m.start,
+                    len: m.len,
+                    file: file.clone(),
+                    file_offset: *file_offset,
+                    file_limit: *file_limit,
+                    is_shared: false,
+                    may_write: m.may_write,
+                    shared_object: 0,
+                }),
                 MappingBacking::SharedAnon {
                     object_id,
                     object_offset,
@@ -631,6 +648,53 @@ pub(super) fn lookup_vma<R: Resources>(
         }
     }
     None
+}
+
+/// Looks up the tracked VMA containing `address`, if any.
+pub(super) fn lookup_vma<R: Resources>(
+    process: &Process<R>,
+    address: u64,
+) -> Option<VmaBacking<R::File>> {
+    lookup_vma_in(&process.shared.shared_mappings, address)
+}
+
+/// Registers a demand-paged `MAP_PRIVATE` file VMA (used by the ELF loader for
+/// file-backed `PT_LOAD` and `PT_INTERP` segments).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "registers a validated private file VMA with bounds, file handle, offset, optional byte limit, and permissions"
+)]
+pub(super) fn register_private_file_vma<R: Resources>(
+    process: &Process<R>,
+    start: u64,
+    len: u64,
+    file: R::File,
+    file_offset: u64,
+    file_limit: Option<u64>,
+    may_exec: bool,
+    writable: bool,
+) {
+    if len == 0 {
+        return;
+    }
+    process
+        .shared
+        .shared_mappings
+        .lock()
+        .push(SharedFileMapping {
+            start,
+            len,
+            backing: MappingBacking::PrivateFile {
+                file,
+                file_offset,
+                file_limit,
+            },
+            may_write: true,
+            may_exec,
+            writable,
+            memfd_hold: None,
+            memfd_write_hold: None,
+        });
 }
 
 /// Flushes a single `(start, len, file, file_offset, object_id)` range back
@@ -1406,10 +1470,14 @@ pub(super) async fn mmap<R: Resources, M: VirtualMemory, O: System + fs::Filesys
                     0
                 };
                 if object_id != 0 {
-                    // Memfd pages already live directly inside the `SharedPageObject`
-                    // returned by `acquire_shared_file`; skip redundant staging so
-                    // sparse memfds stay demand-paged without extra frame allocations.
-                    let attach_len = if memfd_hold.is_some() {
+                    // When the address space supports demand backing (or for
+                    // memfds whose pages live directly inside `SharedPageObject`),
+                    // reserve the VMA with zero eagerly staged frames so
+                    // untouched pages allocate no memory and fault lazily
+                    // through `FilePageCache` / `SharedPageObject`.
+                    let attach_len = if memory.supports_demand_file_mapping() {
+                        0
+                    } else if memfd_hold.is_some() {
                         to_load
                     } else {
                         match stage_file_into_shared_object(
@@ -1470,44 +1538,58 @@ pub(super) async fn mmap<R: Resources, M: VirtualMemory, O: System + fs::Filesys
                 } else {
                     0
                 };
-                let stage_id = if to_load > 0 {
-                    memory.create_shared_anonymous()
-                } else {
-                    0
-                };
-                if stage_id != 0 {
-                    let staged_len = match stage_file_into_shared_object(
-                        &file, offset, to_load, stage_id, 0, memory, fs,
-                    )
-                    .await
-                    {
-                        Ok(loaded) => loaded,
-                        Err(err) => {
-                            memory.release_shared_object(stage_id);
-                            return err;
-                        }
-                    };
-                    StagedPlan::PrivateFile {
-                        file,
-                        may_exec,
-                        stage_id,
-                        staged_len,
-                        fallback_bytes: Vec::new(),
-                        memfd_hold,
-                    }
-                } else {
-                    let fallback_bytes = match stage_file_into_vec(&file, offset, to_load, fs).await
-                    {
-                        Ok(bytes) => bytes,
-                        Err(err) => return err,
-                    };
+                if memory.supports_demand_file_mapping() {
+                    // Reserve `RegionKind::PrivateFile` with zero eagerly
+                    // staged frames; first touch faults lazily through
+                    // `FilePageCache` and shares clean frames across processes.
                     StagedPlan::PrivateFile {
                         file,
                         may_exec,
                         stage_id: 0,
-                        staged_len: fallback_bytes.len() as u64,
-                        fallback_bytes,
+                        staged_len: 0,
+                        fallback_bytes: Vec::new(),
                         memfd_hold,
+                    }
+                } else {
+                    let stage_id = if to_load > 0 {
+                        memory.create_shared_anonymous()
+                    } else {
+                        0
+                    };
+                    if stage_id != 0 {
+                        let staged_len = match stage_file_into_shared_object(
+                            &file, offset, to_load, stage_id, 0, memory, fs,
+                        )
+                        .await
+                        {
+                            Ok(loaded) => loaded,
+                            Err(err) => {
+                                memory.release_shared_object(stage_id);
+                                return err;
+                            }
+                        };
+                        StagedPlan::PrivateFile {
+                            file,
+                            may_exec,
+                            stage_id,
+                            staged_len,
+                            fallback_bytes: Vec::new(),
+                            memfd_hold,
+                        }
+                    } else {
+                        let fallback_bytes =
+                            match stage_file_into_vec(&file, offset, to_load, fs).await {
+                                Ok(bytes) => bytes,
+                                Err(err) => return err,
+                            };
+                        StagedPlan::PrivateFile {
+                            file,
+                            may_exec,
+                            stage_id: 0,
+                            staged_len: fallback_bytes.len() as u64,
+                            fallback_bytes,
+                            memfd_hold,
+                        }
                     }
                 }
             }
@@ -1700,6 +1782,7 @@ pub(super) async fn mmap<R: Resources, M: VirtualMemory, O: System + fs::Filesys
                             backing: MappingBacking::PrivateFile {
                                 file,
                                 file_offset: offset,
+                                file_limit: None,
                             },
                             may_write: true,
                             may_exec,
@@ -2024,14 +2107,14 @@ pub(super) async fn madvise<R: Resources, M: VirtualMemory, F: System + fs::File
                             MappingBacking::SharedFile { .. }
                             | MappingBacking::SharedAnon { .. }
                             | MappingBacking::SysvShm { .. } => AdviceStep::Noop,
-                            MappingBacking::PrivateFile { file, file_offset } => {
-                                AdviceStep::ReloadPrivateFile {
-                                    start: cursor,
-                                    len: seg_len,
-                                    file: file.clone(),
-                                    file_offset: file_offset.saturating_add(cursor - vma.start),
-                                }
-                            }
+                            MappingBacking::PrivateFile {
+                                file, file_offset, ..
+                            } => AdviceStep::ReloadPrivateFile {
+                                start: cursor,
+                                len: seg_len,
+                                file: file.clone(),
+                                file_offset: file_offset.saturating_add(cursor - vma.start),
+                            },
                         },
                         MADV_FREE | MADV_GUARD_INSTALL | MADV_GUARD_REMOVE => {
                             AdviceStep::Fail(EINVAL)
@@ -2159,23 +2242,30 @@ pub(super) async fn madvise<R: Resources, M: VirtualMemory, F: System + fs::File
                 file,
                 file_offset,
             } => {
-                let reloaded = match fs.stat_file(&file).await {
-                    Ok(stat) if file_offset < stat.size => {
-                        let to_load = len.min(stat.size - file_offset);
-                        stage_file_into_vec(&file, file_offset, to_load, fs)
-                            .await
-                            .ok()
-                    }
-                    _ => None,
-                };
-                {
+                if memory.supports_demand_file_mapping() {
+                    // Discard private modified/cached frames; next access will
+                    // demand-fault fresh clean bytes from the backing file.
                     let _mm = process.shared.program_break.lock();
                     memory.discard(start, len);
-                }
-                if let Some(bytes) = reloaded
-                    && !bytes.is_empty()
-                {
-                    let _ = memory.populate(start, &bytes).await;
+                } else {
+                    let reloaded = match fs.stat_file(&file).await {
+                        Ok(stat) if file_offset < stat.size => {
+                            let to_load = len.min(stat.size - file_offset);
+                            stage_file_into_vec(&file, file_offset, to_load, fs)
+                                .await
+                                .ok()
+                        }
+                        _ => None,
+                    };
+                    {
+                        let _mm = process.shared.program_break.lock();
+                        memory.discard(start, len);
+                    }
+                    if let Some(bytes) = reloaded
+                        && !bytes.is_empty()
+                    {
+                        let _ = memory.populate(start, &bytes).await;
+                    }
                 }
             }
             AdviceStep::SetDontfork { start, end, value } => {
@@ -2362,7 +2452,9 @@ fn move_shared_range<R: Resources>(
                         object_id: *object_id,
                     });
                 }
-                MappingBacking::PrivateFile { file, file_offset } => {
+                MappingBacking::PrivateFile {
+                    file, file_offset, ..
+                } => {
                     grown_tail = Some(GrownSharedTail {
                         mapping_start: moved_start,
                         old_len: ov_len,
@@ -2414,40 +2506,42 @@ async fn populate_grown_shared_tail<R: Resources, M: VirtualMemory, F: fs::Files
     memory: &mut M,
     fs: &mut F,
 ) {
-    let Ok(stat) = fs.stat_file(&tail.file).await else {
-        return;
-    };
-    if tail.tail_file_offset < stat.size {
-        let to_load = tail.tail_len.min(stat.size - tail.tail_file_offset);
-        if tail.object_id != 0 {
-            let loaded = if fs.memfd_handle(&tail.file).is_some() {
-                Ok(to_load)
-            } else {
-                stage_file_into_shared_object(
-                    &tail.file,
-                    tail.tail_file_offset,
-                    to_load,
-                    tail.object_id,
-                    tail.tail_file_offset / PAGE,
-                    memory,
-                    fs,
-                )
-                .await
-            };
-            if let Ok(loaded) = loaded {
-                let _mm = process.shared.program_break.lock();
-                let _ = memory.attach_shared_tail(
-                    tail.tail_addr,
-                    tail.object_id,
-                    tail.tail_file_offset,
-                    loaded,
-                );
+    if !memory.supports_demand_file_mapping() {
+        let Ok(stat) = fs.stat_file(&tail.file).await else {
+            return;
+        };
+        if tail.tail_file_offset < stat.size {
+            let to_load = tail.tail_len.min(stat.size - tail.tail_file_offset);
+            if tail.object_id != 0 {
+                let loaded = if fs.memfd_handle(&tail.file).is_some() {
+                    Ok(to_load)
+                } else {
+                    stage_file_into_shared_object(
+                        &tail.file,
+                        tail.tail_file_offset,
+                        to_load,
+                        tail.object_id,
+                        tail.tail_file_offset / PAGE,
+                        memory,
+                        fs,
+                    )
+                    .await
+                };
+                if let Ok(loaded) = loaded {
+                    let _mm = process.shared.program_break.lock();
+                    let _ = memory.attach_shared_tail(
+                        tail.tail_addr,
+                        tail.object_id,
+                        tail.tail_file_offset,
+                        loaded,
+                    );
+                }
+            } else if let Ok(bytes) =
+                stage_file_into_vec(&tail.file, tail.tail_file_offset, to_load, fs).await
+                && !bytes.is_empty()
+            {
+                let _ = memory.populate(tail.tail_addr, &bytes).await;
             }
-        } else if let Ok(bytes) =
-            stage_file_into_vec(&tail.file, tail.tail_file_offset, to_load, fs).await
-            && !bytes.is_empty()
-        {
-            let _ = memory.populate(tail.tail_addr, &bytes).await;
         }
     }
     let mut guard = process.shared.shared_mappings.lock();

@@ -2647,6 +2647,30 @@ where
             return;
         }
 
+        // Reclaim clean cached file pages first under user-memory pressure so
+        // warm file caches return physical frames before dirty anonymous pages
+        // are compressed or written to swap.
+        if let Some(page_cache) = self.native_spaces.page_cache() {
+            let batch_pages = (SWAP_BATCH_BYTES / PhysFrame::SIZE).max(1);
+            let target_pages = match pressure {
+                PressureLevel::Yellow => (batch_pages / 2).max(1),
+                PressureLevel::Red => batch_pages,
+                PressureLevel::Green => 0,
+            };
+            let report = page_cache.reclaim_pages(target_pages);
+            if report.evicted_entries > 0 {
+                tracing::debug!(
+                    target: "helios_kernel::swap",
+                    evicted_entries = report.evicted_entries,
+                    freed_frames = report.freed_frames,
+                    "reclaimed clean file page cache entries under memory pressure"
+                );
+                if report.freed_frames > 0 && current_pressure() == PressureLevel::Green {
+                    return;
+                }
+            }
+        }
+
         let now = self.uptime_clock.now_nanos(&self.cpu);
         let idle_after = u64::try_from(self.handle.shared.policy.load().idle_after.as_nanos())
             .expect("a published policy holds an idle delay that fits the nanosecond clock");
@@ -3704,7 +3728,6 @@ pub(crate) mod native_test_harness {
     use core::task::{Context, Poll, Waker};
     use std::sync::Mutex;
 
-    use arrayvec::ArrayVec;
     use concurrent_queue::ConcurrentQueue;
     use helios_hal::cpu::{Cpu, Instant, ProcessorId, Timebase, TimerInterrupt};
     use helios_hal::dma::{BufError, BufResult};
@@ -4041,5 +4064,96 @@ pub(crate) mod native_test_harness {
         pub(crate) fn stats(&self) -> SwapStats {
             self.handle.stats()
         }
+
+        pub(crate) fn run_policy_pass(&mut self) {
+            poll_now(self.service.run_policy_pass());
+        }
+    }
+
+    #[test]
+    fn swap_service_reclaims_clean_page_cache_under_pressure() {
+        use core::ptr::NonNull;
+        use helios_hal::fs::DeviceId;
+        use helios_hal::vmm::PageFlags;
+
+        use crate::PressureLevel;
+        use crate::memory::native_pages::{NativeSpace, UserTranslation};
+        use crate::memory::{FileCacheKey, FilePageCache, PageCacheKey, user_heap_stats};
+
+        struct SwapDummyTables;
+        // SAFETY: host unit test uses `NativeSpace`'s direct-map operations only
+        // and never enters hardware user mode.
+        unsafe impl UserTranslation for SwapDummyTables {
+            fn install(&mut self, _: u64, _: u64, _: PageFlags) -> Result<(), NativeError> {
+                Ok(())
+            }
+            fn uninstall(&mut self, _: u64) {}
+            fn protect(&mut self, _: u64, _: PageFlags) {}
+            fn invalidate(&self, _: u64, _: u64) {}
+            fn physical(&self, frame: NonNull<u8>) -> u64 {
+                frame.as_ptr() as u64
+            }
+            fn new_empty(&self) -> Result<Self, NativeError> {
+                Ok(SwapDummyTables)
+            }
+        }
+
+        let mut harness = NativeSwapTestHarness::<NativeSpace<SwapDummyTables>>::new();
+        let cache = FilePageCache::new(64);
+        harness.registry().attach_page_cache(cache.clone());
+
+        // Populate 8 unmapped clean file pages in the cache.
+        let file = FileCacheKey::new(DeviceId::new(77), 101);
+        for page_index in 0..8u64 {
+            let key = PageCacheKey::new(file, page_index);
+            let _ = poll_now(cache.get_or_load(key, || async {
+                Ok::<_, ()>(bytes::Bytes::from(vec![0x5Au8; PAGE]))
+            }))
+            .expect("cache load succeeds");
+        }
+        assert_eq!(cache.resident_pages(), 8);
+
+        // Drive user-memory pool into Yellow/Red pressure by allocating anonymous
+        // frames in a scratch NativeSpace until `current_pressure()` leaves Green.
+        let stats = user_heap_stats();
+        let target_used = (stats.total_bytes * 85) / 100;
+        let fill_bytes = target_used
+            .saturating_sub(stats.allocated_bytes)
+            .next_multiple_of(PAGE);
+        let fill_space = NativeSpace::new(SwapDummyTables, PAGE as u64, 1u64 << 32);
+        if fill_bytes > 0 {
+            let range = helios_hal::vmm::VirtRange::new(VirtAddr::new(0x10_0000), fill_bytes);
+            fill_space
+                .map_region(
+                    range,
+                    PageFlags::READ | PageFlags::WRITE,
+                    helios_hal::native::RegionKind::PrivateAnonymous,
+                )
+                .expect("map filler");
+            for off in (0..fill_bytes).step_by(PAGE) {
+                fill_space
+                    .resolve_fault(VirtAddr::new(0x10_0000 + off), PageFlags::WRITE)
+                    .expect("commit filler frame");
+            }
+        }
+        assert_ne!(
+            super::current_pressure(),
+            PressureLevel::Green,
+            "filler should push user pool into pressure"
+        );
+
+        let before_pages = cache.resident_pages();
+        harness.run_policy_pass();
+        assert!(
+            cache.resident_pages() < before_pages,
+            "SwapService::run_policy_pass must reclaim clean FilePageCache pages under pressure (before={before_pages}, after={})",
+            cache.resident_pages()
+        );
+        assert!(
+            cache.stats().evictions > 0,
+            "page cache eviction counter must record pressure reclaim"
+        );
+        drop(fill_space);
+        cache.clear();
     }
 }

@@ -31,6 +31,7 @@ mod locality;
 mod mapping_cost;
 mod native_pages;
 mod owner;
+mod page_cache;
 mod paged;
 mod per_processor;
 mod policy;
@@ -71,6 +72,9 @@ pub use native_pages::{
 pub use owner::{
     MemoryOwner, UserMemoryOwnerScope, UserMemoryOwners, configure_user_memory_owner_processors,
     current_user_memory_owner, enter_user_memory_owner, with_unowned_user_memory,
+};
+pub use page_cache::{
+    FileCacheKey, FilePageCache, FilePageCacheStats, PageCacheError, PageCacheKey, ReclaimReport,
 };
 pub use paged::{DetachedPages, FrameReservation, FrameShortage, PagedBytes};
 pub use per_processor::{LocalMemory, LocalSlice, NodeLocalArena, NodeMemory, PerProcessor};

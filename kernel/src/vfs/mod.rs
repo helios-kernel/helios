@@ -111,6 +111,7 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use core::task::{Context, Poll};
 
+use crate::memory::{FileCacheKey, FilePageCache, PageCacheError, PageCacheKey};
 use bytes::{Bytes, BytesMut};
 use crossbeam_utils::CachePadded;
 use helios_hal::cpu::current_processor;
@@ -119,6 +120,8 @@ use helios_hal::fs::{
     FsPath, FsResult, Metadata, NodeKind, OpenFlags, Opened, OwnedFsPath, PreparedWrite,
     RenameMode, WritePosition, WriteProgress,
 };
+use helios_hal::native::SharedFrame;
+use helios_hal::pmm::PhysFrame;
 use thiserror::Error;
 use triomphe::Arc;
 
@@ -1994,6 +1997,9 @@ struct Machine {
     /// Machine-wide user-pool byte budget shared by every [`MemoryFs`] on
     /// this machine (including every namespace's root overlay layer).
     memory_storage: MemoryStorageBudget,
+    /// Machine-wide clean file page cache shared across namespaces, VFS
+    /// consumers, and Linux containers, keyed by stable `(DeviceId, inode)`.
+    page_cache: FilePageCache,
     /// Every writable btrfs mount whose service has not ended, in whichever
     /// tree it was made: what the machine commits before it powers off.
     /// Held only to add, prune and copy the list, never across an await.
@@ -2135,6 +2141,7 @@ impl<S: Storage> MountTable<S> {
             next_device: DeviceIdAllocator::starting_at(AuthorityDomain::FIRST_MOUNTED.raw()),
             processors,
             memory_storage,
+            page_cache: FilePageCache::for_machine(),
             writable: spin::Mutex::new(Vec::new()),
         }))
     }
@@ -2172,6 +2179,12 @@ impl<S: Storage> MountTable<S> {
     /// The machine-wide budget shared by every [`MemoryFs`] on this kernel.
     pub fn memory_storage(&self) -> MemoryStorageBudget {
         self.inner.machine.memory_storage.clone()
+    }
+
+    /// The machine-wide clean file page cache shared across every namespace
+    /// and mount on this kernel.
+    pub fn page_cache(&self) -> &FilePageCache {
+        &self.inner.machine.page_cache
     }
 
     /// A device id no other filesystem on this kernel has, for a tree the
@@ -2352,6 +2365,9 @@ pub struct Resolved<'a, S: Storage> {
     open: Option<&'a MountedOpenHandle>,
     /// Exclusive container owner slot for [`MountSharing::Private`] mounts.
     private_owner: Option<&'a PrivateMountOwner>,
+    /// Machine-wide clean file page cache for write/truncate invalidation, when
+    /// resolved through a [`Namespace`].
+    page_cache: Option<&'a FilePageCache>,
     /// The pin on the mount's slot; `None` for the root, and for a view
     /// of a [`HeldPath`], which owns what it uses.
     _pin: Option<SlotPin<'a>>,
@@ -2373,6 +2389,11 @@ impl<'a, S: Storage> Resolved<'a, S> {
     /// The filesystem, for reading.
     pub fn fs(&self) -> &'a MountedFs<S> {
         self.fs
+    }
+
+    /// The machine-wide clean file page cache for this resolution, if any.
+    pub fn page_cache(&self) -> Option<&'a FilePageCache> {
+        self.page_cache
     }
 
     /// What the mount this resolved through grants: its rights, and
@@ -2561,6 +2582,7 @@ impl<S: Storage> HeldPath<S> {
             hold: held.hold.as_ref(),
             open: held.open.as_ref(),
             private_owner: held.private_owner.as_ref(),
+            page_cache: None,
             _pin: None,
         }
     }
@@ -2656,6 +2678,77 @@ impl<S: Storage> Clone for Namespace<S> {
 }
 
 impl<S: Storage> MountedFs<S> {
+    /// Whether regular files on this filesystem may be cached in the shared
+    /// clean [`FilePageCache`]. Dynamic pseudo-filesystems (`/dev`, `/proc`,
+    /// `/sys`) bypass the page cache.
+    pub fn is_page_cacheable(&self) -> bool {
+        match self {
+            Self::Boot(_)
+            | Self::Memory(_)
+            | Self::Root(_)
+            | Self::Overlay(_)
+            | Self::Host(_)
+            | Self::Erofs(_)
+            | Self::Btrfs(_) => true,
+            #[cfg(feature = "linux")]
+            Self::Dev(_) | Self::Proc(_) | Self::Sys(_) => false,
+        }
+    }
+
+    /// Loads one 4 KiB clean file page at `page_index` through `cache`,
+    /// deduplicating concurrent reads on `(key, page_index)` and zero-padding
+    /// partial tail pages at EOF.
+    pub async fn read_cached_page(
+        &self,
+        cache: &FilePageCache,
+        path: FsPath<'_>,
+        key: FileCacheKey,
+        page_index: u64,
+    ) -> Result<alloc::sync::Arc<SharedFrame>, PageCacheError<FsError>> {
+        let offset = page_index.saturating_mul(PhysFrame::SIZE as u64);
+        cache
+            .get_or_load(PageCacheKey::new(key, page_index), || {
+                self.read_at(path, offset, PhysFrame::SIZE)
+            })
+            .await
+    }
+
+    /// Handle-based variant of [`Self::read_cached_page`], reading through an
+    /// already-open [`MountedOpenHandle`] so unlinked inodes remain readable.
+    pub async fn read_cached_handle_page(
+        &self,
+        cache: &FilePageCache,
+        handle: &MountedOpenHandle,
+        key: FileCacheKey,
+        page_index: u64,
+    ) -> Result<alloc::sync::Arc<SharedFrame>, PageCacheError<FsError>> {
+        let offset = page_index.saturating_mul(PhysFrame::SIZE as u64);
+        cache
+            .get_or_load(PageCacheKey::new(key, page_index), || {
+                self.read_handle_at(handle, offset, PhysFrame::SIZE)
+            })
+            .await
+    }
+
+    /// Reads up to `max_bytes` starting at `offset` from a regular file of
+    /// known `file_size` through `cache`, demand-loading missing 4 KiB pages.
+    pub async fn read_cached_at(
+        &self,
+        cache: &FilePageCache,
+        path: FsPath<'_>,
+        key: FileCacheKey,
+        file_size: u64,
+        offset: u64,
+        max_bytes: usize,
+    ) -> Result<Bytes, PageCacheError<FsError>> {
+        cache
+            .read_file_range(key, file_size, offset, max_bytes, |page_index| {
+                let page_offset = page_index.saturating_mul(PhysFrame::SIZE as u64);
+                self.read_at(path, page_offset, PhysFrame::SIZE)
+            })
+            .await
+    }
+
     /// The whole of the regular file at `path`, with the provenance of the
     /// layer that produced the bytes.
     pub async fn read_whole(&self, path: FsPath<'_>) -> FsResult<FileContents> {
@@ -2800,11 +2893,18 @@ impl<S: Storage> Namespace<S> {
             .chain(self.inherited.iter().cloned())
             .collect();
         let storage = self.own.memory_storage();
+        let layer_device = self.own.allocate_device();
         Self::over(
             self.own.descendant(),
             Arc::new(inherited),
-            MemoryFs::with_budget(ROOT_LAYER_DEVICE, storage),
+            MemoryFs::with_budget(layer_device, storage),
         )
+    }
+
+    /// The machine-wide clean file page cache shared across this namespace and
+    /// its descendants.
+    pub fn page_cache(&self) -> &FilePageCache {
+        self.own.page_cache()
     }
 
     /// Whether `other` is the same tree: shares this one's mounts and root.
@@ -2872,6 +2972,7 @@ impl<S: Storage> Namespace<S> {
                 hold: Some(&mount.hold),
                 open: None,
                 private_owner: mount.private_owner.as_ref(),
+                page_cache: Some(self.own.page_cache()),
                 _pin: Some(pin),
             },
             None => Resolved {
@@ -2882,6 +2983,7 @@ impl<S: Storage> Namespace<S> {
                 hold: None,
                 open: None,
                 private_owner: None,
+                page_cache: Some(self.own.page_cache()),
                 _pin: None,
             },
         };

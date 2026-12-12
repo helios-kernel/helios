@@ -345,6 +345,13 @@ pub trait VirtualMemory: UserMemory {
         }
     }
 
+    /// Whether this address space resolves uncommitted file-backed pages
+    /// lazily on demand (through `BackingFault` -> `FilePageCache`) instead of
+    /// eagerly staging file bytes in `mmap`, `mremap`, and `madvise`.
+    fn supports_demand_file_mapping(&self) -> bool {
+        false
+    }
+
     /// Creates a fresh anonymous shared memory object and returns its
     /// process-local ID (`0` when unsupported by a lightweight test mock).
     fn create_shared_anonymous(&mut self) -> u64 {
@@ -853,6 +860,13 @@ impl<R: Resources> ProcMapsSource<R> {
             brk_current,
         }
     }
+
+    /// Looks up the tracked file or shared-anonymous VMA covering `address`,
+    /// used when resolving demand-backing faults during kernel user-memory
+    /// copies (`read`, `write`, `atomic_*`).
+    pub fn lookup_vma(&self, address: u64) -> Option<VmaBacking<R::File>> {
+        memory::lookup_vma_in(&self.shared_mappings, address)
+    }
 }
 
 impl<R: Resources> Process<R> {
@@ -1087,6 +1101,34 @@ impl<R: Resources> Process<R> {
     /// EOF (`SIGBUS`) or load/attach the backing page.
     pub fn lookup_vma(&self, address: u64) -> Option<VmaBacking<R::File>> {
         memory::lookup_vma(self, address)
+    }
+
+    /// Registers a demand-paged private file-backed VMA (used for ELF `PT_LOAD`
+    /// and `PT_INTERP` segments backed by the shared file page cache).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "registers a validated private file VMA with bounds, file handle, offset, optional byte limit, and permissions"
+    )]
+    pub fn register_private_file_vma(
+        &self,
+        start: u64,
+        len: u64,
+        file: R::File,
+        file_offset: u64,
+        file_limit: Option<u64>,
+        may_exec: bool,
+        writable: bool,
+    ) {
+        memory::register_private_file_vma(
+            self,
+            start,
+            len,
+            file,
+            file_offset,
+            file_limit,
+            may_exec,
+            writable,
+        );
     }
 
     /// Restores user registers, extended state, signal mask, and alternate

@@ -890,3 +890,118 @@ fn sync_read_into_copies_directly_for_memory_boot_and_root_fs() {
     );
     assert_eq!(&sparse_out, b"\0\0\0\0tail");
 }
+
+#[test]
+fn page_cache_reads_share_frames_invalidate_and_isolate_descendant_namespaces() {
+    use helios_hal::fs::{FilledWrite as _, PreparedWrite as _};
+    crate::test_processor_identity::set(ProcessorId::new(0));
+    if crate::memory::installed_user_memory_pool().is_none() {
+        let backing = alloc::boxed::Box::leak(alloc::vec![0u8; 4 * 1024 * 1024].into_boxed_slice());
+        let base = backing.as_ptr() as usize;
+        let aligned = base.next_multiple_of(helios_hal::pmm::PhysFrame::SIZE);
+        let end = (base + backing.len()) & !(helios_hal::pmm::PhysFrame::SIZE - 1);
+        crate::memory::install_user_memory_pool(crate::memory::UserMemoryPool::single_node(
+            1,
+            &[(aligned, end)],
+        ));
+    }
+
+    let payer = crate::StoragePayer::for_test();
+    let root = TestNamespace::new(MountTable::new(BootFs::new(IMAGE, BOOT_DEVICE), 8));
+    let child_a = root.descend();
+    let child_b = root.descend();
+
+    block_on(async {
+        let path_a = FsPath::new("isolated.txt").expect("valid path");
+        let res_a = child_a.resolve("/").expect("child_a root");
+        res_a
+            .fs()
+            .open(path_a, OpenFlags::CREATE, 0, &payer)
+            .await
+            .expect("create in child_a");
+        let w_a = res_a
+            .fs()
+            .prepare_write(path_a, WritePosition::At(0), 10, 0, &payer)
+            .await
+            .expect("prep write a");
+        w_a.fill(|_, dst| dst.copy_from_slice(b"namespaceA"))
+            .submit()
+            .await
+            .expect("write a");
+
+        let res_b = child_b.resolve("/").expect("child_b root");
+        res_b
+            .fs()
+            .open(path_a, OpenFlags::CREATE, 0, &payer)
+            .await
+            .expect("create in child_b");
+        let w_b = res_b
+            .fs()
+            .prepare_write(path_a, WritePosition::At(0), 10, 0, &payer)
+            .await
+            .expect("prep write b");
+        w_b.fill(|_, dst| dst.copy_from_slice(b"namespaceB"))
+            .submit()
+            .await
+            .expect("write b");
+
+        let meta_a = res_a.fs().stat(path_a).await.expect("stat a");
+        let meta_b = res_b.fs().stat(path_a).await.expect("stat b");
+        assert_ne!(
+            meta_a.id.device, meta_b.id.device,
+            "descendant namespaces must allocate distinct DeviceIds so FilePageCache never collides"
+        );
+
+        let key_a = crate::FileCacheKey::new(meta_a.id.device, meta_a.id.inode);
+        let key_b = crate::FileCacheKey::new(meta_b.id.device, meta_b.id.inode);
+        let cache = root.page_cache();
+
+        // Reading both files through the shared machine-wide FilePageCache keeps
+        // their frames isolated, while repeated reads of the same file share the
+        // exact Arc<SharedFrame>.
+        let frame_a1 = res_a
+            .fs()
+            .read_cached_page(cache, path_a, key_a, 0)
+            .await
+            .expect("read a1");
+        let frame_a2 = res_a
+            .fs()
+            .read_cached_page(cache, path_a, key_a, 0)
+            .await
+            .expect("read a2");
+        let frame_b = res_b
+            .fs()
+            .read_cached_page(cache, path_a, key_b, 0)
+            .await
+            .expect("read b");
+        assert!(alloc::sync::Arc::ptr_eq(&frame_a1, &frame_a2));
+        assert!(!alloc::sync::Arc::ptr_eq(&frame_a1, &frame_b));
+
+        let mut buf_a = [0u8; 10];
+        let mut buf_b = [0u8; 10];
+        crate::SharedPageObject::read_frame_slice(&frame_a1, 0, &mut buf_a);
+        crate::SharedPageObject::read_frame_slice(&frame_b, 0, &mut buf_b);
+        assert_eq!(&buf_a, b"namespaceA");
+        assert_eq!(&buf_b, b"namespaceB");
+
+        // Overwriting + invalidating refreshes the cached page coherently.
+        let w_a2 = res_a
+            .fs()
+            .prepare_write(path_a, WritePosition::At(0), 10, 0, &payer)
+            .await
+            .expect("prep overwrite a");
+        w_a2.fill(|_, dst| dst.copy_from_slice(b"UPDATED-AA"))
+            .submit()
+            .await
+            .expect("overwrite a");
+        cache.invalidate_range(key_a, 0, 10);
+        let bytes = res_a
+            .fs()
+            .read_cached_at(cache, path_a, key_a, 10, 0, 10)
+            .await
+            .expect("cached read after invalidation");
+        assert_eq!(&bytes[..], b"UPDATED-AA");
+        cache.invalidate_file(key_a);
+        cache.invalidate_file(key_b);
+    });
+}
