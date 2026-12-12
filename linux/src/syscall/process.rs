@@ -664,12 +664,15 @@ pub(super) async fn clone_process<
         child_sched.clone(),
     );
 
+    let child_seccomp = process.seccomp.clone_for_child();
     let robust_list = Arc::new(AtomicU64::new(0));
     let lifecycle = Arc::new(GroupLifecycle {
         threads: spin::Mutex::new(super::thread::ThreadGroup::new(
             child_pid,
             process.shared.pids.clone(),
             robust_list.clone(),
+            child_seccomp.clone(),
+            child_creds.clone(),
         )),
         changed: Notify::new(),
     });
@@ -766,6 +769,7 @@ pub(super) async fn clone_process<
         signals: child_thread_signals,
         credentials: child_creds,
         sched: child_sched,
+        seccomp: child_seccomp,
         clear_child_tid: if parsed.flags & CLONE_CHILD_CLEARTID != 0 {
             parsed.child_tid
         } else {

@@ -39,21 +39,26 @@ mod thread;
 mod tty;
 
 pub use crate::abi::{Abi, Operation};
+pub use crate::seccomp::SeccompTrap;
 pub use crate::signal_frame::SignalFrameError;
 pub use drm::{
-    DMA_BUF_IOCTL_EXPORT_SYNC_FILE, DMA_BUF_IOCTL_SYNC, DMA_BUF_SYNC_END, DMA_BUF_SYNC_READ,
-    DMA_BUF_SYNC_RW, DMA_BUF_SYNC_WRITE, DRM_CAP_DUMB_BUFFER, DRM_CAP_PRIME, DRM_CAP_SYNCOBJ,
-    DRM_CAP_SYNCOBJ_TIMELINE, DRM_CAP_TIMESTAMP_MONOTONIC, DRM_CLOEXEC, DRM_IOCTL_GEM_CLOSE,
-    DRM_IOCTL_GET_CAP, DRM_IOCTL_PRIME_FD_TO_HANDLE, DRM_IOCTL_PRIME_HANDLE_TO_FD,
-    DRM_IOCTL_SYNCOBJ_CREATE, DRM_IOCTL_SYNCOBJ_DESTROY, DRM_IOCTL_SYNCOBJ_EVENTFD,
-    DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, DRM_IOCTL_SYNCOBJ_QUERY,
-    DRM_IOCTL_SYNCOBJ_RESET, DRM_IOCTL_SYNCOBJ_SIGNAL, DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL,
-    DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, DRM_IOCTL_SYNCOBJ_TRANSFER, DRM_IOCTL_SYNCOBJ_WAIT,
-    DRM_IOCTL_VERSION, DRM_IOCTL_VIRTGPU_CONTEXT_INIT, DRM_IOCTL_VIRTGPU_EXECBUFFER,
-    DRM_IOCTL_VIRTGPU_GET_CAPS, DRM_IOCTL_VIRTGPU_GETPARAM, DRM_IOCTL_VIRTGPU_MAP,
-    DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB, DRM_IOCTL_VIRTGPU_RESOURCE_INFO,
-    DRM_IOCTL_VIRTGPU_WAIT, DRM_PRIME_CAP_EXPORT, DRM_PRIME_CAP_IMPORT, DRM_RDWR,
-    DRM_SYNCOBJ_CREATE_SIGNALED, DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE,
+    DMA_BUF_IOCTL_EXPORT_SYNC_FILE, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, DMA_BUF_IOCTL_SYNC,
+    DMA_BUF_SYNC_END, DMA_BUF_SYNC_READ, DMA_BUF_SYNC_RW, DMA_BUF_SYNC_WRITE,
+    DRM_CAP_ADDFB2_MODIFIERS, DRM_CAP_ASYNC_PAGE_FLIP, DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP,
+    DRM_CAP_CRTC_IN_VBLANK_EVENT, DRM_CAP_CURSOR_HEIGHT, DRM_CAP_CURSOR_WIDTH, DRM_CAP_DUMB_BUFFER,
+    DRM_CAP_DUMB_PREFER_SHADOW, DRM_CAP_DUMB_PREFERRED_DEPTH, DRM_CAP_PAGE_FLIP_TARGET,
+    DRM_CAP_PRIME, DRM_CAP_SYNCOBJ, DRM_CAP_SYNCOBJ_TIMELINE, DRM_CAP_TIMESTAMP_MONOTONIC,
+    DRM_CAP_VBLANK_HIGH_CRTC, DRM_CLOEXEC, DRM_IOCTL_GEM_CLOSE, DRM_IOCTL_GET_CAP,
+    DRM_IOCTL_PRIME_FD_TO_HANDLE, DRM_IOCTL_PRIME_HANDLE_TO_FD, DRM_IOCTL_SYNCOBJ_CREATE,
+    DRM_IOCTL_SYNCOBJ_DESTROY, DRM_IOCTL_SYNCOBJ_EVENTFD, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE,
+    DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, DRM_IOCTL_SYNCOBJ_QUERY, DRM_IOCTL_SYNCOBJ_RESET,
+    DRM_IOCTL_SYNCOBJ_SIGNAL, DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL, DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT,
+    DRM_IOCTL_SYNCOBJ_TRANSFER, DRM_IOCTL_SYNCOBJ_WAIT, DRM_IOCTL_VERSION,
+    DRM_IOCTL_VIRTGPU_CONTEXT_INIT, DRM_IOCTL_VIRTGPU_EXECBUFFER, DRM_IOCTL_VIRTGPU_GET_CAPS,
+    DRM_IOCTL_VIRTGPU_GETPARAM, DRM_IOCTL_VIRTGPU_MAP, DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB,
+    DRM_IOCTL_VIRTGPU_RESOURCE_INFO, DRM_IOCTL_VIRTGPU_WAIT, DRM_PRIME_CAP_EXPORT,
+    DRM_PRIME_CAP_IMPORT, DRM_RDWR, DRM_SYNCOBJ_CREATE_SIGNALED,
+    DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE,
     DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE, DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED,
     DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE,
     DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, Drm, DrmBlobCreateRequest, DrmBlobCreateResponse,
@@ -75,6 +80,7 @@ pub use fs::{
     FileAccess, FileStat, Filesystem, FsOpError, FsStat, LinkOptions, OVERLAYFS_SUPER_MAGIC,
     OpenOutcome, OpenRequest, PIPEFS_MAGIC, PROC_SUPER_MAGIC, SOCKFS_MAGIC, ST_NODEV, ST_NOEXEC,
     ST_NOSUID, ST_RDONLY, ST_VALID, SYSFS_MAGIC, TMPFS_MAGIC, TimeUpdate, V9FS_MAGIC, XattrSetMode,
+    fs_op_errno,
 };
 pub use icmp::{IPPROTO_ICMP, IPPROTO_ICMPV6, IcmpDatagram};
 pub use inotify::{
@@ -105,7 +111,8 @@ pub use socket::{
     EALREADY, ECONNABORTED, ECONNREFUSED, ECONNRESET, EDESTADDRREQ, EHOSTUNREACH, EINPROGRESS,
     EISCONN, EMSGSIZE, ENETDOWN, ENETUNREACH, ENOENT, ENOPROTOOPT, ENOTCONN, ENOTSOCK, EOPNOTSUPP,
     EPIPE, EPROTONOSUPPORT, EPROTOTYPE, ETIMEDOUT, IpAddr, Ipv4InterfaceAddress, Ipv4RouteEntry,
-    Network, PacketFrameData, SocketAddr, SocketReady, UnixBridge,
+    Network, PacketFrameData, ResourceUnixRegistry, SocketAddr, SocketReady, UdpPktInfo,
+    UdpRecvError, UdpRecvPacket, UdpSendInfo, UnixBridge,
 };
 pub use system::{
     CAP_CHOWN, CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FOWNER, CAP_FSETID, CAP_FULL_SET,
@@ -548,6 +555,11 @@ pub trait Thread<R: Resources = NoBacking> {
     fn stack_pointer(&self) -> u64 {
         0
     }
+    /// Current user instruction pointer (post-syscall PC), exposed to
+    /// `struct seccomp_data.instruction_pointer` and `SIGSYS` `si_call_addr`.
+    fn program_counter(&self) -> u64 {
+        0
+    }
     /// Duplicates the calling thread's user context with `state` and starts
     /// `child` on its own task with syscall result `0`.
     fn spawn_thread(&mut self, child: Process<R>, state: SpawnedThread) -> Result<(), SpawnError>;
@@ -589,9 +601,13 @@ pub enum SyscallOutcome {
     /// `execve` / `execveat`: the host prepared the replacement image via
     /// [`Thread::prepare_exec`] and must now commit the exec transition.
     Exec,
+    /// `SECCOMP_RET_TRAP`: the syscall was skipped and the host must deliver
+    /// `SIGSYS` (`SYS_SECCOMP`) with `force_sig_seccomp` semantics while
+    /// preserving the original syscall registers.
+    SeccompTrap(SeccompTrap),
 }
 
-/// How an `exit` or `exit_group` system call ends execution.
+/// How an `exit`, `exit_group`, or fatal seccomp action ends execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Exit {
     /// `exit(2)`: ends the calling thread alone; ends the process with this
@@ -599,12 +615,20 @@ pub enum Exit {
     Thread(u8),
     /// `exit_group(2)`: condemns every thread of the process with this status.
     Group(u8),
+    /// `SECCOMP_MODE_STRICT` (`SIGKILL`) or `SECCOMP_RET_KILL_THREAD`
+    /// (`SIGSYS`): kills the calling thread alone; ends the process as
+    /// signaled only when no sibling thread remains.
+    KillThread(Signal),
+    /// `SECCOMP_RET_KILL_PROCESS` (`SIGSYS`): condemns every thread of the
+    /// process as signaled.
+    KillProcess(Signal),
 }
 
 impl Exit {
     pub const fn status(self) -> u8 {
         match self {
             Self::Thread(status) | Self::Group(status) => status,
+            Self::KillThread(sig) | Self::KillProcess(sig) => 128u8.saturating_add(sig.raw()),
         }
     }
 }
@@ -809,6 +833,7 @@ pub struct Process<R: Resources> {
     signals: Arc<ThreadSignalSlot>,
     credentials: Arc<spin::Mutex<Credentials>>,
     sched: Arc<spin::Mutex<thread::ThreadSchedState>>,
+    seccomp: Arc<crate::seccomp::ThreadSeccomp>,
     clear_child_tid: u64,
     robust_list: Arc<AtomicU64>,
     exited: bool,
@@ -913,6 +938,7 @@ impl<R: Resources> Process<R> {
             }
         }
         let robust_list = Arc::new(AtomicU64::new(0));
+        let seccomp = crate::seccomp::ThreadSeccomp::disabled();
         let process_signals = ProcessSignals::new(id);
         let thread_signals = process_signals.register_thread(id, SignalSet::EMPTY);
         let sched = Arc::new(spin::Mutex::new(thread::ThreadSchedState::default()));
@@ -933,6 +959,8 @@ impl<R: Resources> Process<R> {
                 id,
                 pids.clone(),
                 robust_list.clone(),
+                seccomp.clone(),
+                credentials.clone(),
             )),
             changed: Notify::new(),
         });
@@ -963,6 +991,7 @@ impl<R: Resources> Process<R> {
             signals: thread_signals,
             credentials,
             sched,
+            seccomp,
             clear_child_tid: 0,
             robust_list,
             exited: false,
@@ -1093,6 +1122,31 @@ impl<R: Resources> Process<R> {
             sigreturn_trampoline,
         )
         .await
+    }
+
+    /// Delivers a synchronous `SIGSYS` (`SYS_SECCOMP`) signal generated by
+    /// `SECCOMP_RET_TRAP` using Linux `force_sig_seccomp` semantics.
+    pub async fn deliver_seccomp_trap<C: UserContext, M: UserMemory>(
+        &self,
+        trap: SeccompTrap,
+        context: &mut C,
+        memory: &mut M,
+        sigreturn_trampoline: u64,
+    ) -> SignalDelivery {
+        signal::deliver_seccomp_trap_signal(
+            self.shared.abi,
+            &self.signals,
+            trap,
+            context,
+            memory,
+            sigreturn_trampoline,
+        )
+        .await
+    }
+
+    /// Current seccomp mode of this thread (`SECCOMP_MODE_*`).
+    pub fn seccomp_mode(&self) -> crate::seccomp::SeccompMode {
+        self.seccomp.mode()
     }
 
     /// Looks up the tracked file or shared-anonymous VMA covering `address`,
@@ -1344,6 +1398,8 @@ impl<R: Resources> Process<R> {
                 pid,
                 self.shared.pids.clone(),
                 robust_list.clone(),
+                self.seccomp.clone(),
+                self.credentials.clone(),
             )),
             changed: Notify::new(),
         });
@@ -1499,6 +1555,47 @@ pub async fn dispatch<
 ) -> ControlFlow<Exit, SyscallOutcome> {
     let abi = process.shared.abi;
     let arguments = call.arguments;
+    // Evaluate seccomp before decoding or dispatching any syscall (including
+    // `Operation::Unknown`), matching Linux v6.12 `syscall_trace_enter`.
+    // Skip reading `thread.program_counter()` on the lock-free disabled fast path.
+    if !process.seccomp.is_disabled() {
+        match process.seccomp.evaluate_syscall(
+            abi,
+            call.number,
+            arguments,
+            thread.program_counter(),
+            process.pid().get(),
+            process.tid().get(),
+        ) {
+            crate::seccomp::SeccompDecision::Allow => {}
+            crate::seccomp::SeccompDecision::Return(value) => {
+                return ControlFlow::Continue(SyscallOutcome::Return(value));
+            }
+            crate::seccomp::SeccompDecision::Trap(trap) => {
+                return ControlFlow::Continue(SyscallOutcome::SeccompTrap(trap));
+            }
+            crate::seccomp::SeccompDecision::KillThread(signal) => {
+                memory::flush_all_shared_mappings(process, memory, output).await;
+                futex::exit_thread(process, memory).await;
+                let exit = Exit::KillThread(signal);
+                if process.finish_syscall_exit(exit) {
+                    let now_secs = (output.realtime_nanos() / 1_000_000_000) as i64;
+                    process.cleanup_ipc_on_exit(now_secs, output);
+                }
+                return ControlFlow::Break(exit);
+            }
+            crate::seccomp::SeccompDecision::KillProcess(signal) => {
+                memory::flush_all_shared_mappings(process, memory, output).await;
+                futex::exit_thread(process, memory).await;
+                let exit = Exit::KillProcess(signal);
+                if process.finish_syscall_exit(exit) {
+                    let now_secs = (output.realtime_nanos() / 1_000_000_000) as i64;
+                    process.cleanup_ipc_on_exit(now_secs, output);
+                }
+                return ControlFlow::Break(exit);
+            }
+        }
+    }
     let operation = abi.operation(call.number);
     let outcome = match operation {
         Operation::Exit
@@ -1665,6 +1762,7 @@ pub async fn dispatch<
         | Operation::Membarrier
         | Operation::Prctl
         | Operation::ArchPrctl
+        | Operation::Seccomp
         | Operation::ClockGettime
         | Operation::ClockGetres
         | Operation::ClockSettime
@@ -1725,7 +1823,7 @@ pub async fn dispatch<
             if let Some(entry) = closed {
                 let is_memfd = matches!(&entry.descriptor, Descriptor::<R>::File(open) if output.memfd_handle(open.node()).is_some());
                 let is_unix_pair =
-                    matches!(&entry.descriptor, Descriptor::<R>::Socket(sock) if sock.is_pair());
+                    matches!(&entry.descriptor, Descriptor::<R>::Socket(sock) if sock.is_unix());
                 fs_extra::release_posix_locks_for_entry(process, &entry, output);
                 drop(entry);
                 if is_memfd {
@@ -1772,7 +1870,7 @@ pub async fn dispatch<
                 if matches!(&entry.descriptor, Descriptor::<R>::File(open) if output.memfd_handle(open.node()).is_some())
                 {
                     touched_memfd = true;
-                } else if matches!(&entry.descriptor, Descriptor::<R>::Socket(sock) if sock.is_pair())
+                } else if matches!(&entry.descriptor, Descriptor::<R>::Socket(sock) if sock.is_unix())
                 {
                     overwritten_unix_pair = true;
                 }
@@ -2135,6 +2233,7 @@ async fn dispatch_system_sched<
         Operation::ArchPrctl => {
             SyscallOutcome::Return(arch_prctl(abi, arguments, memory, thread).await)
         }
+        Operation::Seccomp => SyscallOutcome::Return(process.seccomp(arguments, memory).await),
         Operation::Ioctl => {
             SyscallOutcome::Return(tty::ioctl::<R, _, _>(process, arguments, memory, output).await)
         }
@@ -2659,18 +2758,32 @@ async fn dispatch_socket<
     output: &mut O,
 ) -> SyscallOutcome {
     match operation {
-        Operation::Bind => SyscallOutcome::Return(
-            socket::bind::<R, _, _>(
+        Operation::Bind => {
+            let cwd = process.shared.cwd.lock().clone();
+            let umask = process.shared.attributes.lock().umask;
+            let creds = process.credentials.lock().clone();
+            SyscallOutcome::Return(
+                socket::bind::<R, _, _>(
+                    &process.shared.descriptors,
+                    &cwd,
+                    umask,
+                    &creds,
+                    arguments,
+                    socket_context(process),
+                    memory,
+                    output,
+                )
+                .await,
+            )
+        }
+        Operation::Listen => SyscallOutcome::Return(
+            socket::listen::<R, _>(
                 &process.shared.descriptors,
                 arguments,
                 socket_context(process),
-                memory,
                 output,
             )
             .await,
-        ),
-        Operation::Listen => SyscallOutcome::Return(
-            socket::listen::<R, _>(&process.shared.descriptors, arguments, output).await,
         ),
         Operation::Accept | Operation::Accept4 => {
             match process
@@ -2695,12 +2808,16 @@ async fn dispatch_socket<
         }
         Operation::Connect => {
             let cwd = process.shared.cwd.lock().clone();
+            let creds = process.credentials.lock().clone();
+            let ctx = socket_context(process);
             match process
                 .signals
                 .interruptible(socket::connect::<R, _, _>(
                     &process.shared.descriptors,
                     &cwd,
+                    &creds,
                     arguments,
+                    ctx,
                     memory,
                     output,
                 ))
@@ -2719,11 +2836,15 @@ async fn dispatch_socket<
                 .await,
         ),
         Operation::Sendto => {
+            let cwd = process.shared.cwd.lock().clone();
+            let creds = process.credentials.lock().clone();
             let ctx = socket_context(process);
             match process
                 .signals
                 .interruptible(socket::sendto::<R, _, _>(
                     &process.shared.descriptors,
+                    &cwd,
+                    &creds,
                     arguments,
                     ctx,
                     memory,
@@ -2751,11 +2872,15 @@ async fn dispatch_socket<
             }
         }
         Operation::Sendmsg => {
+            let cwd = process.shared.cwd.lock().clone();
+            let creds = process.credentials.lock().clone();
             let ctx = socket_context(process);
             match process
                 .signals
                 .interruptible(socket::sendmsg::<R, _, _>(
                     &process.shared.descriptors,
+                    &cwd,
+                    &creds,
                     arguments,
                     ctx,
                     memory,
@@ -2791,16 +2916,22 @@ async fn dispatch_socket<
                 signal::WaitOutcome::Interrupted => SyscallOutcome::RestartSys,
             }
         }
-        Operation::Sendmmsg => SyscallOutcome::Return(
-            socket::sendmmsg::<R, _, _>(
-                &process.shared.descriptors,
-                arguments,
-                socket_context(process),
-                memory,
-                output,
+        Operation::Sendmmsg => {
+            let cwd = process.shared.cwd.lock().clone();
+            let creds = process.credentials.lock().clone();
+            SyscallOutcome::Return(
+                socket::sendmmsg::<R, _, _>(
+                    &process.shared.descriptors,
+                    &cwd,
+                    &creds,
+                    arguments,
+                    socket_context(process),
+                    memory,
+                    output,
+                )
+                .await,
             )
-            .await,
-        ),
+        }
         Operation::Recvmmsg => {
             let ctx = socket_context(process);
             let (res, fds_touched) = socket::recvmmsg::<R, _, _>(
