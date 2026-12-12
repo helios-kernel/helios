@@ -544,6 +544,17 @@ pub unsafe trait UserSpace: Send + Sync + 'static {
         false
     }
 
+    /// Installs or clears lightweight guard markers on every page of the
+    /// page-aligned `range`. Every page of `range` must be mapped (and not a
+    /// device mapping). Installing a guard discards any resident frame,
+    /// invalidates translations on active slices, and causes future accesses
+    /// and fault resolutions on those pages to fail with
+    /// [`NativeError::NotMapped`] while keeping the enclosing region's
+    /// permissions intact across [`Self::protect`] and [`Self::clone_cow`].
+    fn set_guard(&self, _range: VirtRange, _guarded: bool) -> Result<(), NativeError> {
+        Ok(())
+    }
+
     /// Reserves page-aligned `range` with `flags` and backing `kind` without
     /// committing frames.
     fn map_region(

@@ -48,6 +48,10 @@ const EBUSY: u64 = 16;
 const EEXIST: u64 = 17;
 const EINVAL: u64 = 22;
 
+const MADV_REMOVE: u64 = 9;
+const MADV_GUARD_INSTALL: u64 = 102;
+const MADV_GUARD_REMOVE: u64 = 103;
+
 // Linux `fcntl(2)` commands.
 const F_GETFD: u64 = 1;
 const F_ADD_SEALS: u64 = 1033;
@@ -84,6 +88,7 @@ struct AbiNums {
     mmap: u64,
     mprotect: u64,
     munmap: u64,
+    madvise: u64,
     pread64: u64,
     pwrite64: u64,
     writev: u64,
@@ -114,6 +119,7 @@ impl AbiNums {
         mmap: 9,
         mprotect: 10,
         munmap: 11,
+        madvise: 28,
         pread64: 17,
         pwrite64: 18,
         writev: 20,
@@ -143,6 +149,7 @@ impl AbiNums {
         mmap: 222,
         mprotect: 226,
         munmap: 215,
+        madvise: 233,
         pread64: 67,
         pwrite64: 68,
         writev: 66,
@@ -2291,5 +2298,151 @@ fn sysv_shm_lifecycle_lp64_layout_and_fork_exec_exit_both_arches() {
             0
         );
         assert_eq!(backing.active_shm_segments(), 0);
+    }
+}
+
+#[test]
+fn madvise_remove_and_guard_on_memfd_and_shared_mappings() {
+    for nums in AbiNums::ALL {
+        let backing = MockBacking::new();
+        let pids = PidNamespace::new();
+        let mut guest = Guest::new(nums, backing.clone(), pids, 1, Credentials::root());
+
+        guest.memory.put_cstr(guest.scratch, b"hole-test");
+        let fd = guest.call(
+            nums.memfd_create,
+            [guest.scratch, u64::from(MFD_ALLOW_SEALING), 0, 0, 0, 0],
+        );
+        assert!(fd >= 3);
+        assert_eq!(
+            guest.call(nums.ftruncate, [fd as u64, 2 * PAGE, 0, 0, 0, 0]),
+            0
+        );
+
+        let payload = [0x5au8; 64];
+        guest.memory.write(guest.scratch, &payload).unwrap();
+        assert_eq!(
+            guest.call(nums.write, [fd as u64, guest.scratch, 64, 0, 0, 0]),
+            64
+        );
+
+        let shared_rw = guest.call(
+            nums.mmap,
+            [
+                0,
+                2 * PAGE,
+                PROT_READ | PROT_WRITE,
+                MAP_SHARED,
+                fd as u64,
+                0,
+            ],
+        ) as u64;
+        assert!(shared_rw >= LOWEST);
+        let shared_ro =
+            guest.call(nums.mmap, [0, PAGE, PROT_READ, MAP_SHARED, fd as u64, 0]) as u64;
+        assert!(shared_ro >= LOWEST);
+        let priv_rw = guest.call(
+            nums.mmap,
+            [0, PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd as u64, 0],
+        ) as u64;
+        assert!(priv_rw >= LOWEST);
+
+        // Read-only MAP_SHARED and MAP_PRIVATE file mappings reject MADV_REMOVE with EACCES.
+        assert_eq!(
+            guest.call(nums.madvise, [shared_ro, PAGE, MADV_REMOVE, 0, 0, 0]),
+            neg(EACCES)
+        );
+        assert_eq!(
+            guest.call(nums.madvise, [priv_rw, PAGE, MADV_REMOVE, 0, 0, 0]),
+            neg(EACCES)
+        );
+
+        // Guard install/remove rejects shared and file-backed mappings with EINVAL.
+        assert_eq!(
+            guest.call(nums.madvise, [shared_rw, PAGE, MADV_GUARD_INSTALL, 0, 0, 0]),
+            neg(EINVAL)
+        );
+        assert_eq!(
+            guest.call(nums.madvise, [priv_rw, PAGE, MADV_GUARD_REMOVE, 0, 0, 0]),
+            neg(EINVAL)
+        );
+
+        // Writable MAP_SHARED memfd mapping punches a hole to zeros without shrinking st_size.
+        assert_eq!(
+            guest.call(nums.madvise, [shared_rw, PAGE, MADV_REMOVE, 0, 0, 0]),
+            0
+        );
+        let mut check = [0xffu8; 64];
+        assert_eq!(
+            guest.call(nums.pread64, [fd as u64, guest.scratch, 64, 0, 0, 0]),
+            64
+        );
+        guest.memory.read(guest.scratch, &mut check).unwrap();
+        assert_eq!(check, [0u8; 64]);
+
+        // F_SEAL_FUTURE_WRITE causes MADV_REMOVE to fail with EPERM.
+        assert_eq!(
+            guest.call(
+                nums.fcntl,
+                [
+                    fd as u64,
+                    F_ADD_SEALS,
+                    u64::from(F_SEAL_FUTURE_WRITE),
+                    0,
+                    0,
+                    0
+                ]
+            ),
+            0
+        );
+        assert_eq!(
+            guest.call(nums.madvise, [shared_rw, PAGE, MADV_REMOVE, 0, 0, 0]),
+            neg(EPERM)
+        );
+
+        // Writable MAP_SHARED | MAP_ANONYMOUS supports MADV_REMOVE; read-only rejects with EACCES.
+        let shared_anon_rw = guest.call(
+            nums.mmap,
+            [
+                0,
+                PAGE,
+                PROT_READ | PROT_WRITE,
+                MAP_SHARED | MAP_ANONYMOUS,
+                u64::MAX,
+                0,
+            ],
+        ) as u64;
+        assert!(shared_anon_rw >= LOWEST);
+        guest
+            .memory
+            .write(shared_anon_rw, b"shared-anon-data")
+            .unwrap();
+        assert_eq!(
+            guest.call(nums.madvise, [shared_anon_rw, PAGE, MADV_REMOVE, 0, 0, 0]),
+            0
+        );
+        let mut zero_probe = [1u8; 16];
+        guest.memory.read(shared_anon_rw, &mut zero_probe).unwrap();
+        assert_eq!(zero_probe, [0u8; 16]);
+        assert_eq!(
+            guest.call(nums.mprotect, [shared_anon_rw, PAGE, PROT_READ, 0, 0, 0]),
+            0
+        );
+        assert_eq!(
+            guest.call(nums.madvise, [shared_anon_rw, PAGE, MADV_REMOVE, 0, 0, 0]),
+            neg(EACCES)
+        );
+
+        assert_eq!(
+            guest.call(nums.munmap, [shared_rw, 2 * PAGE, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(guest.call(nums.munmap, [shared_ro, PAGE, 0, 0, 0, 0]), 0);
+        assert_eq!(guest.call(nums.munmap, [priv_rw, PAGE, 0, 0, 0, 0]), 0);
+        assert_eq!(
+            guest.call(nums.munmap, [shared_anon_rw, PAGE, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(guest.call(nums.close, [fd as u64, 0, 0, 0, 0, 0]), 0);
     }
 }

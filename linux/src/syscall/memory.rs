@@ -55,8 +55,22 @@ const MS_ASYNC: u64 = 1;
 const MS_INVALIDATE: u64 = 2;
 const MS_SYNC: u64 = 4;
 
+// include/uapi/asm-generic/mman-common.h: madvise(2) advices (Linux v6.12).
+const MADV_NORMAL: u64 = 0;
+const MADV_RANDOM: u64 = 1;
+const MADV_SEQUENTIAL: u64 = 2;
+const MADV_WILLNEED: u64 = 3;
 const MADV_DONTNEED: u64 = 4;
 const MADV_FREE: u64 = 8;
+const MADV_REMOVE: u64 = 9;
+const MADV_DONTFORK: u64 = 10;
+const MADV_DOFORK: u64 = 11;
+const MADV_HUGEPAGE: u64 = 14;
+const MADV_NOHUGEPAGE: u64 = 15;
+const MADV_DONTDUMP: u64 = 16;
+const MADV_DODUMP: u64 = 17;
+const MADV_GUARD_INSTALL: u64 = 102;
+const MADV_GUARD_REMOVE: u64 = 103;
 // include/uapi/linux/mman.h.
 const MREMAP_MAYMOVE: u64 = 1;
 const MREMAP_FIXED: u64 = 2;
@@ -68,6 +82,333 @@ const EOVERFLOW: u64 = 75;
 /// Both ABIs' Linux page size: x86-64 always, arm64 in its 4 KiB
 /// configuration, which Helios's TTBR0 translation granule is.
 const PAGE: u64 = 4096;
+
+/// Per-range Linux VMA behavioral attributes and anonymous names
+/// (`MADV_DONTFORK`, `MADV_DONTDUMP`, `MADV_HUGEPAGE`, `PR_SET_VMA_ANON_NAME`).
+///
+/// Stored sorted, non-overlapping, coalesced on equal metadata, and stripped of
+/// default entries (`dontfork: false, dontdump: false, hugepage: None, anon_name: None`).
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct VmaMeta {
+    pub start: u64,
+    pub end: u64,
+    pub dontfork: bool,
+    pub dontdump: bool,
+    pub hugepage: Option<bool>,
+    pub anon_name: Option<alloc::string::String>,
+}
+
+impl VmaMeta {
+    fn is_default(&self) -> bool {
+        !self.dontfork && !self.dontdump && self.hugepage.is_none() && self.anon_name.is_none()
+    }
+
+    fn same_attrs(&self, other: &Self) -> bool {
+        self.dontfork == other.dontfork
+            && self.dontdump == other.dontdump
+            && self.hugepage == other.hugepage
+            && self.anon_name == other.anon_name
+    }
+
+    fn with_bounds(&self, start: u64, end: u64) -> Self {
+        Self {
+            start,
+            end,
+            dontfork: self.dontfork,
+            dontdump: self.dontdump,
+            hugepage: self.hugepage,
+            anon_name: self.anon_name.clone(),
+        }
+    }
+}
+
+/// Public snapshot of tracked shared mappings, VMA annotations, and program
+/// break bounds for rendering `/proc/<pid>/maps` and `smaps`.
+#[derive(Clone, Debug)]
+pub struct ProcVmaSummary {
+    pub start: u64,
+    pub end: u64,
+    pub is_shared: bool,
+    pub offset: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct ProcMapsSnapshot {
+    pub shared: Vec<ProcVmaSummary>,
+    pub meta: Vec<VmaMeta>,
+    pub brk_start: u64,
+    pub brk_current: u64,
+}
+
+fn normalize_vma_meta(entries: Vec<VmaMeta>) -> Vec<VmaMeta> {
+    let mut out: Vec<VmaMeta> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if entry.start >= entry.end || entry.is_default() {
+            continue;
+        }
+        if let Some(last) = out.last_mut()
+            && last.end == entry.start
+            && last.same_attrs(&entry)
+        {
+            last.end = entry.end;
+            continue;
+        }
+        out.push(entry);
+    }
+    out
+}
+
+pub(super) fn remove_vma_meta<R: Resources>(process: &Process<R>, start: u64, end: u64) {
+    if start >= end {
+        return;
+    }
+    let mut guard = process.shared.vma_meta.lock();
+    if guard.is_empty() {
+        return;
+    }
+    let mut next = Vec::with_capacity(guard.len() + 1);
+    for m in guard.drain(..) {
+        if m.end <= start || m.start >= end {
+            next.push(m);
+            continue;
+        }
+        if m.start < start {
+            next.push(m.with_bounds(m.start, start));
+        }
+        if m.end > end {
+            next.push(m.with_bounds(end, m.end));
+        }
+    }
+    *guard = normalize_vma_meta(next);
+}
+
+fn update_vma_meta<R: Resources>(
+    process: &Process<R>,
+    start: u64,
+    end: u64,
+    mut apply: impl FnMut(&mut VmaMeta),
+) {
+    if start >= end {
+        return;
+    }
+    let mut guard = process.shared.vma_meta.lock();
+    let mut next = Vec::with_capacity(guard.len() + 3);
+    let mut cursor = start;
+    for m in guard.drain(..) {
+        if m.end <= start || m.start >= end {
+            if cursor < end && m.start >= end {
+                let mut added = VmaMeta {
+                    start: cursor,
+                    end,
+                    ..VmaMeta::default()
+                };
+                apply(&mut added);
+                next.push(added);
+                cursor = end;
+            }
+            next.push(m);
+            continue;
+        }
+        if m.start < cursor {
+            next.push(m.with_bounds(m.start, cursor));
+        }
+        if cursor < m.start {
+            let mut gap = VmaMeta {
+                start: cursor,
+                end: m.start.min(end),
+                ..VmaMeta::default()
+            };
+            apply(&mut gap);
+            next.push(gap);
+            cursor = m.start.min(end);
+        }
+        let ov_start = m.start.max(cursor);
+        let ov_end = m.end.min(end);
+        if ov_start < ov_end {
+            let mut updated = m.with_bounds(ov_start, ov_end);
+            apply(&mut updated);
+            next.push(updated);
+            cursor = ov_end;
+        }
+        if m.end > end {
+            next.push(m.with_bounds(end, m.end));
+        }
+    }
+    if cursor < end {
+        let mut tail = VmaMeta {
+            start: cursor,
+            end,
+            ..VmaMeta::default()
+        };
+        apply(&mut tail);
+        next.push(tail);
+    }
+    *guard = normalize_vma_meta(next);
+}
+
+fn move_vma_meta<R: Resources>(
+    process: &Process<R>,
+    from: u64,
+    old_len: u64,
+    to: u64,
+    new_len: u64,
+    keep_source: bool,
+) {
+    let from_end = from.saturating_add(old_len);
+    let mut guard = process.shared.vma_meta.lock();
+    if guard.is_empty() {
+        return;
+    }
+    let mut remaining = Vec::with_capacity(guard.len() + 2);
+    let mut moved = Vec::new();
+    for m in guard.drain(..) {
+        if m.end <= from || m.start >= from_end {
+            remaining.push(m);
+            continue;
+        }
+        if m.start < from {
+            remaining.push(m.with_bounds(m.start, from));
+        }
+        let ov_start = m.start.max(from);
+        let ov_end = m.end.min(from_end);
+        if keep_source {
+            // `MREMAP_DONTUNMAP`: source gets a fresh anonymous VMA without
+            // inherited names/dontfork flags; only `moved` preserves attributes.
+        }
+        let dst_start = to + (ov_start - from);
+        let mut dst_end = to + (ov_end - from);
+        if ov_end == from_end && new_len > old_len {
+            dst_end = to + new_len;
+        }
+        moved.push(m.with_bounds(dst_start, dst_end));
+        if m.end > from_end {
+            remaining.push(m.with_bounds(from_end, m.end));
+        }
+    }
+    // Insert `moved` entries into `remaining` in sorted order (target range was
+    // already cleared by `unmap_checked` or was free).
+    let mut combined = Vec::with_capacity(remaining.len() + moved.len());
+    let mut m_iter = moved.into_iter().peekable();
+    for r in remaining {
+        while let Some(next_m) = m_iter.peek() {
+            if next_m.start <= r.start {
+                combined.push(m_iter.next().unwrap());
+            } else {
+                break;
+            }
+        }
+        combined.push(r);
+    }
+    combined.extend(m_iter);
+    *guard = normalize_vma_meta(combined);
+}
+
+fn ranges_overlap(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
+    a_start < b_end && b_start < a_end
+}
+
+pub(super) fn collect_dontfork_ranges<R: Resources>(process: &Process<R>) -> Vec<(u64, u64)> {
+    let guard = process.shared.vma_meta.lock();
+    let mut ranges: Vec<(u64, u64)> = Vec::new();
+    for m in guard.iter() {
+        if !m.dontfork {
+            continue;
+        }
+        if let Some(last) = ranges.last_mut()
+            && last.1 == m.start
+        {
+            last.1 = m.end;
+        } else {
+            ranges.push((m.start, m.end));
+        }
+    }
+    ranges
+}
+
+pub(super) fn clone_vma_meta_for_fork<R: Resources>(
+    process: &Process<R>,
+    dontfork_ranges: &[(u64, u64)],
+) -> Vec<VmaMeta> {
+    let guard = process.shared.vma_meta.lock();
+    let mut out = Vec::with_capacity(guard.len());
+    for m in guard.iter() {
+        if m.dontfork {
+            continue;
+        }
+        if dontfork_ranges
+            .iter()
+            .any(|&(ds, de)| ranges_overlap(m.start, m.end, ds, de))
+        {
+            continue;
+        }
+        out.push(m.clone());
+    }
+    out
+}
+
+/// Applies `PR_SET_VMA_ANON_NAME` on `[start, start + page_align(len))`
+/// (`mm/madvise.c` `madvise_set_anon_name`, Linux v6.12).
+pub(super) fn set_anon_vma_name<R: Resources, M: VirtualMemory>(
+    process: &Process<R>,
+    start: u64,
+    len_in: u64,
+    name: Option<alloc::string::String>,
+    memory: &M,
+) -> u64 {
+    if start & (PAGE - 1) != 0 {
+        return errno(EINVAL);
+    }
+    let aligned_len = page_align(len_in);
+    if len_in != 0 && aligned_len == 0 {
+        return errno(EINVAL);
+    }
+    let Some(end) = start.checked_add(aligned_len) else {
+        return errno(EINVAL);
+    };
+    if start == end {
+        return 0;
+    }
+
+    let mut ranges_to_update = Vec::new();
+    let mut hole = false;
+    {
+        let _mm = process.shared.program_break.lock();
+        let vmas = process.shared.shared_mappings.lock();
+        let mut position = start;
+        while position < end {
+            let Some(region) = memory.region(position, end) else {
+                hole = true;
+                break;
+            };
+            hole |= region.start != position;
+            let mut cursor = region.start;
+            while cursor < region.end {
+                let containing = vmas.iter().find(|m| cursor >= m.start && cursor < m.end());
+                if containing.is_some() {
+                    // Linux `mm/madvise.c` `madvise_set_anon_name`: only private
+                    // anonymous VMAs may be named; file-backed / shared VMAs
+                    // return `EBADF`.
+                    return errno(EBADF);
+                }
+                let next_vma_start = vmas
+                    .iter()
+                    .filter(|m| m.start > cursor && m.start < region.end)
+                    .map(|m| m.start)
+                    .min()
+                    .unwrap_or(region.end);
+                ranges_to_update.push((cursor, next_vma_start));
+                cursor = next_vma_start;
+            }
+            position = region.end;
+        }
+    }
+    for (r_start, r_end) in ranges_to_update {
+        update_vma_meta(process, r_start, r_end, |m| {
+            m.anon_name.clone_from(&name);
+        });
+    }
+    if hole { errno(ENOMEM) } else { 0 }
+}
 
 /// Backing descriptor of a tracked VMA (file-backed, `MAP_SHARED` anonymous,
 /// or SysV shared memory).
@@ -131,7 +472,7 @@ impl<F: Clone> MappingBacking<F> {
         }
     }
 
-    fn is_shared(&self) -> bool {
+    pub(super) fn is_shared(&self) -> bool {
         matches!(
             self,
             Self::SharedFile { .. } | Self::SharedAnon { .. } | Self::SysvShm { .. }
@@ -718,6 +1059,7 @@ async fn unmap_checked<R: Resources, M: VirtualMemory, O: System + fs::Filesyste
     let (detached_shmids, dropped_memfd) = {
         let _mm = process.shared.program_break.lock();
         let removed = remove_shared_range(process, start, end);
+        remove_vma_meta(process, start, end);
         memory.unmap_shared_vma(start, end);
         unmap_clipped(start, end, memory);
         removed
@@ -853,11 +1195,11 @@ pub(super) fn mremap_boxed<'a, R: Resources, M: VirtualMemory, F: System + fs::F
 }
 
 #[inline(never)]
-pub(super) fn madvise_boxed<'a, R: Resources, M: VirtualMemory, F: fs::Filesystem<R>>(
+pub(super) fn madvise_boxed<'a, R: Resources, M: VirtualMemory, F: System + fs::Filesystem<R>>(
     process: &'a Process<R>,
     args: [u64; 6],
     memory: &'a mut M,
-    fs: &'a F,
+    fs: &'a mut F,
 ) -> Pin<Box<impl Future<Output = u64> + use<'a, R, M, F>>> {
     Box::pin(madvise(process, args, memory, fs))
 }
@@ -1200,6 +1542,7 @@ pub(super) async fn mmap<R: Resources, M: VirtualMemory, O: System + fs::Filesys
                 let (shmids, memfd) = remove_shared_range(process, hint, hint + length);
                 detached_shmids = shmids;
                 dropped_memfd = memfd;
+                remove_vma_meta(process, hint, hint + length);
                 memory.unmap_shared_vma(hint, hint + length);
                 memory.unmap(hint, length);
             }
@@ -1556,24 +1899,46 @@ pub(super) fn mprotect<R: Resources, M: VirtualMemory>(
     result
 }
 
-/// `madvise(addr, length, advice)` for the advice that frees memory
-/// (mm/madvise.c).
+/// `madvise(addr, length, advice)` (`mm/madvise.c`, Linux v6.12).
 ///
-/// - `MADV_DONTNEED` on anonymous private mappings discards pages to zero.
-/// - `MADV_DONTNEED` on file-backed `MAP_PRIVATE` mappings discards modified
-///   private copies and reloads the backing file's contents (leaving whole
-///   pages beyond EOF uncommitted so accesses still raise `SIGBUS`).
-/// - `MADV_DONTNEED` on `MAP_SHARED` mappings preserves shared contents.
-/// - `MADV_FREE` is permitted only on anonymous private mappings (`EINVAL`
-///   on shared or file-backed mappings, matching `madvise_free_single_vma`).
-pub(super) async fn madvise<R: Resources, M: VirtualMemory, F: fs::Filesystem<R>>(
+/// Validates alignment and overflows, walks mapped regions in `[start, end)`
+/// (returning `ENOMEM` if any subrange is unmapped), and handles:
+/// - `MADV_NORMAL`, `MADV_RANDOM`, `MADV_SEQUENTIAL`, `MADV_WILLNEED`
+/// - `MADV_DONTNEED` (zeroes private anon, reloads private file, preserves shared)
+/// - `MADV_FREE` (private anon only; `EINVAL` on shared or file-backed)
+/// - `MADV_DONTFORK` / `MADV_DOFORK` (recorded and enforced across `fork`)
+/// - `MADV_DONTDUMP` / `MADV_DODUMP`, `MADV_HUGEPAGE` / `MADV_NOHUGEPAGE`
+/// - `MADV_REMOVE` (punches holes on writable `memfd`/tmpfs/shmem shared mappings;
+///   `EINVAL` on anon/unsupported, `EACCES` on non-shared or non-writable,
+///   `EPERM` on write-sealed `memfd`)
+/// - `MADV_GUARD_INSTALL` / `MADV_GUARD_REMOVE` (lightweight guard pages on
+///   private anonymous mappings; `EINVAL` on file-backed or shared)
+pub(super) async fn madvise<R: Resources, M: VirtualMemory, F: System + fs::Filesystem<R>>(
     process: &Process<R>,
     args: [u64; 6],
     memory: &mut M,
-    fs: &F,
+    fs: &mut F,
 ) -> u64 {
     let [start, requested, advice, ..] = args;
-    if !matches!(advice, MADV_DONTNEED | MADV_FREE) || start & (PAGE - 1) != 0 {
+    let valid_advice = matches!(
+        advice,
+        MADV_NORMAL
+            | MADV_RANDOM
+            | MADV_SEQUENTIAL
+            | MADV_WILLNEED
+            | MADV_DONTNEED
+            | MADV_FREE
+            | MADV_REMOVE
+            | MADV_DONTFORK
+            | MADV_DOFORK
+            | MADV_HUGEPAGE
+            | MADV_NOHUGEPAGE
+            | MADV_DONTDUMP
+            | MADV_DODUMP
+            | MADV_GUARD_INSTALL
+            | MADV_GUARD_REMOVE
+    );
+    if !valid_advice || start & (PAGE - 1) != 0 {
         return errno(EINVAL);
     }
     let length = page_align(requested);
@@ -1588,6 +1953,7 @@ pub(super) async fn madvise<R: Resources, M: VirtualMemory, F: fs::Filesystem<R>
     }
 
     enum AdviceStep<File> {
+        Noop,
         DiscardPrivateAnon {
             start: u64,
             len: u64,
@@ -1598,7 +1964,38 @@ pub(super) async fn madvise<R: Resources, M: VirtualMemory, F: fs::Filesystem<R>
             file: File,
             file_offset: u64,
         },
-        PreserveShared,
+        SetDontfork {
+            start: u64,
+            end: u64,
+            value: bool,
+        },
+        SetDontdump {
+            start: u64,
+            end: u64,
+            value: bool,
+        },
+        SetHugepage {
+            start: u64,
+            end: u64,
+            value: bool,
+        },
+        SetGuard {
+            start: u64,
+            len: u64,
+            guarded: bool,
+        },
+        RemoveSharedFile {
+            len: u64,
+            file: File,
+            file_offset: u64,
+        },
+        RemoveSharedAnon {
+            start: u64,
+            len: u64,
+            object_id: u64,
+            object_offset: u64,
+        },
+        Fail(u64),
     }
 
     let (steps, hole) = {
@@ -1607,7 +2004,7 @@ pub(super) async fn madvise<R: Resources, M: VirtualMemory, F: fs::Filesystem<R>
         let mut steps = Vec::new();
         let mut position = start;
         let mut hole = false;
-        while position < end {
+        'walk: while position < end {
             let Some(region) = memory.region(position, end) else {
                 hole = true;
                 break;
@@ -1615,33 +2012,85 @@ pub(super) async fn madvise<R: Resources, M: VirtualMemory, F: fs::Filesystem<R>
             hole |= region.start != position;
             let mut cursor = region.start;
             while cursor < region.end {
-                // Find the VMA containing `cursor`, or the next VMA boundary inside `region`.
                 let containing = vmas.iter().find(|m| cursor >= m.start && cursor < m.end());
-                if let Some(vma) = containing {
+                let (seg_end, step) = if let Some(vma) = containing {
                     let seg_end = region.end.min(vma.end());
                     let seg_len = seg_end - cursor;
-                    match &vma.backing {
-                        MappingBacking::SharedFile { .. }
-                        | MappingBacking::SharedAnon { .. }
-                        | MappingBacking::SysvShm { .. } => {
-                            if advice == MADV_FREE {
-                                return errno(EINVAL);
-                            }
-                            steps.push(AdviceStep::PreserveShared);
+                    let step = match advice {
+                        MADV_NORMAL | MADV_RANDOM | MADV_SEQUENTIAL | MADV_WILLNEED => {
+                            AdviceStep::Noop
                         }
-                        MappingBacking::PrivateFile { file, file_offset } => {
-                            if advice == MADV_FREE {
-                                return errno(EINVAL);
+                        MADV_DONTNEED => match &vma.backing {
+                            MappingBacking::SharedFile { .. }
+                            | MappingBacking::SharedAnon { .. }
+                            | MappingBacking::SysvShm { .. } => AdviceStep::Noop,
+                            MappingBacking::PrivateFile { file, file_offset } => {
+                                AdviceStep::ReloadPrivateFile {
+                                    start: cursor,
+                                    len: seg_len,
+                                    file: file.clone(),
+                                    file_offset: file_offset.saturating_add(cursor - vma.start),
+                                }
                             }
-                            steps.push(AdviceStep::ReloadPrivateFile {
-                                start: cursor,
-                                len: seg_len,
-                                file: file.clone(),
-                                file_offset: file_offset.saturating_add(cursor - vma.start),
-                            });
+                        },
+                        MADV_FREE | MADV_GUARD_INSTALL | MADV_GUARD_REMOVE => {
+                            AdviceStep::Fail(EINVAL)
                         }
-                    }
-                    cursor = seg_end;
+                        MADV_DONTFORK | MADV_DOFORK => AdviceStep::SetDontfork {
+                            start: cursor,
+                            end: seg_end,
+                            value: advice == MADV_DONTFORK,
+                        },
+                        MADV_DONTDUMP | MADV_DODUMP => AdviceStep::SetDontdump {
+                            start: cursor,
+                            end: seg_end,
+                            value: advice == MADV_DONTDUMP,
+                        },
+                        MADV_HUGEPAGE | MADV_NOHUGEPAGE => AdviceStep::SetHugepage {
+                            start: cursor,
+                            end: seg_end,
+                            value: advice == MADV_HUGEPAGE,
+                        },
+                        MADV_REMOVE => match &vma.backing {
+                            MappingBacking::PrivateFile { .. } => AdviceStep::Fail(EACCES),
+                            MappingBacking::SharedFile {
+                                file, file_offset, ..
+                            } => {
+                                if !region.access.contains(PageFlags::WRITE) {
+                                    AdviceStep::Fail(EACCES)
+                                } else {
+                                    AdviceStep::RemoveSharedFile {
+                                        len: seg_len,
+                                        file: file.clone(),
+                                        file_offset: file_offset.saturating_add(cursor - vma.start),
+                                    }
+                                }
+                            }
+                            MappingBacking::SharedAnon {
+                                object_id,
+                                object_offset,
+                            }
+                            | MappingBacking::SysvShm {
+                                object_id,
+                                object_offset,
+                                ..
+                            } => {
+                                if !region.access.contains(PageFlags::WRITE) {
+                                    AdviceStep::Fail(EACCES)
+                                } else {
+                                    AdviceStep::RemoveSharedAnon {
+                                        start: cursor,
+                                        len: seg_len,
+                                        object_id: *object_id,
+                                        object_offset: object_offset
+                                            .saturating_add(cursor - vma.start),
+                                    }
+                                }
+                            }
+                        },
+                        _ => AdviceStep::Fail(EINVAL),
+                    };
+                    (seg_end, step)
                 } else {
                     let next_vma_start = vmas
                         .iter()
@@ -1649,21 +2098,57 @@ pub(super) async fn madvise<R: Resources, M: VirtualMemory, F: fs::Filesystem<R>
                         .map(|m| m.start)
                         .min()
                         .unwrap_or(region.end);
-                    steps.push(AdviceStep::DiscardPrivateAnon {
-                        start: cursor,
-                        len: next_vma_start - cursor,
-                    });
-                    cursor = next_vma_start;
+                    let seg_len = next_vma_start - cursor;
+                    let step = match advice {
+                        MADV_NORMAL | MADV_RANDOM | MADV_SEQUENTIAL | MADV_WILLNEED => {
+                            AdviceStep::Noop
+                        }
+                        MADV_DONTNEED | MADV_FREE => AdviceStep::DiscardPrivateAnon {
+                            start: cursor,
+                            len: seg_len,
+                        },
+                        MADV_DONTFORK | MADV_DOFORK => AdviceStep::SetDontfork {
+                            start: cursor,
+                            end: next_vma_start,
+                            value: advice == MADV_DONTFORK,
+                        },
+                        MADV_DONTDUMP | MADV_DODUMP => AdviceStep::SetDontdump {
+                            start: cursor,
+                            end: next_vma_start,
+                            value: advice == MADV_DONTDUMP,
+                        },
+                        MADV_HUGEPAGE | MADV_NOHUGEPAGE => AdviceStep::SetHugepage {
+                            start: cursor,
+                            end: next_vma_start,
+                            value: advice == MADV_HUGEPAGE,
+                        },
+                        MADV_GUARD_INSTALL | MADV_GUARD_REMOVE => AdviceStep::SetGuard {
+                            start: cursor,
+                            len: seg_len,
+                            guarded: advice == MADV_GUARD_INSTALL,
+                        },
+                        MADV_REMOVE => AdviceStep::Fail(EINVAL),
+                        _ => AdviceStep::Fail(EINVAL),
+                    };
+                    (next_vma_start, step)
+                };
+                let is_fail = matches!(step, AdviceStep::Fail(_));
+                steps.push(step);
+                if is_fail {
+                    break 'walk;
                 }
+                cursor = seg_end;
             }
             position = region.end;
         }
         (steps, hole)
     };
 
+    let creds = process.credentials.lock().clone();
     for step in steps {
         match step {
-            AdviceStep::PreserveShared => {}
+            AdviceStep::Noop => {}
+            AdviceStep::Fail(err) => return errno(err),
             AdviceStep::DiscardPrivateAnon { start, len } => {
                 let _mm = process.shared.program_break.lock();
                 memory.discard(start, len);
@@ -1691,6 +2176,114 @@ pub(super) async fn madvise<R: Resources, M: VirtualMemory, F: fs::Filesystem<R>
                     && !bytes.is_empty()
                 {
                     let _ = memory.populate(start, &bytes).await;
+                }
+            }
+            AdviceStep::SetDontfork { start, end, value } => {
+                let _mm = process.shared.program_break.lock();
+                update_vma_meta(process, start, end, |m| m.dontfork = value);
+            }
+            AdviceStep::SetDontdump { start, end, value } => {
+                let _mm = process.shared.program_break.lock();
+                update_vma_meta(process, start, end, |m| m.dontdump = value);
+            }
+            AdviceStep::SetHugepage { start, end, value } => {
+                let _mm = process.shared.program_break.lock();
+                update_vma_meta(process, start, end, |m| m.hugepage = Some(value));
+            }
+            AdviceStep::SetGuard {
+                start,
+                len,
+                guarded,
+            } => {
+                let _mm = process.shared.program_break.lock();
+                if let Err(err) = memory.set_guard_pages(start, len, guarded) {
+                    return map_errno(err);
+                }
+            }
+            AdviceStep::RemoveSharedFile {
+                len,
+                file,
+                file_offset,
+            } => {
+                if let Some(seals) = fs.memfd_get_seals(&file)
+                    && seals & (helios_unix::F_SEAL_WRITE | helios_unix::F_SEAL_FUTURE_WRITE) != 0
+                {
+                    return errno(EPERM);
+                }
+                let is_memfd = fs.memfd_handle(&file).is_some();
+                if !is_memfd {
+                    match fs.statfs_file(&file).await {
+                        Ok(fs_stat) => {
+                            if fs_stat.f_flags & fs::ST_RDONLY != 0 {
+                                return errno(EACCES);
+                            }
+                            if !matches!(
+                                fs_stat.f_type,
+                                fs::TMPFS_MAGIC
+                                    | fs::BTRFS_SUPER_MAGIC
+                                    | fs::V9FS_MAGIC
+                                    | fs::OVERLAYFS_SUPER_MAGIC
+                            ) {
+                                return errno(EOPNOTSUPP);
+                            }
+                        }
+                        Err(err) => return fs::fs_errno(err),
+                    }
+                }
+                let stat = match fs.stat_file(&file).await {
+                    Ok(stat) => stat,
+                    Err(err) => return fs::fs_errno(err),
+                };
+                if file_offset < stat.size {
+                    let limit = file_offset.saturating_add(len).min(stat.size);
+                    let zeros = [0u8; 4096];
+                    let mut cursor = file_offset;
+                    while cursor < limit {
+                        let step = ((limit - cursor) as usize).min(zeros.len());
+                        match fs
+                            .write_at(&file, WritePosition::At(cursor), &zeros[..step], &creds)
+                            .await
+                        {
+                            Ok(landed) => {
+                                if landed.len > 0 {
+                                    sync_write_to_shared_mappings(
+                                        process,
+                                        &file,
+                                        landed.offset,
+                                        &zeros[..landed.len],
+                                        memory,
+                                        fs,
+                                    )
+                                    .await;
+                                }
+                                cursor = cursor.saturating_add(step as u64);
+                            }
+                            Err(err) => return fs::fs_errno(err),
+                        }
+                    }
+                }
+            }
+            AdviceStep::RemoveSharedAnon {
+                start,
+                len,
+                object_id,
+                object_offset,
+            } => {
+                if object_id != 0 {
+                    let zeros = [0u8; 4096];
+                    let mut done = 0u64;
+                    while done < len {
+                        let step = ((len - done) as usize).min(zeros.len());
+                        let _ = memory.apply_shared_file_write(
+                            object_id,
+                            object_offset.saturating_add(done),
+                            &zeros[..step],
+                        );
+                        done += step as u64;
+                    }
+                } else {
+                    let _mm = process.shared.program_break.lock();
+                    memory.discard(start, len);
                 }
             }
         }
@@ -1991,6 +2584,7 @@ pub(super) async fn mremap<R: Resources, M: VirtualMemory, O: System + fs::Files
                         memory.remap_shared_vma(address, old_length, address, new_length);
                         let tail =
                             move_shared_range(process, address, old_length, address, new_length);
+                        move_vma_meta(process, address, old_length, address, new_length, false);
                         (Ok(address), tail)
                     }
                     Err(error) => (Err(map_errno(error)), None),
@@ -2006,6 +2600,7 @@ pub(super) async fn mremap<R: Resources, M: VirtualMemory, O: System + fs::Files
                         memory.remap_shared_vma(address, old_length, target, new_length);
                         let tail =
                             move_shared_range(process, address, old_length, target, new_length);
+                        move_vma_meta(process, address, old_length, target, new_length, false);
                         (Ok(target), tail)
                     }
                     Err(error) => (Err(map_errno(error)), None),
@@ -2128,6 +2723,14 @@ async fn mremap_to<R: Resources, M: VirtualMemory, O: System + fs::Filesystem<R>
         }
         memory.remap_shared_vma(address, old_length, target, new_length);
         let tail = move_shared_range(process, address, old_length, target, new_length);
+        move_vma_meta(
+            process,
+            address,
+            old_length,
+            target,
+            new_length,
+            flags & MREMAP_DONTUNMAP != 0,
+        );
         if flags & MREMAP_DONTUNMAP != 0 {
             if let Err(error) = memory.map_at(address, old_length, region.access) {
                 return map_errno(error);
@@ -2302,6 +2905,7 @@ pub(super) fn shmdt_unmap<R: Resources, M: VirtualMemory, F: fs::Filesystem<R>>(
         *guard = remaining;
         drop(guard);
         for (start, end) in to_unmap {
+            remove_vma_meta(process, start, end);
             memory.unmap_shared_vma(start, end);
             unmap_clipped(start, end, memory);
         }
@@ -2311,34 +2915,67 @@ pub(super) fn shmdt_unmap<R: Resources, M: VirtualMemory, F: fs::Filesystem<R>>(
     0
 }
 
-/// Clones `process`'s tracked VMAs for `fork(2)`, assigning fresh attachment
-/// IDs to each inherited SysV shared memory attachment and returning the list
-/// of inherited `shmid`s (one entry per distinct attachment).
+/// Clones `process`'s tracked VMAs for `fork(2)`, excluding any subranges
+/// marked `MADV_DONTFORK`, assigning fresh attachment IDs to each surviving SysV
+/// shared memory attachment, and returning the list of inherited `shmid`s (one
+/// entry per distinct surviving attachment).
 pub(super) fn clone_vmas_for_fork<R: Resources>(
     process: &Process<R>,
+    dontfork_ranges: &[(u64, u64)],
 ) -> (Vec<SharedFileMapping<R::File>>, Vec<i32>) {
     let guard = process.shared.shared_mappings.lock();
     let mut id_map: Vec<(u64, u64, i32)> = Vec::new();
     let mut next_child_id = 1u64;
     let mut cloned = Vec::with_capacity(guard.len());
     for m in guard.iter() {
-        let mut copy = m.clone();
-        if let MappingBacking::SysvShm {
-            shmid,
-            ref mut attach_id,
-            ..
-        } = copy.backing
-        {
-            if let Some(&(_, mapped_id, _)) = id_map.iter().find(|(old, _, _)| *old == *attach_id) {
-                *attach_id = mapped_id;
-            } else {
-                let fresh = next_child_id;
-                next_child_id += 1;
-                id_map.push((*attach_id, fresh, shmid));
-                *attach_id = fresh;
+        let mut slices = alloc::vec![(m.start, m.end())];
+        for &(ds, de) in dontfork_ranges {
+            let mut next_slices = Vec::with_capacity(slices.len() + 1);
+            for (s, e) in slices {
+                if de <= s || ds >= e {
+                    next_slices.push((s, e));
+                } else {
+                    if s < ds {
+                        next_slices.push((s, ds));
+                    }
+                    if e > de {
+                        next_slices.push((de, e));
+                    }
+                }
             }
+            slices = next_slices;
         }
-        cloned.push(copy);
+        for (s, e) in slices {
+            let delta = s - m.start;
+            let mut copy = SharedFileMapping {
+                start: s,
+                len: e - s,
+                backing: m.backing.advance(delta),
+                may_write: m.may_write,
+                may_exec: m.may_exec,
+                writable: m.writable,
+                memfd_hold: m.memfd_hold.clone(),
+                memfd_write_hold: m.memfd_write_hold.clone(),
+            };
+            if let MappingBacking::SysvShm {
+                shmid,
+                ref mut attach_id,
+                ..
+            } = copy.backing
+            {
+                if let Some(&(_, mapped_id, _)) =
+                    id_map.iter().find(|(old, _, _)| *old == *attach_id)
+                {
+                    *attach_id = mapped_id;
+                } else {
+                    let fresh = next_child_id;
+                    next_child_id += 1;
+                    id_map.push((*attach_id, fresh, shmid));
+                    *attach_id = fresh;
+                }
+            }
+            cloned.push(copy);
+        }
     }
     let inherited_shmids = id_map.into_iter().map(|(_, _, shmid)| shmid).collect();
     (cloned, inherited_shmids)
@@ -2385,43 +3022,65 @@ impl ProgramBreak {
         }
     }
 
-    /// `brk(requested)` (mm/mmap.c).
-    pub(super) fn set<M: VirtualMemory>(
+    /// `brk(requested)` (mm/mmap.c). Returns `(new_break, shrunk_range)`.
+    pub(super) fn set_with_shrink<M: VirtualMemory>(
         &mut self,
         abi: Abi,
         requested: u64,
         memory: &mut M,
-    ) -> u64 {
+    ) -> (u64, Option<(u64, u64)>) {
         if requested < self.start {
-            return self.current;
+            return (self.current, None);
         }
         let new_end = page_align(requested);
         let old_end = page_align(self.current);
         if new_end == old_end {
             self.current = requested;
-            return requested;
+            return (requested, None);
         }
         if requested <= self.current {
             if memory.region(new_end, old_end).is_none() {
-                return self.current;
+                return (self.current, None);
             }
             unmap_clipped(new_end, old_end, memory);
             self.current = requested;
-            return requested;
+            return (requested, Some((new_end, old_end)));
         }
         let task = abi.task_size();
         if new_end < requested || new_end > task {
-            return self.current;
+            return (self.current, None);
         }
         if memory.region(old_end, (new_end + PAGE).min(task)).is_some() {
-            return self.current;
+            return (self.current, None);
         }
         match memory.map_at(old_end, new_end - old_end, access(PROT_READ | PROT_WRITE)) {
             Ok(()) => {
                 self.current = requested;
-                requested
+                (requested, None)
             }
-            Err(_) => self.current,
+            Err(_) => (self.current, None),
         }
     }
+
+    pub(super) fn bounds(&self) -> (u64, u64) {
+        (self.start, self.current)
+    }
+}
+
+/// `brk(addr)` updating `program_break` and pruning VMA metadata on shrink.
+pub(super) fn brk<R: Resources, M: VirtualMemory>(
+    process: &Process<R>,
+    abi: Abi,
+    requested: u64,
+    memory: &mut M,
+) -> u64 {
+    let (res, shrunk) = process
+        .shared
+        .program_break
+        .lock()
+        .set_with_shrink(abi, requested, memory);
+    if let Some((start, end)) = shrunk {
+        remove_vma_meta(process, start, end);
+    }
+    res
 }

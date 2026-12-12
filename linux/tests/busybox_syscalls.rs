@@ -51,6 +51,7 @@ const EFAULT: u64 = 14;
 
 const AT_FDCWD: u64 = (-100i64) as u64;
 const O_RDONLY: u64 = 0;
+const O_WRONLY: u64 = 1;
 const O_RDWR: u64 = 2;
 const O_CREAT: u64 = 0x40;
 
@@ -62,6 +63,9 @@ const LOCK_UN: u64 = 8;
 const F_GETLK: u64 = 5;
 const F_SETLK: u64 = 6;
 const F_SETLKW: u64 = 7;
+const F_OFD_GETLK: u64 = 36;
+const F_OFD_SETLK: u64 = 37;
+const F_OFD_SETLKW: u64 = 38;
 const F_RDLCK: i16 = 0;
 const F_WRLCK: i16 = 1;
 const F_UNLCK: i16 = 2;
@@ -97,6 +101,8 @@ const PR_SET_NAME: u64 = 15;
 const PR_GET_NAME: u64 = 16;
 const PR_CAPBSET_READ: u64 = 23;
 const PR_CAPBSET_DROP: u64 = 24;
+const PR_SET_TIMERSLACK: u64 = 29;
+const PR_GET_TIMERSLACK: u64 = 30;
 const PR_SET_CHILD_SUBREAPER: u64 = 36;
 const PR_GET_CHILD_SUBREAPER: u64 = 37;
 const PR_CAP_AMBIENT: u64 = 47;
@@ -104,6 +110,8 @@ const PR_CAP_AMBIENT_IS_SET: u64 = 1;
 const PR_CAP_AMBIENT_RAISE: u64 = 2;
 const PR_CAP_AMBIENT_LOWER: u64 = 3;
 const PR_CAP_AMBIENT_CLEAR_ALL: u64 = 4;
+const PR_SET_VMA: u64 = 0x5356_4d41;
+const PR_SET_VMA_ANON_NAME: u64 = 0;
 
 const SYSLOG_ACTION_READ: u64 = 2;
 const SYSLOG_ACTION_READ_ALL: u64 = 3;
@@ -272,8 +280,15 @@ impl VirtualMemory for Mem {
     fn remap(&mut self, _: u64, _: u64, _: u64, _: u64) -> Result<(), MapError> {
         Err(MapError::OutOfMemory)
     }
-    fn region(&self, _: u64, _: u64) -> Option<Region> {
-        None
+    fn region(&self, start: u64, end: u64) -> Option<Region> {
+        let mem_end = self.base + 65_536;
+        let ov_start = start.max(self.base);
+        let ov_end = end.min(mem_end);
+        (ov_start < ov_end).then_some(Region {
+            start: ov_start,
+            end: ov_end,
+            access: PageFlags::READ | PageFlags::WRITE,
+        })
     }
     fn free_range(&self, _: u64, _: u64) -> Option<u64> {
         None
@@ -3495,5 +3510,557 @@ fn icmp_and_icmpv6_dgram_and_raw_sockets_with_ttl_cmsg() {
             IPV6_HOPLIMIT
         );
         assert_eq!(i32::from_le_bytes(cmsg6[16..20].try_into().unwrap()), 64);
+    }
+}
+
+#[test]
+fn fcntl_ofd_locks_share_across_dup_fork_and_reject_nonzero_l_pid() {
+    for abi in ABIS {
+        let mut host = TestHost::default();
+        host.add_file("/ofd", b"0123456789abcdef");
+        let pids = PidNamespace::new();
+        let mut mem = Mem::new();
+        let mut thread = TestThread::default();
+        let mut p1 = new_proc(abi, 10, Some(pids.clone()), Credentials::root());
+        let mut p2 = new_proc(abi, 20, Some(pids), Credentials::root());
+
+        let fd1a = open_file(
+            &mut p1,
+            abi,
+            "/ofd",
+            O_RDWR,
+            &mut mem,
+            &mut thread,
+            &mut host,
+        );
+        // Dup shares the same OpenFileId.
+        let fd1a_dup = call_ret(
+            &mut p1,
+            abi,
+            Operation::Dup,
+            [fd1a, 0, 0, 0, 0, 0],
+            &mut mem,
+            &mut thread,
+            &mut host,
+        );
+        assert!(fd1a_dup < 100);
+        // Distinct open() produces a distinct OpenFileId in the same process.
+        let fd1b = open_file(
+            &mut p1,
+            abi,
+            "/ofd",
+            O_RDWR,
+            &mut mem,
+            &mut thread,
+            &mut host,
+        );
+        let fd1_ro = open_file(
+            &mut p1,
+            abi,
+            "/ofd",
+            O_RDONLY,
+            &mut mem,
+            &mut thread,
+            &mut host,
+        );
+        let fd1_wo = open_file(
+            &mut p1,
+            abi,
+            "/ofd",
+            O_WRONLY,
+            &mut mem,
+            &mut thread,
+            &mut host,
+        );
+        let fd2 = open_file(
+            &mut p2,
+            abi,
+            "/ofd",
+            O_RDWR,
+            &mut mem,
+            &mut thread,
+            &mut host,
+        );
+
+        let flk = mem.base + 0x500;
+        // Per fcntl(2), F_OFD_* rejects non-zero l_pid with EINVAL.
+        for cmd in [F_OFD_GETLK, F_OFD_SETLK, F_OFD_SETLKW] {
+            write_flock_struct(&mut mem, flk, F_WRLCK, 0, 0, 8);
+            mem.write(flk + 24, &123i32.to_le_bytes()).unwrap();
+            assert_eq!(
+                call_ret(
+                    &mut p1,
+                    abi,
+                    Operation::Fcntl,
+                    [fd1a, cmd, flk, 0, 0, 0],
+                    &mut mem,
+                    &mut thread,
+                    &mut host,
+                ),
+                err(EINVAL)
+            );
+        }
+
+        // Access mode checks: WRLCK on O_RDONLY -> EBADF, RDLCK on O_WRONLY -> EBADF.
+        write_flock_struct(&mut mem, flk, F_WRLCK, 0, 0, 8);
+        assert_eq!(
+            call_ret(
+                &mut p1,
+                abi,
+                Operation::Fcntl,
+                [fd1_ro, F_OFD_SETLK, flk, 0, 0, 0],
+                &mut mem,
+                &mut thread,
+                &mut host,
+            ),
+            err(EBADF)
+        );
+        write_flock_struct(&mut mem, flk, F_RDLCK, 0, 0, 8);
+        assert_eq!(
+            call_ret(
+                &mut p1,
+                abi,
+                Operation::Fcntl,
+                [fd1_wo, F_OFD_SETLK, flk, 0, 0, 0],
+                &mut mem,
+                &mut thread,
+                &mut host,
+            ),
+            err(EBADF)
+        );
+
+        // Acquire write OFD lock on fd1a [0, 10).
+        write_flock_struct(&mut mem, flk, F_WRLCK, 0, 0, 10);
+        assert_eq!(
+            call_ret(
+                &mut p1,
+                abi,
+                Operation::Fcntl,
+                [fd1a, F_OFD_SETLK, flk, 0, 0, 0],
+                &mut mem,
+                &mut thread,
+                &mut host,
+            ),
+            0
+        );
+
+        // Dup fd1a_dup shares the same OFD, so F_OFD_GETLK sees F_UNLCK.
+        write_flock_struct(&mut mem, flk, F_WRLCK, 0, 0, 10);
+        assert_eq!(
+            call_ret(
+                &mut p1,
+                abi,
+                Operation::Fcntl,
+                [fd1a_dup, F_OFD_GETLK, flk, 0, 0, 0],
+                &mut mem,
+                &mut thread,
+                &mut host,
+            ),
+            0
+        );
+        assert_eq!(
+            i16::from_le_bytes(mem.read_bytes(flk, 2).try_into().unwrap()),
+            F_UNLCK
+        );
+
+        // Separate open fd1b in the SAME process conflicts and F_OFD_GETLK reports l_pid = -1.
+        write_flock_struct(&mut mem, flk, F_RDLCK, 0, 2, 4);
+        assert_eq!(
+            call_ret(
+                &mut p1,
+                abi,
+                Operation::Fcntl,
+                [fd1b, F_OFD_GETLK, flk, 0, 0, 0],
+                &mut mem,
+                &mut thread,
+                &mut host,
+            ),
+            0
+        );
+        let out = mem.read_bytes(flk, 32);
+        assert_eq!(i16::from_le_bytes(out[0..2].try_into().unwrap()), F_WRLCK);
+        assert_eq!(i32::from_le_bytes(out[24..28].try_into().unwrap()), -1);
+        write_flock_struct(&mut mem, flk, F_RDLCK, 0, 2, 4);
+        assert_eq!(
+            call_ret(
+                &mut p1,
+                abi,
+                Operation::Fcntl,
+                [fd1b, F_OFD_SETLK, flk, 0, 0, 0],
+                &mut mem,
+                &mut thread,
+                &mut host,
+            ),
+            err(EAGAIN)
+        );
+
+        // Classic POSIX lock in p2 conflicts with p1's OFD lock (reporting l_pid = -1).
+        write_flock_struct(&mut mem, flk, F_RDLCK, 0, 0, 4);
+        assert_eq!(
+            call_ret(
+                &mut p2,
+                abi,
+                Operation::Fcntl,
+                [fd2, F_GETLK, flk, 0, 0, 0],
+                &mut mem,
+                &mut thread,
+                &mut host,
+            ),
+            0
+        );
+        let out = mem.read_bytes(flk, 32);
+        assert_eq!(i16::from_le_bytes(out[0..2].try_into().unwrap()), F_WRLCK);
+        assert_eq!(i32::from_le_bytes(out[24..28].try_into().unwrap()), -1);
+
+        // Classic POSIX lock in p1 itself on fd1b ALSO conflicts with fd1a's OFD lock.
+        write_flock_struct(&mut mem, flk, F_WRLCK, 0, 0, 4);
+        assert_eq!(
+            call_ret(
+                &mut p1,
+                abi,
+                Operation::Fcntl,
+                [fd1b, F_SETLK, flk, 0, 0, 0],
+                &mut mem,
+                &mut thread,
+                &mut host,
+            ),
+            err(EAGAIN)
+        );
+
+        // Closing fd1a leaves fd1a_dup holding the OFD lock; closing fd1b (different OFD)
+        // also does NOT release fd1a_dup's OFD lock.
+        assert_eq!(
+            call_ret(
+                &mut p1,
+                abi,
+                Operation::Close,
+                [fd1a, 0, 0, 0, 0, 0],
+                &mut mem,
+                &mut thread,
+                &mut host,
+            ),
+            0
+        );
+        assert_eq!(
+            call_ret(
+                &mut p1,
+                abi,
+                Operation::Close,
+                [fd1b, 0, 0, 0, 0, 0],
+                &mut mem,
+                &mut thread,
+                &mut host,
+            ),
+            0
+        );
+        write_flock_struct(&mut mem, flk, F_WRLCK, 0, 0, 4);
+        assert_eq!(
+            call_ret(
+                &mut p2,
+                abi,
+                Operation::Fcntl,
+                [fd2, F_OFD_SETLK, flk, 0, 0, 0],
+                &mut mem,
+                &mut thread,
+                &mut host,
+            ),
+            err(EAGAIN)
+        );
+
+        // Closing the last reference fd1a_dup releases the OFD lock, unblocking F_OFD_SETLKW.
+        assert_eq!(
+            call_ret(
+                &mut p1,
+                abi,
+                Operation::Close,
+                [fd1a_dup, 0, 0, 0, 0, 0],
+                &mut mem,
+                &mut thread,
+                &mut host,
+            ),
+            0
+        );
+        write_flock_struct(&mut mem, flk, F_WRLCK, 0, 0, 4);
+        assert_eq!(
+            call_ret(
+                &mut p2,
+                abi,
+                Operation::Fcntl,
+                [fd2, F_OFD_SETLKW, flk, 0, 0, 0],
+                &mut mem,
+                &mut thread,
+                &mut host,
+            ),
+            0
+        );
+        // p1 now sees p2's OFD lock via F_OFD_GETLK (l_pid = -1).
+        write_flock_struct(&mut mem, flk, F_RDLCK, 0, 0, 4);
+        assert_eq!(
+            call_ret(
+                &mut p1,
+                abi,
+                Operation::Fcntl,
+                [fd1_ro, F_OFD_GETLK, flk, 0, 0, 0],
+                &mut mem,
+                &mut thread,
+                &mut host,
+            ),
+            0
+        );
+        assert_eq!(
+            i32::from_le_bytes(mem.read_bytes(flk + 24, 4).try_into().unwrap()),
+            -1
+        );
+    }
+}
+
+#[test]
+fn prctl_vma_anon_name_timerslack_and_capbset_monotonic() {
+    for abi in ABIS {
+        let mut host = TestHost::default();
+        let pids = PidNamespace::new();
+        let mut mem = Mem::new();
+        let mut thread = TestThread::default();
+        let mut proc = new_proc(abi, 1, Some(pids.clone()), Credentials::root());
+
+        // PR_GET_TIMERSLACK defaults to 50_000 ns; PR_SET_TIMERSLACK(0) restores default.
+        assert_eq!(
+            call_ret(
+                &mut proc,
+                abi,
+                Operation::Prctl,
+                [PR_GET_TIMERSLACK, 0, 0, 0, 0, 0],
+                &mut mem,
+                &mut thread,
+                &mut host,
+            ),
+            50_000
+        );
+        assert_eq!(
+            call_ret(
+                &mut proc,
+                abi,
+                Operation::Prctl,
+                [PR_SET_TIMERSLACK, 123_456, 0, 0, 0, 0],
+                &mut mem,
+                &mut thread,
+                &mut host,
+            ),
+            0
+        );
+        assert_eq!(
+            call_ret(
+                &mut proc,
+                abi,
+                Operation::Prctl,
+                [PR_GET_TIMERSLACK, 0, 0, 0, 0, 0],
+                &mut mem,
+                &mut thread,
+                &mut host,
+            ),
+            123_456
+        );
+        assert_eq!(
+            call_ret(
+                &mut proc,
+                abi,
+                Operation::Prctl,
+                [PR_SET_TIMERSLACK, 0, 0, 0, 0, 0],
+                &mut mem,
+                &mut thread,
+                &mut host,
+            ),
+            0
+        );
+        assert_eq!(
+            call_ret(
+                &mut proc,
+                abi,
+                Operation::Prctl,
+                [PR_GET_TIMERSLACK, 0, 0, 0, 0, 0],
+                &mut mem,
+                &mut thread,
+                &mut host,
+            ),
+            50_000
+        );
+
+        // PR_SET_VMA / PR_SET_VMA_ANON_NAME validation and metadata tracking.
+        let vma_base = mem.base;
+        let name_ptr = mem.base + 0x100;
+        mem.write_cstr(name_ptr, "partition_alloc");
+
+        // Bad subcommand -> EINVAL.
+        assert_eq!(
+            call_ret(
+                &mut proc,
+                abi,
+                Operation::Prctl,
+                [PR_SET_VMA, 1, vma_base, 4096, name_ptr, 0],
+                &mut mem,
+                &mut thread,
+                &mut host,
+            ),
+            err(EINVAL)
+        );
+        // Unaligned address -> EINVAL.
+        assert_eq!(
+            call_ret(
+                &mut proc,
+                abi,
+                Operation::Prctl,
+                [
+                    PR_SET_VMA,
+                    PR_SET_VMA_ANON_NAME,
+                    vma_base + 1,
+                    4096,
+                    name_ptr,
+                    0
+                ],
+                &mut mem,
+                &mut thread,
+                &mut host,
+            ),
+            err(EINVAL)
+        );
+        // Disallowed characters ('[', ']', '$', '`', '\\') -> EINVAL.
+        for bad in ["bad[name", "bad]name", "bad$name", "bad`name", "bad\\name"] {
+            mem.write_cstr(name_ptr, bad);
+            assert_eq!(
+                call_ret(
+                    &mut proc,
+                    abi,
+                    Operation::Prctl,
+                    [
+                        PR_SET_VMA,
+                        PR_SET_VMA_ANON_NAME,
+                        vma_base,
+                        4096,
+                        name_ptr,
+                        0
+                    ],
+                    &mut mem,
+                    &mut thread,
+                    &mut host,
+                ),
+                err(EINVAL)
+            );
+        }
+        // >= 80 bytes without NUL -> EINVAL.
+        let too_long = "a".repeat(80);
+        mem.write_cstr(name_ptr, &too_long);
+        assert_eq!(
+            call_ret(
+                &mut proc,
+                abi,
+                Operation::Prctl,
+                [
+                    PR_SET_VMA,
+                    PR_SET_VMA_ANON_NAME,
+                    vma_base,
+                    4096,
+                    name_ptr,
+                    0
+                ],
+                &mut mem,
+                &mut thread,
+                &mut host,
+            ),
+            err(EINVAL)
+        );
+        // Bad user pointer -> EFAULT.
+        assert_eq!(
+            call_ret(
+                &mut proc,
+                abi,
+                Operation::Prctl,
+                [PR_SET_VMA, PR_SET_VMA_ANON_NAME, vma_base, 4096, 0x1000, 0],
+                &mut mem,
+                &mut thread,
+                &mut host,
+            ),
+            err(EFAULT)
+        );
+        // Valid 79-char name succeeds and updates VmaMeta; hole reports ENOMEM.
+        let ok_79 = "x".repeat(79);
+        mem.write_cstr(name_ptr, &ok_79);
+        assert_eq!(
+            call_ret(
+                &mut proc,
+                abi,
+                Operation::Prctl,
+                [
+                    PR_SET_VMA,
+                    PR_SET_VMA_ANON_NAME,
+                    vma_base,
+                    4096,
+                    name_ptr,
+                    0
+                ],
+                &mut mem,
+                &mut thread,
+                &mut host,
+            ),
+            0
+        );
+        assert_eq!(
+            proc.vma_meta_snapshot()[0].anon_name.as_deref(),
+            Some(ok_79.as_str())
+        );
+        // NULL clears the VMA name.
+        assert_eq!(
+            call_ret(
+                &mut proc,
+                abi,
+                Operation::Prctl,
+                [PR_SET_VMA, PR_SET_VMA_ANON_NAME, vma_base, 4096, 0, 0],
+                &mut mem,
+                &mut thread,
+                &mut host,
+            ),
+            0
+        );
+        assert!(proc.vma_meta_snapshot().is_empty());
+
+        // PR_CAPBSET_DROP requires CAP_SETPCAP and cannot widen.
+        let mut no_setpcap = Credentials::root();
+        no_setpcap.capabilities.effective &= !(1u64 << CAP_SETPCAP);
+        let mut unpriv = new_proc(abi, 2, Some(pids), no_setpcap);
+        assert_eq!(
+            call_ret(
+                &mut unpriv,
+                abi,
+                Operation::Prctl,
+                [PR_CAPBSET_DROP, u64::from(CAP_SYS_ADMIN), 0, 0, 0, 0],
+                &mut mem,
+                &mut thread,
+                &mut host,
+            ),
+            err(EPERM)
+        );
+        assert_eq!(
+            call_ret(
+                &mut unpriv,
+                abi,
+                Operation::Prctl,
+                [PR_CAPBSET_READ, u64::from(CAP_SYS_ADMIN), 0, 0, 0, 0],
+                &mut mem,
+                &mut thread,
+                &mut host,
+            ),
+            1
+        );
+        assert_eq!(
+            call_ret(
+                &mut unpriv,
+                abi,
+                Operation::Prctl,
+                [PR_CAPBSET_READ, 999, 0, 0, 0, 0],
+                &mut mem,
+                &mut thread,
+                &mut host,
+            ),
+            err(EINVAL)
+        );
     }
 }

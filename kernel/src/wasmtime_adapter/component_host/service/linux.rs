@@ -1320,6 +1320,17 @@ impl<Space: UserSpace> VirtualMemory for LinuxMemory<'_, Space> {
         };
         self.attach_object_range(address, &object, object_offset, attach_len)
     }
+
+    fn set_guard_pages(
+        &mut self,
+        address: u64,
+        length: u64,
+        guarded: bool,
+    ) -> Result<(), MapError> {
+        self.space
+            .set_guard(page_range(address, length), guarded)
+            .map_err(map_error)
+    }
 }
 
 impl<Space: UserSpace> LinuxMemory<'_, Space> {
@@ -1496,9 +1507,11 @@ where
     exe_path: String,
     argv: Vec<String>,
     env: Vec<String>,
+    auxv: Vec<u8>,
     cwd_handle: Arc<spin::Mutex<String>>,
     descriptors_handle: Arc<spin::Mutex<Descriptors<LinuxResources<Net, VsockImpl>>>>,
     credentials_handle: Arc<spin::Mutex<syscall::Credentials>>,
+    maps_source: syscall::ProcMapsSource<LinuxResources<Net, VsockImpl>>,
     proc_signals: Arc<ProcessSignals>,
     /// Process-wide terminal state (`termios`, window size, stream TTY flags).
     /// Never held across `.await`.
@@ -1744,6 +1757,7 @@ where
     Net: ComponentHostNetwork,
     StorageImpl: crate::Storage,
     VsockImpl: crate::ComponentVsockService,
+    Space: UserSpace,
 {
     fn new(
         shared: Arc<LinuxShared<CpuImpl, Net, StorageImpl, VsockImpl, Space>>,
@@ -1791,7 +1805,14 @@ where
         let creds = self.shared.credentials_handle.lock().clone();
         let pgid = self.shared.proc_signals.pgid();
         let fds = snapshot_process_fds(&self.shared.descriptors_handle.lock());
-        let maps = self.shared.maps.lock().clone();
+        let initial_maps = self.shared.maps.lock().clone();
+        let maps_snapshot = self.shared.maps_source.snapshot();
+        let maps = build_live_proc_maps(
+            &*self.shared.space,
+            self.shared.user,
+            &initial_maps,
+            &maps_snapshot,
+        );
         let ticks_ns = self
             .shared
             .cpu
@@ -6424,6 +6445,17 @@ where
         } else {
             Arc::new(spin::Mutex::new(self.shared.shared_mem.lock().clone()))
         };
+        let mut child_maps = self.shared.maps.lock().clone();
+        if !spawned.share_vm && !spawned.dontfork_ranges.is_empty() {
+            let mut shared_mem_guard = child_shared_mem.lock();
+            for &(start, end) in &spawned.dontfork_ranges {
+                if start < end {
+                    let _ = child_space.unmap(page_range(start, end - start));
+                    shared_mem_guard.remove_vma_range(start, end);
+                    remove_proc_map_range(&mut child_maps, start, end);
+                }
+            }
+        }
         let child_swap_registration = if spawned.share_vm {
             self.shared.swap_registration.clone()
         } else {
@@ -6456,9 +6488,11 @@ where
             exe_path: self.shared.exe_path.clone(),
             argv: self.shared.argv.clone(),
             env: self.shared.env.clone(),
+            auxv: self.shared.auxv.clone(),
             cwd_handle: spawned.child.cwd_handle(),
             descriptors_handle: spawned.child.descriptors_handle(),
             credentials_handle: spawned.child.credentials_handle(),
+            maps_source: spawned.child.maps_source(),
             proc_signals: spawned.child.process_signals(),
             tty: spin::Mutex::new(self.shared.tty.lock().clone()),
             serial_peek: spin::Mutex::new(Vec::new()),
@@ -6473,7 +6507,7 @@ where
             stack_base: self.shared.stack_base,
             image_end: self.shared.image_end,
             sigreturn_trampoline: self.shared.sigreturn_trampoline,
-            maps: spin::Mutex::new(self.shared.maps.lock().clone()),
+            maps: spin::Mutex::new(child_maps),
             space: child_space,
             swap_registration: child_swap_registration,
             shared_mem: child_shared_mem,
@@ -7672,6 +7706,7 @@ struct MappedLinuxImage<Native: NativeExecution> {
     sigreturn_trampoline: u64,
     program_break: u64,
     maps: Vec<crate::ProcMapEntry>,
+    auxv: Vec<u8>,
 }
 
 fn populate_proc_maps(record: &mut crate::ProcProcessRecord, maps: Vec<crate::ProcMapEntry>) {
@@ -7680,6 +7715,152 @@ fn populate_proc_maps(record: &mut crate::ProcProcessRecord, maps: Vec<crate::Pr
     });
     record.vm_size_bytes = total_bytes;
     record.maps = maps;
+}
+
+fn remove_proc_map_range(maps: &mut Vec<crate::ProcMapEntry>, start: u64, end: u64) {
+    let mut next = Vec::with_capacity(maps.len() + 1);
+    for m in maps.drain(..) {
+        if m.end <= start || m.start >= end {
+            next.push(m);
+            continue;
+        }
+        if m.start < start {
+            next.push(crate::ProcMapEntry {
+                start: m.start,
+                end: start,
+                readable: m.readable,
+                writable: m.writable,
+                executable: m.executable,
+                shared: m.shared,
+                offset: m.offset,
+                pathname: m.pathname.clone(),
+            });
+        }
+        if m.end > end {
+            let delta = end - m.start;
+            next.push(crate::ProcMapEntry {
+                start: end,
+                end: m.end,
+                readable: m.readable,
+                writable: m.writable,
+                executable: m.executable,
+                shared: m.shared,
+                offset: m.offset.saturating_add(delta),
+                pathname: m.pathname,
+            });
+        }
+    }
+    *maps = next;
+}
+
+fn build_live_proc_maps<Space: UserSpace>(
+    space: &Space,
+    user: VirtRange,
+    initial_maps: &[crate::ProcMapEntry],
+    snapshot: &syscall::ProcMapsSnapshot,
+) -> Vec<crate::ProcMapEntry> {
+    let page_size = PhysFrame::SIZE as u64;
+    let brk_start = snapshot.brk_start;
+    let brk_end = snapshot.brk_current.next_multiple_of(page_size);
+    let mut out: Vec<crate::ProcMapEntry> = Vec::new();
+    let mut cursor = user.start.raw() as u64;
+    let user_end = user.end().raw() as u64;
+    let mut boundaries: Vec<u64> = Vec::new();
+
+    while cursor < user_end {
+        let range = page_range(cursor, user_end - cursor);
+        let Some(mapping) = space.mapping(range) else {
+            break;
+        };
+        let r_start = mapping.range.start.raw() as u64;
+        let r_end = mapping.range.end().raw() as u64;
+        if r_end <= cursor {
+            break;
+        }
+        cursor = r_end;
+
+        let readable = mapping.flags.contains(PageFlags::READ);
+        let writable = mapping.flags.contains(PageFlags::WRITE);
+        let executable = mapping.flags.contains(PageFlags::EXECUTE);
+
+        boundaries.clear();
+        boundaries.push(r_start);
+        boundaries.push(r_end);
+        for m in initial_maps {
+            if m.start < r_end && m.end > r_start {
+                boundaries.push(m.start.max(r_start));
+                boundaries.push(m.end.min(r_end));
+            }
+        }
+        for m in &snapshot.shared {
+            if m.start < r_end && m.end > r_start {
+                boundaries.push(m.start.max(r_start));
+                boundaries.push(m.end.min(r_end));
+            }
+        }
+        for m in &snapshot.meta {
+            if m.start < r_end && m.end > r_start {
+                boundaries.push(m.start.max(r_start));
+                boundaries.push(m.end.min(r_end));
+            }
+        }
+        if brk_start < brk_end && brk_start < r_end && brk_end > r_start {
+            boundaries.push(brk_start.max(r_start));
+            boundaries.push(brk_end.min(r_end));
+        }
+        boundaries.sort_unstable();
+        boundaries.dedup();
+
+        for win in boundaries.windows(2) {
+            let s = win[0];
+            let e = win[1];
+            if s >= e {
+                continue;
+            }
+            let shared_entry = snapshot.shared.iter().find(|m| s >= m.start && e <= m.end);
+            let meta_entry = snapshot.meta.iter().find(|m| s >= m.start && e <= m.end);
+            let init_entry = initial_maps.iter().find(|m| s >= m.start && e <= m.end);
+
+            let shared = shared_entry.is_some_and(|m| m.is_shared);
+            let offset = shared_entry.map_or(0, |m| m.offset.saturating_add(s - m.start));
+            let pathname = if let Some(name) = meta_entry.and_then(|m| m.anon_name.as_deref()) {
+                alloc::format!("[anon:{name}]")
+            } else if shared_entry.is_some() {
+                String::new()
+            } else if let Some(init) = init_entry {
+                init.pathname.clone()
+            } else if brk_start < brk_end && s >= brk_start && e <= brk_end {
+                String::from("[heap]")
+            } else {
+                String::new()
+            };
+
+            if let Some(prev) = out.last_mut()
+                && prev.end == s
+                && prev.readable == readable
+                && prev.writable == writable
+                && prev.executable == executable
+                && prev.shared == shared
+                && prev.pathname == pathname
+                && ((prev.offset == 0 && offset == 0)
+                    || prev.offset.saturating_add(prev.end - prev.start) == offset)
+            {
+                prev.end = e;
+                continue;
+            }
+            out.push(crate::ProcMapEntry {
+                start: s,
+                end: e,
+                readable,
+                writable,
+                executable,
+                shared,
+                offset,
+                pathname,
+            });
+        }
+    }
+    out
 }
 
 fn map_elf_segments<Space: UserSpace>(
@@ -7860,6 +8041,7 @@ fn map_linux_image<Native: NativeExecution>(
         sigreturn_trampoline,
         program_break: placement.program_break,
         maps,
+        auxv: stack.auxv,
     })
 }
 
@@ -7899,10 +8081,24 @@ where
             rec.sid = pid.get();
             rec.argv = shared.argv.clone();
             rec.env = shared.env.clone();
+            rec.auxv = shared.auxv.clone();
             rec.cwd = shared.cwd_handle.lock().clone();
             rec.credentials = shared.credentials_handle.lock().clone();
             rec.fds = snapshot_process_fds(&shared.descriptors_handle.lock());
-            populate_proc_maps(&mut rec, shared.maps.lock().clone());
+            if let Some(existing) = shared.container.proc_registry().process(pid.get()) {
+                rec.oom_score_adj = existing.oom_score_adj;
+                rec.oom_score_adj_min = existing.oom_score_adj_min;
+            } else if shared.ppid != 0
+                && let Some(parent) = shared.container.proc_registry().process(shared.ppid)
+            {
+                rec.oom_score_adj = parent.oom_score_adj;
+                rec.oom_score_adj_min = parent.oom_score_adj_min;
+            }
+            let initial_maps = shared.maps.lock().clone();
+            let maps_snapshot = shared.maps_source.snapshot();
+            let live_maps =
+                build_live_proc_maps(&*shared.space, shared.user, &initial_maps, &maps_snapshot);
+            populate_proc_maps(&mut rec, live_maps);
             rec.vm_rss_bytes = shared.space.resident_bytes();
             rec.vm_swap_bytes = shared.space.swapped_bytes();
             rec.swap_space_id = shared.swap_registration.space_id();
@@ -8036,9 +8232,11 @@ where
                         exe_path,
                         argv,
                         env,
+                        auxv: mapped.auxv,
                         cwd_handle: exec_proc.cwd_handle(),
                         descriptors_handle: exec_proc.descriptors_handle(),
                         credentials_handle: exec_proc.credentials_handle(),
+                        maps_source: exec_proc.maps_source(),
                         proc_signals: exec_proc.process_signals(),
                         tty: spin::Mutex::new(shared.tty.lock().clone()),
                         serial_peek: spin::Mutex::new(core::mem::take(
@@ -8523,9 +8721,11 @@ where
         exe_path,
         argv,
         env: environment,
+        auxv: mapped.auxv,
         cwd_handle: process.cwd_handle(),
         descriptors_handle: process.descriptors_handle(),
         credentials_handle: process.credentials_handle(),
+        maps_source: process.maps_source(),
         proc_signals: process.process_signals(),
         tty: spin::Mutex::new(tty),
         serial_peek: spin::Mutex::new(Vec::new()),
@@ -9828,6 +10028,17 @@ mod tests {
             assert_eq!(&execfn_bytes, b"/bin/pie");
             // program_break sits below interpreter so brk growth succeeds.
             assert!(mapped.program_break < at_base);
+            // `mapped.auxv` matches the binary auxiliary vector placed on the initial stack.
+            assert_eq!(mapped.auxv.len(), 15 * 16);
+            for (idx, chunk) in mapped.auxv.chunks_exact(16).enumerate() {
+                let tag = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
+                let val = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
+                if idx + 1 == 15 {
+                    assert_eq!((tag, val), (0, 0));
+                } else {
+                    assert_eq!(auxv.get(&tag), Some(&val));
+                }
+            }
 
             // 2. `..` traversal in PT_INTERP stays confined to container root.
             poll_ready(LinuxExecutable::load_in_container(
@@ -10693,5 +10904,213 @@ mod tests {
         assert_eq!(after_discard.zero.pages, 0);
         assert_eq!(after_discard.store.pages, 0);
         assert_eq!(after_discard.disk.map_or(0, |d| d.stored_bytes), 0);
+    }
+
+    #[test]
+    fn native_space_guard_pages_and_live_proc_maps_with_anon_names() {
+        ensure_pool();
+        let page = PhysFrame::SIZE as u64;
+        let start = PhysFrame::SIZE;
+        let end = 1usize << 32;
+        let space = Arc::new(NativeSpace::new(DummyTables, start as u64, end as u64));
+        let user = VirtRange::new(VirtAddr::new(start), end - start);
+
+        let proc_id = core::num::NonZeroU32::new(10).unwrap();
+        let mut proc =
+            syscall::Process::<syscall::NoBacking>::new(syscall::Abi::X86_64, proc_id, 0x40_0000);
+        let mapped_range = space
+            .map_anywhere(
+                VirtAddr::new(0x20_0000),
+                (3 * page) as usize,
+                PageFlags::READ | PageFlags::WRITE,
+            )
+            .unwrap();
+        let base = mapped_range.start.raw() as u64;
+        space
+            .write(VirtAddr::new(base as usize), b"guard-data")
+            .unwrap();
+        space
+            .write(VirtAddr::new((base + page) as usize), b"keep-data")
+            .unwrap();
+
+        // Install guard page on middle page (base + page), keeping page 0 and page 2 accessible.
+        space
+            .set_guard(
+                VirtRange::new(VirtAddr::new((base + page) as usize), page as usize),
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            space.resolve_fault(VirtAddr::new((base + page) as usize), PageFlags::READ),
+            Err(NativeError::NotMapped)
+        );
+        let mut probe = [0u8; 4];
+        assert_eq!(
+            space.read(VirtAddr::new((base + page) as usize), &mut probe),
+            Err(NativeError::NotMapped)
+        );
+        assert_eq!(
+            space.write(VirtAddr::new((base + page) as usize), b"x"),
+            Err(NativeError::NotMapped)
+        );
+        assert_eq!(
+            space.atomic_load_u32(VirtAddr::new((base + page) as usize)),
+            Err(NativeError::NotMapped)
+        );
+        // Protecting the enclosing range preserves guard status and region visibility.
+        space
+            .protect(
+                VirtRange::new(VirtAddr::new(base as usize), (3 * page) as usize),
+                PageFlags::READ | PageFlags::WRITE,
+            )
+            .unwrap();
+        assert_eq!(
+            space.resolve_fault(VirtAddr::new((base + page) as usize), PageFlags::WRITE),
+            Err(NativeError::NotMapped)
+        );
+        // clone_cow preserves guard markers on child.
+        let child_space = space.clone_cow().unwrap();
+        assert_eq!(
+            child_space.resolve_fault(VirtAddr::new((base + page) as usize), PageFlags::READ),
+            Err(NativeError::NotMapped)
+        );
+        // Removing the guard restores zero-filled on-demand pages.
+        space
+            .set_guard(
+                VirtRange::new(VirtAddr::new((base + page) as usize), page as usize),
+                false,
+            )
+            .unwrap();
+        space
+            .resolve_fault(VirtAddr::new((base + page) as usize), PageFlags::READ)
+            .unwrap();
+        space
+            .read(VirtAddr::new((base + page) as usize), &mut probe)
+            .unwrap();
+        assert_eq!(probe, [0u8; 4]);
+
+        // Name subrange [base, base + 2*page) via PR_SET_VMA_ANON_NAME and verify
+        // build_live_proc_maps surfaces `[anon:v8_heap]` for those pages.
+        let mut mem = LinuxMemory {
+            space: &*space,
+            user,
+            stack_growth: None,
+            shared_mem: None,
+            shared_files: None,
+            swap: None,
+        };
+        let name_addr = base;
+        poll_ready(mem.write(name_addr, b"v8_heap\0")).unwrap();
+        struct GuardTestThread;
+        impl syscall::Thread<syscall::NoBacking> for GuardTestThread {
+            fn thread_pointer(&self) -> u64 {
+                0
+            }
+            fn set_thread_pointer(&mut self, _: u64) -> Result<(), syscall::Denied> {
+                Err(syscall::Denied)
+            }
+            fn spawn_thread(
+                &mut self,
+                _: syscall::Process<syscall::NoBacking>,
+                _: syscall::SpawnedThread,
+            ) -> Result<(), syscall::SpawnError> {
+                unreachable!()
+            }
+        }
+        struct GuardTestHost;
+        impl syscall::Network<helios_unix::NoNetwork> for GuardTestHost {
+            fn to_ip(&self, a: core::convert::Infallible) -> syscall::IpAddr {
+                match a {}
+            }
+            fn encode_ip(&self, _: syscall::IpAddr) -> core::convert::Infallible {
+                unreachable!()
+            }
+        }
+        impl syscall::Stdio for GuardTestHost {
+            async fn write(
+                &mut self,
+                _: syscall::Stream,
+                bytes: &[u8],
+            ) -> Result<usize, syscall::WriteError> {
+                Ok(bytes.len())
+            }
+            async fn read_input(&mut self, _: usize) -> Result<Bytes, syscall::Denied> {
+                Err(syscall::Denied)
+            }
+        }
+        impl syscall::Clock for GuardTestHost {
+            fn now_nanos(&self) -> u64 {
+                0
+            }
+            async fn sleep_until(&self, _: u64) {}
+        }
+        impl syscall::System for GuardTestHost {
+            fn realtime_nanos(&self) -> u64 {
+                0
+            }
+            fn set_realtime_nanos(&mut self, _: u64) -> Result<(), syscall::Denied> {
+                Err(syscall::Denied)
+            }
+            fn cpu_nanos(&self) -> u64 {
+                0
+            }
+            fn fill_random(&mut self, _: &mut [u8]) {}
+            fn memory(&self) -> syscall::MemoryTotals {
+                syscall::MemoryTotals {
+                    total_bytes: 0,
+                    free_bytes: 0,
+                }
+            }
+            fn process_count(&self) -> u32 {
+                1
+            }
+            fn kernel_version(&self) -> &str {
+                "test"
+            }
+        }
+        impl syscall::Filesystem<syscall::NoBacking> for GuardTestHost {}
+        impl syscall::Tty for GuardTestHost {}
+        impl syscall::Drm<syscall::NoBacking> for GuardTestHost {}
+        let mut dummy_thread = GuardTestThread;
+        let mut dummy_host = GuardTestHost;
+        let prctl_num = {
+            let mut found = None;
+            for n in 0..=450 {
+                if syscall::Abi::X86_64.operation(n) == syscall::Operation::Prctl {
+                    found = Some(n);
+                    break;
+                }
+            }
+            found.unwrap()
+        };
+        let res = poll_ready(syscall::dispatch(
+            &mut proc,
+            syscall::Call {
+                number: prctl_num,
+                arguments: [0x5356_4d41, 0, base, 2 * page, name_addr, 0],
+            },
+            &mut mem,
+            &mut dummy_thread,
+            &mut dummy_host,
+        ));
+        assert!(matches!(
+            res,
+            core::ops::ControlFlow::Continue(syscall::SyscallOutcome::Return(0))
+        ));
+
+        let snapshot = proc.maps_source().snapshot();
+        let live = build_live_proc_maps(&*space, user, &[], &snapshot);
+        assert!(
+            live.iter().any(|m| m.start == base
+                && m.end == base + 2 * page
+                && m.pathname == "[anon:v8_heap]"),
+            "live maps: {live:?}"
+        );
+        assert!(
+            live.iter().any(|m| m.start == base + 2 * page
+                && m.end == base + 3 * page
+                && m.pathname.is_empty()),
+            "live maps: {live:?}"
+        );
     }
 }

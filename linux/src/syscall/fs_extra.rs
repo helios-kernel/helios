@@ -13,7 +13,7 @@ use helios_hal::fs::{NodeKind, WritePosition};
 use helios_sync::{TryRead, TryWrite};
 use helios_unix::{
     ByteRange, FDFLAG_APPEND, FDFLAG_NONBLOCK, FDFLAG_PATH, FileDescriptor, FileLockKey, FlockKind,
-    OpenFile, PosixLockKind, Signal,
+    OpenFile, PosixLockKind, RecordLockOwner, Signal,
 };
 
 use super::fs::{
@@ -45,10 +45,14 @@ const LOCK_EX: u32 = 2;
 const LOCK_NB: u32 = 4;
 const LOCK_UN: u32 = 8;
 
-// POSIX `fcntl(2)` advisory record lock commands & types.
+// POSIX and Linux OFD `fcntl(2)` advisory record lock commands & types
+// (`include/uapi/asm-generic/fcntl.h`, Linux v6.12).
 pub(super) const F_GETLK: u32 = 5;
 pub(super) const F_SETLK: u32 = 6;
 pub(super) const F_SETLKW: u32 = 7;
+pub(super) const F_OFD_GETLK: u32 = 36;
+pub(super) const F_OFD_SETLK: u32 = 37;
+pub(super) const F_OFD_SETLKW: u32 = 38;
 const F_RDLCK: i16 = 0;
 const F_WRLCK: i16 = 1;
 const F_UNLCK: i16 = 2;
@@ -309,7 +313,8 @@ async fn resolve_posix_range<R: Resources, F: Filesystem<R>>(
     }
 }
 
-/// `fcntl(fd, F_GETLK | F_SETLK | F_SETLKW, &flock)` (`fs/locks.c`).
+/// `fcntl(fd, F_GETLK | F_SETLK | F_SETLKW | F_OFD_GETLK | F_OFD_SETLK | F_OFD_SETLKW, &flock)`
+/// (`fs/locks.c`, Linux v6.12).
 pub(super) async fn fcntl_lock<R: Resources, M: UserMemory, F: Filesystem<R>>(
     process: &Process<R>,
     fd: i32,
@@ -328,6 +333,12 @@ pub(super) async fn fcntl_lock<R: Resources, M: UserMemory, F: Filesystem<R>>(
         Ok(fl) => fl,
         Err(err) => return SyscallOutcome::Return(errno(err)),
     };
+    let is_ofd = matches!(cmd, F_OFD_GETLK | F_OFD_SETLK | F_OFD_SETLKW);
+    // `fcntl(2)` / `fs/locks.c` (`fcntl_getlk` / `fcntl_setlk`): OFD lock
+    // callers must set `l_pid = 0`.
+    if is_ofd && fl.l_pid != 0 {
+        return SyscallOutcome::Return(errno(EINVAL));
+    }
     let Some(open) = entry_file::<R>(&entry) else {
         return SyscallOutcome::Return(errno(EBADF));
     };
@@ -340,16 +351,20 @@ pub(super) async fn fcntl_lock<R: Resources, M: UserMemory, F: Filesystem<R>>(
         return SyscallOutcome::Return(errno(EBADF));
     };
     let locks = process.shared.pids.file_locks();
-    let owner = process.shared.identity;
+    let owner = if is_ofd {
+        RecordLockOwner::Ofd(open.id())
+    } else {
+        RecordLockOwner::Process(process.shared.identity)
+    };
 
     match cmd {
-        F_GETLK => {
+        F_GETLK | F_OFD_GETLK => {
             let kind = match fl.l_type {
                 F_RDLCK => PosixLockKind::Read,
                 F_WRLCK => PosixLockKind::Write,
                 _ => return SyscallOutcome::Return(errno(EINVAL)),
             };
-            let out = match locks.test_posix_lock(key, owner, kind, range) {
+            let out = match locks.test_record_lock(key, owner, kind, range) {
                 Some(conflict) => LinuxFlock {
                     l_type: match conflict.kind {
                         PosixLockKind::Read => F_RDLCK,
@@ -362,7 +377,12 @@ pub(super) async fn fcntl_lock<R: Resources, M: UserMemory, F: Filesystem<R>>(
                     } else {
                         (conflict.range.end - conflict.range.start + 1) as i64
                     },
-                    l_pid: conflict.owner.id().get() as i32,
+                    // `fs/locks.c` `posix_lock_to_flock`: OFD conflicts report
+                    // `l_pid = -1`, POSIX locks report the owning PID.
+                    l_pid: match conflict.owner {
+                        RecordLockOwner::Process(pid) => pid.id().get() as i32,
+                        RecordLockOwner::Ofd(_) => -1,
+                    },
                 },
                 None => LinuxFlock {
                     l_type: F_UNLCK,
@@ -374,11 +394,11 @@ pub(super) async fn fcntl_lock<R: Resources, M: UserMemory, F: Filesystem<R>>(
                 Err(err) => SyscallOutcome::Return(errno(err)),
             }
         }
-        F_SETLK | F_SETLKW => {
-            let blocking = cmd == F_SETLKW;
+        F_SETLK | F_SETLKW | F_OFD_SETLK | F_OFD_SETLKW => {
+            let blocking = matches!(cmd, F_SETLKW | F_OFD_SETLKW);
             match fl.l_type {
                 F_UNLCK => {
-                    locks.unlock_posix_range(key, owner, range);
+                    locks.unlock_record_range(key, owner, range);
                     SyscallOutcome::Return(0)
                 }
                 F_RDLCK | F_WRLCK => {
@@ -393,9 +413,12 @@ pub(super) async fn fcntl_lock<R: Resources, M: UserMemory, F: Filesystem<R>>(
                         }
                         PosixLockKind::Write
                     };
+                    if is_ofd {
+                        open.attach_flock_table(&locks);
+                    }
                     loop {
                         let mut waiter = locks.waiter();
-                        if locks.try_set_posix_lock(key, owner, kind, range) {
+                        if locks.try_set_record_lock(key, owner, kind, range) {
                             return SyscallOutcome::Return(0);
                         }
                         if !blocking {

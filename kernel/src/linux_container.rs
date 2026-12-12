@@ -1480,7 +1480,18 @@ impl<S: Storage> ContainerFilesystem<S> {
                     }
                     let is_proc = matches!(resolved.fs(), MountedFs::Proc(_));
                     if is_proc && (request.write || request.truncate) {
-                        if ProcFs::writable_sysctl(resolved.fs_path()).is_none()
+                        if let MountedFs::Proc(proc_fs) = resolved.fs()
+                            && let Some(pid) = ProcFs::parse_oom_score_adj_path(resolved.fs_path())
+                        {
+                            if proc_fs.registry().process(pid).is_none() {
+                                return Err(FsError::NoEntry.into());
+                            }
+                            let mut want = permissions::MAY_WRITE;
+                            if request.read {
+                                want |= permissions::MAY_READ;
+                            }
+                            resolved.check_permission(creds, want).await?;
+                        } else if ProcFs::writable_sysctl(resolved.fs_path()).is_none()
                             || !creds.capabilities.has_effective(CAP_SYS_ADMIN)
                         {
                             return Err(FsOpError::PermissionDenied);
@@ -1601,11 +1612,24 @@ impl<S: Storage> ContainerFilesystem<S> {
         let resolved = self.resolve(container_path)?;
         resolved.require_write()?;
         let is_proc = matches!(resolved.fs(), MountedFs::Proc(_));
-        if is_proc
-            && (ProcFs::writable_sysctl(resolved.fs_path()).is_none()
-                || !creds.capabilities.has_effective(CAP_SYS_ADMIN))
-        {
-            return Err(FsOpError::PermissionDenied);
+        if is_proc {
+            if let MountedFs::Proc(proc_fs) = resolved.fs()
+                && let Some(pid) = ProcFs::parse_oom_score_adj_path(resolved.fs_path())
+            {
+                resolved
+                    .check_permission(creds, permissions::MAY_WRITE)
+                    .await?;
+                proc_fs.write_oom_score_adj(pid, bytes, creds)?;
+                return Ok(Landed {
+                    offset: 0,
+                    len: bytes.len(),
+                });
+            }
+            if ProcFs::writable_sysctl(resolved.fs_path()).is_none()
+                || !creds.capabilities.has_effective(CAP_SYS_ADMIN)
+            {
+                return Err(FsOpError::PermissionDenied);
+            }
         }
         let landed = write_with(
             resolved.fs(),
@@ -1638,7 +1662,11 @@ impl<S: Storage> ContainerFilesystem<S> {
         resolved.require_write()?;
         let is_proc = matches!(resolved.fs(), MountedFs::Proc(_));
         if is_proc {
-            if ProcFs::writable_sysctl(resolved.fs_path()).is_none()
+            if ProcFs::parse_oom_score_adj_path(resolved.fs_path()).is_some() {
+                resolved
+                    .check_permission(creds, permissions::MAY_WRITE)
+                    .await?;
+            } else if ProcFs::writable_sysctl(resolved.fs_path()).is_none()
                 || !creds.capabilities.has_effective(CAP_SYS_ADMIN)
             {
                 return Err(FsOpError::PermissionDenied);
@@ -1666,7 +1694,11 @@ impl<S: Storage> ContainerFilesystem<S> {
         resolved.require_write()?;
         let is_proc = matches!(resolved.fs(), MountedFs::Proc(_));
         if is_proc {
-            if ProcFs::writable_sysctl(resolved.fs_path()).is_none()
+            if ProcFs::parse_oom_score_adj_path(resolved.fs_path()).is_some() {
+                resolved
+                    .check_permission(creds, permissions::MAY_WRITE)
+                    .await?;
+            } else if ProcFs::writable_sysctl(resolved.fs_path()).is_none()
                 || !creds.capabilities.has_effective(CAP_SYS_ADMIN)
             {
                 return Err(FsOpError::PermissionDenied);
