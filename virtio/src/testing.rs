@@ -9,6 +9,7 @@
 //! the rings directly.
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::alloc::Layout;
@@ -704,10 +705,167 @@ impl AllocationLog {
 /// keeps a test from mistaking a small offset for a host pointer.
 pub(crate) const DEVICE_WINDOW_BASE: u64 = 1 << 32;
 
+#[derive(Clone, Copy)]
+struct SendMutPtr(*mut u8);
+
+// SAFETY: test-only DMA provenance table tracks allocations owned by tests for
+// the duration of simulated device DMA transfers.
+unsafe impl Send for SendMutPtr {}
+// SAFETY: synchronized via `DMA_PROVENANCE`'s mutex.
+unsafe impl Sync for SendMutPtr {}
+
+struct DmaProvenanceTable {
+    live: BTreeMap<usize, (SendMutPtr, usize)>,
+    transient: BTreeMap<usize, (SendMutPtr, usize, bool)>,
+}
+
+impl DmaProvenanceTable {
+    const fn new() -> Self {
+        Self {
+            live: BTreeMap::new(),
+            transient: BTreeMap::new(),
+        }
+    }
+}
+
+static DMA_PROVENANCE: Mutex<DmaProvenanceTable> = Mutex::new(DmaProvenanceTable::new());
+
+/// Registers a live heap-allocated DMA region so test device fakes can resolve
+/// its numeric `DeviceAddress` back to a pointer with full provenance under
+/// `-Zmiri-strict-provenance`.
+pub(crate) fn register_dma_allocation(ptr: *mut u8, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let start = ptr.addr();
+    let mut table = DMA_PROVENANCE.lock();
+    table.live.insert(start, (SendMutPtr(ptr), len));
+}
+
+/// Unregisters a heap-allocated DMA region on drop.
+pub(crate) fn unregister_dma_allocation(start: usize) {
+    let mut table = DMA_PROVENANCE.lock();
+    table.live.remove(&start);
+}
+
+/// Registers a transient caller-owned buffer submitted to a test virtqueue
+/// (when not already covered by a live DMA allocation).
+///
+/// `writable` records whether `ptr` carries write provenance (derived from
+/// `&mut [u8]`); a subsequent read-only registration of the same range (for
+/// example inside `DmaMemory::device_range(&[u8])`) preserves an existing
+/// writable entry rather than downgrading it to `SharedReadOnly`.
+pub(crate) fn register_transient_dma(ptr: *mut u8, len: usize, writable: bool) {
+    if len == 0 {
+        return;
+    }
+    let start = ptr.addr();
+    let end = start + len;
+    let mut table = DMA_PROVENANCE.lock();
+    if let Some((&base, &(_, region_len))) = table.live.range(..=start).next_back()
+        && end <= base + region_len
+    {
+        return;
+    }
+    if !writable
+        && let Some((&base, &(_, region_len, existing_writable))) =
+            table.transient.range(..=start).next_back()
+        && existing_writable
+        && end <= base + region_len
+    {
+        return;
+    }
+    // Evict any stale transient entries overlapping `start..end`.
+    let overlapping: Vec<usize> = table
+        .transient
+        .iter()
+        .filter_map(|(&base, &(_, region_len, _))| {
+            (start < base + region_len && base < end).then_some(base)
+        })
+        .collect();
+    for key in overlapping {
+        table.transient.remove(&key);
+    }
+    table
+        .transient
+        .insert(start, (SendMutPtr(ptr), len, writable));
+}
+
+/// Resolves a host-backed DMA address `addr..addr + len` back to a raw pointer
+/// preserving the backing allocation's provenance.
+pub(crate) fn dma_ptr_for(addr: u64, len: usize) -> *mut u8 {
+    let target = usize::try_from(addr).expect("DMA address fits in usize");
+    let end = target.checked_add(len).expect("DMA range overflowed");
+    let table = DMA_PROVENANCE.lock();
+    if let Some((&base, &(SendMutPtr(base_ptr), region_len))) =
+        table.live.range(..=target).next_back()
+        && end <= base + region_len
+    {
+        // SAFETY: `target - base <= region_len` stays inside the registered
+        // live allocation `base_ptr..base_ptr + region_len`.
+        return unsafe { base_ptr.add(target - base) };
+    }
+    if let Some((&base, &(SendMutPtr(base_ptr), region_len, _))) =
+        table.transient.range(..=target).next_back()
+        && end <= base + region_len
+    {
+        // SAFETY: `target - base <= region_len` stays inside the registered
+        // transient buffer `base_ptr..base_ptr + region_len`.
+        return unsafe { base_ptr.add(target - base) };
+    }
+    panic!("no registered test DMA provenance covers {addr:#x}..{end:#x}");
+}
+
+struct RawArenaStorage {
+    ptr: NonNull<u8>,
+    layout: Layout,
+    usable_len: usize,
+}
+
+// SAFETY: `RawArenaStorage` uniquely owns its heap allocation.
+unsafe impl Send for RawArenaStorage {}
+// SAFETY: bump allocations hand out disjoint byte ranges from `ptr`.
+unsafe impl Sync for RawArenaStorage {}
+
+impl RawArenaStorage {
+    fn alloc_page_aligned(usable_len: usize) -> Self {
+        let alloc_size = usable_len
+            .max(PAGE_ALIGNMENT)
+            .next_multiple_of(PAGE_ALIGNMENT);
+        let layout =
+            Layout::from_size_align(alloc_size, PAGE_ALIGNMENT).expect("test arena layout fits");
+        // SAFETY: `alloc_size >= PAGE_ALIGNMENT > 0`.
+        let ptr = unsafe { alloc::alloc::alloc_zeroed(layout) };
+        let ptr = NonNull::new(ptr).expect("test arena allocation failed");
+        register_dma_allocation(ptr.as_ptr(), layout.size());
+        Self {
+            ptr,
+            layout,
+            usable_len,
+        }
+    }
+
+    fn base_ptr(&self) -> *mut u8 {
+        self.ptr.as_ptr()
+    }
+
+    fn base_addr(&self) -> usize {
+        self.ptr.as_ptr().addr()
+    }
+}
+
+impl Drop for RawArenaStorage {
+    fn drop(&mut self) {
+        unregister_dma_allocation(self.ptr.as_ptr().addr());
+        // SAFETY: `self.ptr` was allocated in `alloc_page_aligned` with `self.layout`.
+        unsafe { alloc::alloc::dealloc(self.ptr.as_ptr(), self.layout) };
+    }
+}
+
 /// Where the storage behind a [`WindowDmaPool`] lives and how much of it
 /// has been handed out.
 struct WindowArena {
-    storage: Vec<u8>,
+    storage: RawArenaStorage,
     /// Bytes of the storage, from the page-aligned base, the device
     /// window covers. Storage past it is real memory the device cannot
     /// reach, which lets a test build a slice that straddles the end.
@@ -756,7 +914,7 @@ impl WindowDmaPool {
     pub(crate) fn with_unmapped_tail(size: usize, tail: usize) -> Self {
         Self {
             arena: Arc::new(WindowArena {
-                storage: alloc::vec![0; size + tail + PAGE_ALIGNMENT],
+                storage: RawArenaStorage::alloc_page_aligned(size + tail),
                 window: size,
                 next: AtomicUsize::new(0),
                 allocations: AllocationLog::default(),
@@ -772,16 +930,21 @@ impl WindowDmaPool {
     /// A slice of real memory that starts `inside` bytes before the end
     /// of the window and runs `outside` bytes past it.
     pub(crate) fn straddling_the_window_end(&self, inside: usize, outside: usize) -> &[u8] {
-        let end = self.arena_base() + self.arena_len();
-        let storage_end = self.arena.storage.as_ptr() as usize + self.arena.storage.len();
-        assert!(inside <= self.arena_len() && end + outside <= storage_end);
-        // SAFETY: the range lies inside `storage`, which the arena owns
-        // for as long as `self` lives.
-        unsafe { core::slice::from_raw_parts((end - inside) as *const u8, inside + outside) }
+        let start_offset = self.arena_len() - inside;
+        assert!(
+            inside <= self.arena_len()
+                && self.arena_len() + outside <= self.arena.storage.usable_len
+        );
+        // SAFETY: `start_offset` stays within `self.arena.storage`, which the
+        // arena owns for as long as `self` lives.
+        let ptr = unsafe { self.arena.storage.base_ptr().add(start_offset) };
+        // SAFETY: `ptr..ptr + inside + outside` lies within the zero-initialized
+        // arena storage and is not concurrently mutated.
+        unsafe { core::slice::from_raw_parts(ptr, inside + outside) }
     }
 
     fn arena_base(&self) -> usize {
-        (self.arena.storage.as_ptr() as usize).next_multiple_of(PAGE_ALIGNMENT)
+        self.arena.storage.base_addr()
     }
 
     fn arena_len(&self) -> usize {
@@ -809,7 +972,6 @@ impl WindowDmaPool {
         let exhausted = DmaError::Exhausted {
             bytes: layout.size(),
         };
-        let base = self.arena_base();
         let mut offset = 0;
         let taken = self.arena.next.try_update(
             core::sync::atomic::Ordering::SeqCst,
@@ -821,7 +983,10 @@ impl WindowDmaPool {
             },
         );
         taken.map_err(|_| exhausted)?;
-        let ptr = NonNull::new((base + offset) as *mut u8).ok_or(exhausted)?;
+        // SAFETY: `offset + layout.size() <= self.arena_len() <= storage.layout.size()`,
+        // so `offset` stays within the page-aligned arena storage.
+        let ptr =
+            NonNull::new(unsafe { self.arena.storage.base_ptr().add(offset) }).ok_or(exhausted)?;
         self.arena.allocations.record(lifetime, access, layout);
         Ok(WindowDmaBuffer {
             ptr,
@@ -913,7 +1078,11 @@ impl DmaMemory for WindowDmaPool {
 }
 
 /// How much memory a [`ConfinedDmaPool`] carves buffers from. Every
-/// driver test's rings, slots and caller buffers fit in it.
+/// driver test's rings, slots and caller buffers fit in it. Under Miri,
+/// use a smaller arena to avoid tracking shadow state across 4 MiB per test.
+#[cfg(miri)]
+pub(crate) const CONFINED_ARENA_BYTES: usize = 512 << 10;
+#[cfg(not(miri))]
 pub(crate) const CONFINED_ARENA_BYTES: usize = 4 << 20;
 
 /// What a [`ConfinedDmaPool`] writes into memory that
@@ -923,7 +1092,7 @@ pub(crate) const UNSPECIFIED_BYTE: u8 = 0xa5;
 /// Where the storage behind a [`ConfinedDmaPool`] lives and how much has
 /// been handed out.
 struct ConfinedArena {
-    storage: Vec<u8>,
+    storage: RawArenaStorage,
     next: AtomicUsize,
     /// Every buffer that was dropped, as `(start, len)`: memory the pool
     /// would be free to hand out again. The arena never does, so a test
@@ -1007,7 +1176,7 @@ impl ConfinedDmaPool {
     pub(crate) fn new(size: usize) -> Self {
         Self {
             arena: Arc::new(ConfinedArena {
-                storage: alloc::vec![0; size + PAGE_ALIGNMENT],
+                storage: RawArenaStorage::alloc_page_aligned(size),
                 next: AtomicUsize::new(0),
                 released: Mutex::new(Vec::new()),
                 allocations: AllocationLog::default(),
@@ -1042,7 +1211,7 @@ impl ConfinedDmaPool {
     }
 
     fn base(&self) -> usize {
-        (self.arena.storage.as_ptr() as usize).next_multiple_of(PAGE_ALIGNMENT)
+        self.arena.storage.base_addr()
     }
 
     /// A zeroed buffer of `bytes` bytes the device can reach, for the
@@ -1146,7 +1315,7 @@ impl ConfinedDmaPool {
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |next| {
                 offset = next.next_multiple_of(align);
                 let end = offset.checked_add(layout.size())?;
-                (end <= self.arena.storage.len() - PAGE_ALIGNMENT).then_some(end)
+                (end <= self.arena.storage.usable_len).then_some(end)
             });
         if carved.is_err() {
             if per_request {
@@ -1154,7 +1323,10 @@ impl ConfinedDmaPool {
             }
             return Err(exhausted);
         }
-        let ptr = NonNull::new((self.base() + offset) as *mut u8).ok_or(exhausted)?;
+        // SAFETY: `offset + layout.size() <= self.arena.storage.usable_len`,
+        // so `offset` stays within the page-aligned arena allocation.
+        let ptr =
+            NonNull::new(unsafe { self.arena.storage.base_ptr().add(offset) }).ok_or(exhausted)?;
         if poison {
             // SAFETY: the bump allocator just handed this task `layout.size()`
             // bytes of the arena, which nothing else names yet. The poison
@@ -1213,7 +1385,7 @@ impl DmaMemory for ConfinedDmaPool {
     }
 
     fn max_run_bytes(&self) -> usize {
-        self.arena.storage.len() - PAGE_ALIGNMENT
+        self.arena.storage.usable_len
     }
 
     fn want_space(&self) -> DmaSpaceMark {

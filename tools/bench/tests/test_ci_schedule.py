@@ -374,6 +374,22 @@ def test_chunked_slab_surface_selects_miri_chunked_slab_without_triggering_on_un
     assert "miri-chunked-slab" not in netstack_lanes
 
 
+def test_virtio_surface_selects_miri_virtio_without_triggering_on_unrelated_crates(ci_jobs, tmp_path):
+    for path in [
+        "virtio/src/queue/split.rs",
+        "tpm/src/window.rs",
+        "i6300esb/src/lib.rs",
+        "hal/src/mmio.rs",
+    ]:
+        changed = changed_surfaces(ci_jobs, [path])
+        assert "virtio" in changed, f"expected virtio surface for {path}"
+        lanes = json.loads(select_lanes(ci_jobs, tmp_path, changed)["lanes"])
+        assert "miri-virtio" in lanes, f"expected miri-virtio lane for {path}"
+
+    kernel_changed = changed_surfaces(ci_jobs, ["kernel/src/lib.rs"])
+    assert "virtio" not in kernel_changed
+    kernel_lanes = json.loads(select_lanes(ci_jobs, tmp_path, kernel_changed)["lanes"])
+    assert "miri-virtio" not in kernel_lanes
 def test_helios_cli_producer_covers_every_selected_consumer_and_consumers_only_download(ci_jobs, tmp_path):
     assert ci_jobs["build-helios-cli-x64"]["runs-on"] == "ubuntu-24.04"
     assert ci_jobs["build-helios-cli-arm64"]["runs-on"] == "ubuntu-24.04-arm"

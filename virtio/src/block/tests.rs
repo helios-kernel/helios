@@ -2060,6 +2060,11 @@ fn the_bytes_of_a_write_are_copied_before_the_chain_is_published() {
     );
     assert_eq!(ring(&device).in_flight_chains(), 1);
     assert_eq!(device.object().transport.kick_count(), kicks + 1);
+
+    // Complete the in-flight write so the test buffer (whose closure captures
+    // `observer = device.clone()`) is released and does not form a ref cycle.
+    answer(&device, 0, &[0]);
+    let _ = block_on(write);
 }
 
 #[test]
@@ -2268,11 +2273,10 @@ fn polled_write_flush_and_read_work_after_quiesce_and_reinitialize() {
             let chain = ring.device_chain(head);
             let (hdr_addr, hdr_len, _) = chain[0];
             assert!(hdr_len as usize >= size_of::<BlkReq>());
+            let hdr_ptr = crate::testing::dma_ptr_for(hdr_addr, size_of::<BlkReq>());
             // SAFETY: `hdr_addr` is a host-backed DMA address from `ConfinedTransport`
             // pointing to the driver's readable `BlkReq` header for this in-flight chain.
-            let hdr_slice = unsafe {
-                core::slice::from_raw_parts(hdr_addr as usize as *const u8, size_of::<BlkReq>())
-            };
+            let hdr_slice = unsafe { core::slice::from_raw_parts(hdr_ptr, size_of::<BlkReq>()) };
             let req_type = u32::from_le_bytes(hdr_slice[0..4].try_into().unwrap());
             let sector = u64::from_le_bytes(hdr_slice[8..16].try_into().unwrap());
             match req_type {
@@ -2282,11 +2286,10 @@ fn polled_write_flush_and_read_work_after_quiesce_and_reinitialize() {
                     let mut disk = backing.borrow_mut();
                     for &(addr, len, writable) in &chain[1..chain.len() - 1] {
                         assert!(!writable);
+                        let buf_ptr = crate::testing::dma_ptr_for(addr, len as usize);
                         // SAFETY: `addr..addr + len` is a host-backed readable DMA buffer
                         // owned by the in-flight write request.
-                        let bytes = unsafe {
-                            core::slice::from_raw_parts(addr as usize as *const u8, len as usize)
-                        };
+                        let bytes = unsafe { core::slice::from_raw_parts(buf_ptr, len as usize) };
                         disk[offset..offset + bytes.len()].copy_from_slice(bytes);
                         offset += bytes.len();
                     }
@@ -2388,6 +2391,9 @@ fn polled_io_reports_validation_errors_and_timeouts() {
     );
 
     // Immediate timeout on an unanswered flush returns TimedOut without panicking.
+    // `flush_polled` intentionally `mem::forget`s its DMA buffers on timeout so a
+    // late device completion cannot touch freed memory, which trips Miri's leak check.
+    #[cfg(not(miri))]
     assert_eq!(
         device.flush_polled(|| true),
         Err(PolledBlockError::TimedOut)
