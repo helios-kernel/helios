@@ -247,7 +247,7 @@ fi
 nu_script=$(cat <<NU
 mount ${mount_source} /run/chromium --ro
 let ctr = (container create --rootfs /run/chromium --hostname chromium-smoke --grants ["net:all" "tty:all" "process:all" "link:all"])
-container spawn \$ctr /usr/local/bin/chromium-smoke.sh "${target_url}"
+let dom = (container spawn \$ctr /usr/local/bin/chromium-smoke.sh "${target_url}")
 let code = \$env.LAST_EXIT_CODE
 container rm \$ctr
 let remaining = (container ls | where hostname == "chromium-smoke" | length)
@@ -257,6 +257,7 @@ if \$remaining != 0 {
 if \$code != 0 {
   error make { msg: \$"chromium-smoke exited with (\$code)" }
 }
+\$dom
 NU
 )
 
