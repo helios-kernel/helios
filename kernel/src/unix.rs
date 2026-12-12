@@ -39,6 +39,7 @@ impl Setting for DescriptorLimitSetting {
 pub(crate) struct UnixNetwork<Service, Vsock = crate::NoVsock> {
     service: Option<Service>,
     vsock: Option<Vsock>,
+    unix_bridges: Option<crate::UnixBridgeTable>,
 }
 
 impl<Service: ComponentNetworkService, Vsock: crate::ComponentVsockService>
@@ -48,11 +49,25 @@ impl<Service: ComponentNetworkService, Vsock: crate::ComponentVsockService>
         Self {
             service: Some(service),
             vsock: None,
+            unix_bridges: None,
         }
     }
 
     pub(crate) const fn with_vsock(service: Option<Service>, vsock: Option<Vsock>) -> Self {
-        Self { service, vsock }
+        Self {
+            service,
+            vsock,
+            unix_bridges: None,
+        }
+    }
+
+    #[cfg(feature = "linux")]
+    pub(crate) const fn with_unix_bridges(unix_bridges: crate::UnixBridgeTable) -> Self {
+        Self {
+            service: None,
+            vsock: None,
+            unix_bridges: Some(unix_bridges),
+        }
     }
 }
 
@@ -112,6 +127,12 @@ impl<Service: ComponentNetworkService, Vsock: crate::ComponentVsockService> Sock
     fn vsock_stream_close(&self, stream: u64) {
         if let Some(vsock) = self.vsock.as_ref() {
             vsock.close_sync(crate::VsockStreamId::from_u64(stream));
+        }
+    }
+
+    fn unix_bridge_close(&self, stream: u64) {
+        if let Some(bridges) = self.unix_bridges.as_ref() {
+            bridges.remove(stream);
         }
     }
 }

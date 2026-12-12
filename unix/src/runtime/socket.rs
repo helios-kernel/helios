@@ -24,14 +24,15 @@
 //! [`SocketTime`] and [`SocketOptionError`] here.
 
 use alloc::collections::VecDeque;
+use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use bytes::Bytes;
 use core::convert::Infallible;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use helios_sync::{
-    BYTE_CHANNEL_CAPACITY_BYTES, ByteReader, ByteWriter, ClosedPeer, RawMutex, TryRead, TryWrite,
-    TryWriteSlice, byte_channel,
+    BYTE_CHANNEL_CAPACITY_BYTES, ByteReader, ByteWriter, ClosedPeer, Notify, RawMutex, TryRead,
+    TryWrite, TryWriteSlice, byte_channel,
 };
 use spin::Mutex;
 use thiserror::Error;
@@ -97,6 +98,11 @@ pub trait SocketNetwork: Clone + Send + Sync + 'static {
     /// Retires an ICMP / ICMPv6 echo socket handle.
     fn icmp_close(&self, socket: u64) {
         let _ = socket;
+    }
+
+    /// Retires a connected cross-ABI `AF_UNIX` bridge stream handle.
+    fn unix_bridge_close(&self, stream: u64) {
+        let _ = stream;
     }
 }
 
@@ -332,6 +338,77 @@ impl<Net: SocketNetwork> OwnedVsockStream<Net> {
 impl<Net: SocketNetwork> Drop for OwnedVsockStream<Net> {
     fn drop(&mut self) {
         self.network.vsock_stream_close(self.stream);
+    }
+}
+
+/// A connected cross-ABI `AF_UNIX` bridge stream retired when its last owner drops.
+pub struct OwnedUnixBridge<Net: SocketNetwork> {
+    network: Net,
+    stream: u64,
+    read_notify: Arc<Notify>,
+    write_notify: Arc<Notify>,
+}
+
+impl<Net: SocketNetwork> OwnedUnixBridge<Net> {
+    pub fn new(
+        network: Net,
+        stream: u64,
+        read_notify: Arc<Notify>,
+        write_notify: Arc<Notify>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            network,
+            stream,
+            read_notify,
+            write_notify,
+        })
+    }
+
+    pub fn id(&self) -> u64 {
+        self.stream
+    }
+
+    pub fn read_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.read_notify)
+    }
+
+    pub fn write_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.write_notify)
+    }
+}
+
+impl<Net: SocketNetwork> Drop for OwnedUnixBridge<Net> {
+    fn drop(&mut self) {
+        self.network.unix_bridge_close(self.stream);
+    }
+}
+
+/// Shared state of a named `AF_UNIX` socket that starts unbound and may connect
+/// to an explicitly granted cross-ABI bridge endpoint.
+#[derive(Clone)]
+pub enum UnixSocket<Net: SocketNetwork> {
+    Unbound {
+        options: SocketOptions,
+    },
+    Bridge {
+        stream: Arc<OwnedUnixBridge<Net>>,
+        peer_path: String,
+        peer_credentials: UnixCredentials,
+        options: SocketOptions,
+    },
+}
+
+impl<Net: SocketNetwork> UnixSocket<Net> {
+    pub fn options(&self) -> &SocketOptions {
+        match self {
+            Self::Unbound { options } | Self::Bridge { options, .. } => options,
+        }
+    }
+
+    fn options_mut(&mut self) -> &mut SocketOptions {
+        match self {
+            Self::Unbound { options } | Self::Bridge { options, .. } => options,
+        }
     }
 }
 
@@ -1058,9 +1135,7 @@ enum SocketBody<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatc
     Packet(Mutex<PacketSocket<Net>>),
     Icmp(Mutex<IcmpSocket<Net>>),
     Vsock(Mutex<VsockSocket<Net>>),
-    UnixUnbound {
-        options: Mutex<SocketOptions>,
-    },
+    Unix(Mutex<UnixSocket<Net>>),
     RawIp {
         family: SocketFamily,
         protocol: i32,
@@ -1314,21 +1389,79 @@ impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher>
         ))
     }
 
-    /// An unbound Unix-domain socket (e.g. `socket(AF_UNIX, SOCK_DGRAM, 0)`,
-    /// used by `if_nametoindex` / `SIOCGIF*` ioctls).
+    /// An unbound Unix-domain socket (e.g. `socket(AF_UNIX, SOCK_STREAM, 0)`
+    /// before `connect`, or `SOCK_DGRAM` for `if_nametoindex` / `SIOCGIF*`).
     pub fn unix_unbound(kind: SocketKind) -> Self {
         Self(SharedSocket::new(
             kind,
             None,
-            SocketBody::UnixUnbound {
-                options: Mutex::new(SocketOptions::for_network::<Net>()),
-            },
+            SocketBody::Unix(Mutex::new(UnixSocket::Unbound {
+                options: SocketOptions::for_network::<Net>(),
+            })),
         ))
     }
 
     /// Whether this socket is an unbound `AF_UNIX` socket.
     pub fn is_unix_unbound(&self) -> bool {
-        matches!(self.0.body, SocketBody::UnixUnbound { .. })
+        match &self.0.body {
+            SocketBody::Unix(unix) => matches!(&*unix.lock(), UnixSocket::Unbound { .. }),
+            _ => false,
+        }
+    }
+
+    /// Whether this socket is connected to a cross-ABI `AF_UNIX` bridge.
+    pub fn is_unix_bridge(&self) -> bool {
+        match &self.0.body {
+            SocketBody::Unix(unix) => matches!(&*unix.lock(), UnixSocket::Bridge { .. }),
+            _ => false,
+        }
+    }
+
+    /// Snapshot of the `AF_UNIX` socket state, or `None` if this is not a
+    /// `SocketBody::Unix` socket.
+    pub fn unix_state(&self) -> Option<UnixSocket<Net>> {
+        match &self.0.body {
+            SocketBody::Unix(unix) => Some(unix.lock().clone()),
+            _ => None,
+        }
+    }
+
+    /// Runs `f` synchronously against the `AF_UNIX` socket state under the
+    /// short socket lock. Never `.await` inside `f`.
+    pub fn with_unix_mut<R>(&self, f: impl FnOnce(&mut UnixSocket<Net>) -> R) -> Option<R> {
+        match &self.0.body {
+            SocketBody::Unix(unix) => Some(f(&mut unix.lock())),
+            _ => None,
+        }
+    }
+
+    /// Returns the connected cross-ABI bridge handle if this socket is in
+    /// [`UnixSocket::Bridge`].
+    pub fn unix_bridge_stream(&self) -> Option<Arc<OwnedUnixBridge<Net>>> {
+        match &self.0.body {
+            SocketBody::Unix(unix) => match &*unix.lock() {
+                UnixSocket::Bridge { stream, .. } => Some(Arc::clone(stream)),
+                UnixSocket::Unbound { .. } => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Peer credentials for `SO_PEERCRED` on either an `AF_UNIX` pair or a
+    /// connected cross-ABI `AF_UNIX` bridge socket.
+    pub fn unix_peer_credentials(&self) -> Option<UnixCredentials> {
+        match &self.0.body {
+            SocketBody::Pair {
+                peer_credentials, ..
+            } => Some(*peer_credentials),
+            SocketBody::Unix(unix) => match &*unix.lock() {
+                UnixSocket::Bridge {
+                    peer_credentials, ..
+                } => Some(*peer_credentials),
+                UnixSocket::Unbound { .. } => None,
+            },
+            _ => None,
+        }
     }
 
     /// A raw IP control socket (`socket(AF_INET|AF_INET6, SOCK_RAW, proto)`),
@@ -1636,6 +1769,16 @@ impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher>
                 read: reader.read_generation().wrapping_add(extra_read),
                 write: writer.write_generation().wrapping_add(extra_write),
             },
+            SocketBody::Unix(unix) => match &*unix.lock() {
+                UnixSocket::Bridge { stream, .. } => ReadinessEpoch {
+                    read: stream.read_notify().generation().wrapping_add(extra_read),
+                    write: stream.write_notify().generation().wrapping_add(extra_write),
+                },
+                UnixSocket::Unbound { .. } => ReadinessEpoch {
+                    read: extra_read,
+                    write: extra_write,
+                },
+            },
             _ => ReadinessEpoch {
                 read: extra_read,
                 write: extra_write,
@@ -1654,7 +1797,7 @@ impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher>
             | SocketBody::Netlink(_)
             | SocketBody::Packet(_)
             | SocketBody::Vsock(_)
-            | SocketBody::UnixUnbound { .. } => None,
+            | SocketBody::Unix(_) => None,
         }
     }
 
@@ -2232,9 +2375,8 @@ impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher>
         match &self.0.body {
             SocketBody::Tcp(tcp) => *tcp.lock().options(),
             SocketBody::Udp(udp) => *udp.lock().options(),
-            SocketBody::Pair { options, .. }
-            | SocketBody::UnixUnbound { options }
-            | SocketBody::RawIp { options, .. } => *options.lock(),
+            SocketBody::Pair { options, .. } | SocketBody::RawIp { options, .. } => *options.lock(),
+            SocketBody::Unix(unix) => *unix.lock().options(),
             SocketBody::Netlink(nl) => nl.lock().options,
             SocketBody::Packet(pkt) => pkt.lock().options,
             SocketBody::Icmp(icmp) => icmp.lock().options,
@@ -2246,9 +2388,10 @@ impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher>
         match &self.0.body {
             SocketBody::Tcp(tcp) => f(tcp.lock().options_mut()),
             SocketBody::Udp(udp) => f(udp.lock().options_mut()),
-            SocketBody::Pair { options, .. }
-            | SocketBody::UnixUnbound { options }
-            | SocketBody::RawIp { options, .. } => f(&mut options.lock()),
+            SocketBody::Pair { options, .. } | SocketBody::RawIp { options, .. } => {
+                f(&mut options.lock())
+            }
+            SocketBody::Unix(unix) => f(unix.lock().options_mut()),
             SocketBody::Netlink(nl) => f(&mut nl.lock().options),
             SocketBody::Packet(pkt) => f(&mut pkt.lock().options),
             SocketBody::Icmp(icmp) => f(&mut icmp.lock().options),
@@ -2284,7 +2427,7 @@ impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher>
             },
             SocketBody::Pair { .. }
             | SocketBody::Netlink(_)
-            | SocketBody::UnixUnbound { .. }
+            | SocketBody::Unix(_)
             | SocketBody::RawIp { .. } => None,
             SocketBody::Packet(pkt) => Some(SocketHandle::PacketSocket(pkt.lock().handle.id())),
             SocketBody::Icmp(icmp) => Some(SocketHandle::IcmpSocket(icmp.lock().handle.id())),
@@ -2361,6 +2504,24 @@ impl<Net: SocketNetwork, File: Clone, Data: Clone, Watch: InotifyWatcher>
             SocketTime::Linger => options.linger = time,
         });
     }
+
+    /// Records the path MTU discovery policy (`IP_MTU_DISCOVER` / `IPV6_MTU_DISCOVER`).
+    pub fn set_pmtu_discover(&self, ipv6: bool, mode: PmtuDiscoverMode) {
+        self.with_options_mut(|options| {
+            if ipv6 {
+                options.pmtu_discover_v6 = mode;
+            } else {
+                options.pmtu_discover_v4 = mode;
+            }
+        });
+    }
+
+    /// Records sticky `IPV6_PKTINFO` ancillary configuration.
+    pub fn set_sticky_ipv6_pktinfo(&self, info: StickyIpv6PktInfo) {
+        self.with_options_mut(|options| {
+            options.sticky_ipv6_pktinfo = info;
+        });
+    }
 }
 
 impl<Net: SocketNetwork> TcpSocket<Net> {
@@ -2431,12 +2592,56 @@ pub enum SocketFlag {
     KeepAlive,
     OobInline,
     PassCred,
+    RecvPktInfoV4,
+    RecvPktInfoV6,
+    RecvErrV4,
+    RecvErrV6,
 }
 
 impl SocketFlag {
-    const fn bit(self) -> u16 {
-        1 << self as u16
+    const fn bit(self) -> u32 {
+        1 << self as u32
     }
+}
+
+/// Path MTU discovery policy (`IP_MTU_DISCOVER` / `IPV6_MTU_DISCOVER`,
+/// Linux `include/uapi/linux/in.h` `IP_PMTUDISC_*`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PmtuDiscoverMode {
+    Dont = 0,
+    #[default]
+    Want = 1,
+    Do = 2,
+    Probe = 3,
+    Interface = 4,
+    Omit = 5,
+}
+
+impl PmtuDiscoverMode {
+    pub const fn from_i32(value: i32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Dont),
+            1 => Some(Self::Want),
+            2 => Some(Self::Do),
+            3 => Some(Self::Probe),
+            4 => Some(Self::Interface),
+            5 => Some(Self::Omit),
+            _ => None,
+        }
+    }
+
+    pub const fn as_i32(self) -> i32 {
+        self as i32
+    }
+}
+
+/// Sticky `IPV6_PKTINFO` ancillary state (`struct in6_pktinfo`,
+/// `include/uapi/linux/in6.h`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StickyIpv6PktInfo {
+    pub addr: [u8; 16],
+    pub ifindex: u32,
 }
 
 /// A sized socket option.
@@ -2483,13 +2688,16 @@ const DEFAULT_MULTICAST_TTL: u64 = 1;
 /// A socket's options, as the socket records them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SocketOptions {
-    flags: u16,
+    flags: u32,
     receive_buffer_size: u64,
     send_buffer_size: u64,
     receive_low_water: u64,
     send_low_water: u64,
     ttl: u8,
     multicast_ttl_v4: u64,
+    pmtu_discover_v4: PmtuDiscoverMode,
+    pmtu_discover_v6: PmtuDiscoverMode,
+    sticky_ipv6_pktinfo: StickyIpv6PktInfo,
     receive_timeout: Option<u64>,
     send_timeout: Option<u64>,
     connect_timeout: Option<u64>,
@@ -2508,6 +2716,12 @@ impl SocketOptions {
             send_low_water: DEFAULT_LOW_WATER_BYTES,
             ttl: Net::LIMITS.default_hop_limit,
             multicast_ttl_v4: DEFAULT_MULTICAST_TTL,
+            pmtu_discover_v4: PmtuDiscoverMode::Want,
+            pmtu_discover_v6: PmtuDiscoverMode::Want,
+            sticky_ipv6_pktinfo: StickyIpv6PktInfo {
+                addr: [0; 16],
+                ifindex: 0,
+            },
             receive_timeout: None,
             send_timeout: None,
             connect_timeout: None,
@@ -2552,6 +2766,20 @@ impl SocketOptions {
     /// The TTL / hop limit this socket's packets carry.
     pub const fn hop_limit(&self) -> u8 {
         self.ttl
+    }
+
+    /// Path MTU discovery policy (`IP_MTU_DISCOVER` / `IPV6_MTU_DISCOVER`).
+    pub const fn pmtu_discover(&self, ipv6: bool) -> PmtuDiscoverMode {
+        if ipv6 {
+            self.pmtu_discover_v6
+        } else {
+            self.pmtu_discover_v4
+        }
+    }
+
+    /// Sticky `IPV6_PKTINFO` ancillary state (`struct in6_pktinfo`).
+    pub const fn sticky_ipv6_pktinfo(&self) -> StickyIpv6PktInfo {
+        self.sticky_ipv6_pktinfo
     }
 }
 
@@ -3094,5 +3322,38 @@ mod tests {
                 "dropping feeder x_r must reclaim downstream cycle"
             );
         }
+    }
+
+    #[test]
+    fn pmtu_discover_and_pktinfo_options_default_and_round_trip() {
+        let socket = Socket::<CountingNetwork>::udp(SocketFamily::Ipv6);
+        let dup = socket.clone();
+        assert_eq!(
+            socket.options().pmtu_discover(false),
+            PmtuDiscoverMode::Want
+        );
+        assert_eq!(socket.options().pmtu_discover(true), PmtuDiscoverMode::Want);
+        assert!(!socket.options().flag(SocketFlag::RecvPktInfoV4));
+        assert!(!socket.options().flag(SocketFlag::RecvPktInfoV6));
+        assert!(!socket.options().flag(SocketFlag::RecvErrV4));
+        assert!(!socket.options().flag(SocketFlag::RecvErrV6));
+        assert_eq!(
+            socket.options().sticky_ipv6_pktinfo(),
+            StickyIpv6PktInfo::default()
+        );
+
+        socket.set_flag(SocketFlag::RecvPktInfoV6, true).unwrap();
+        socket.set_flag(SocketFlag::RecvErrV6, true).unwrap();
+        socket.set_pmtu_discover(true, PmtuDiscoverMode::Probe);
+        let sticky = StickyIpv6PktInfo {
+            addr: [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+            ifindex: 2,
+        };
+        socket.set_sticky_ipv6_pktinfo(sticky);
+
+        assert!(dup.options().flag(SocketFlag::RecvPktInfoV6));
+        assert!(dup.options().flag(SocketFlag::RecvErrV6));
+        assert_eq!(dup.options().pmtu_discover(true), PmtuDiscoverMode::Probe);
+        assert_eq!(dup.options().sticky_ipv6_pktinfo(), sticky);
     }
 }

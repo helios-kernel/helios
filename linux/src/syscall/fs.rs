@@ -3235,7 +3235,7 @@ async fn read_iovecs<M: UserMemory>(
 pub(super) async fn readv_common<
     R: Resources,
     M: UserMemory,
-    O: Stdio + Clock + System + Filesystem<R> + Network<R::Network>,
+    O: Stdio + Clock + System + Filesystem<R> + Network<R::Network> + super::UnixBridge<R>,
 >(
     process: &Process<R>,
     args: [u64; 6],
@@ -3297,7 +3297,7 @@ pub(super) async fn readv_common<
         }
         let recv = match process
             .signals
-            .interruptible(super::socket::socket_recv(sock, total, 0, output))
+            .interruptible(super::socket::socket_recv::<R, _>(sock, total, 0, output))
             .await
         {
             signal::WaitOutcome::Ready(Ok(recv)) => recv,
@@ -3371,7 +3371,7 @@ pub(super) async fn readv_common<
 pub(super) async fn writev_common<
     R: Resources,
     M: VirtualMemory,
-    O: Stdio + System + Filesystem<R> + Network<R::Network>,
+    O: Stdio + System + Filesystem<R> + Network<R::Network> + super::UnixBridge<R>,
 >(
     process: &Process<R>,
     args: [u64; 6],
@@ -3443,7 +3443,9 @@ pub(super) async fn writev_common<
         let ctx = super::socket_context(process);
         return match process
             .signals
-            .interruptible(super::socket::socket_send(sock, data, 0, None, ctx, output))
+            .interruptible(super::socket::socket_send::<R, _>(
+                sock, data, 0, None, ctx, output,
+            ))
             .await
         {
             signal::WaitOutcome::Ready(Ok(written)) => SyscallOutcome::Return(written as u64),

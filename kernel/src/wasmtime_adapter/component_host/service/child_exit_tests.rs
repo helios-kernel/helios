@@ -2186,6 +2186,7 @@ mod linux_tests {
                     credentials: Credentials::root(),
                     hostname: UtsField::from_configured("alpha").unwrap(),
                     domainname: UtsField::from_configured("a.local").unwrap(),
+                    socket_bridges: Vec::new(),
                 },
             ))
             .expect("container A creates"),
@@ -2220,6 +2221,7 @@ mod linux_tests {
                     credentials: Credentials::for_ids(1000, 1000, Vec::new()),
                     hostname: UtsField::from_configured("beta").unwrap(),
                     domainname: UtsField::from_configured("b.local").unwrap(),
+                    socket_bridges: Vec::new(),
                 },
             ))
             .expect("container B creates"),
@@ -2434,6 +2436,7 @@ mod linux_tests {
                     credentials: Credentials::root(),
                     hostname: UtsField::from_configured("clock-box").unwrap(),
                     domainname: UtsField::UNSET,
+                    socket_bridges: Vec::new(),
                 },
             ))
             .expect("container creates"),
@@ -2614,6 +2617,7 @@ mod linux_tests {
             credentials: Credentials::root(),
             hostname: UtsField::from_configured("svc-a").unwrap(),
             domainname: UtsField::UNSET,
+            socket_bridges: Vec::new(),
         };
 
         let mut handle_a = block_on(service.create_container(
@@ -2808,6 +2812,7 @@ mod linux_tests {
             hostname: String::from("wit-box"),
             domainname: String::from("local"),
             capability_grants: Vec::new(),
+            socket_bridges: Vec::new(),
         };
 
         // 1. Caller without SPAWN or EXEC authority is refused with PermissionDenied.
@@ -3079,6 +3084,81 @@ mod linux_tests {
         .expect("concurrent")
         .expect("host call");
         assert!(reclaimed.is_ok());
+
+        // 3. Socket bridges: valid normalized path attaches cleanly; relative,
+        //    dotdot, trailing-slash, root, duplicate, and over-limit lists fail
+        //    with InvalidPath.
+        use crate::wasmtime_adapter::bindings::ipc::bindings::helios::system::ipc::Host as IpcHost;
+        let (_listener, valid_connector) = store.data_mut().listen(4).unwrap();
+        let mut with_bridge = make_valid_config();
+        with_bridge.socket_bridges.push(wit::ContainerSocketBridge {
+            path: String::from("/run/wayland-0"),
+            connector: valid_connector,
+        });
+        let created = block_on(store.run_concurrent(async |accessor| {
+            <HasSelf<test_store::TestStoreData> as HostWithStore<_>>::create_container(
+                accessor,
+                with_bridge,
+            )
+            .await
+        }))
+        .expect("concurrent")
+        .expect("host call");
+        assert!(created.is_ok());
+
+        for bad_path in ["run/wayland-0", "/run/../wayland-0", "/run/wayland-0/", "/"] {
+            let (_l, conn) = store.data_mut().listen(2).unwrap();
+            let mut cfg = make_valid_config();
+            cfg.socket_bridges.push(wit::ContainerSocketBridge {
+                path: String::from(bad_path),
+                connector: conn,
+            });
+            let res = block_on(store.run_concurrent(async |accessor| {
+                <HasSelf<test_store::TestStoreData> as HostWithStore<_>>::create_container(
+                    accessor, cfg,
+                )
+                .await
+            }))
+            .expect("concurrent")
+            .expect("host call");
+            assert!(
+                matches!(
+                    res,
+                    Err(wit::SpawnError {
+                        kind: wit::SpawnErrorKind::InvalidPath,
+                        ..
+                    })
+                ),
+                "bad socket bridge path {bad_path:?} must fail with InvalidPath, got {res:?}"
+            );
+        }
+
+        let (_l1, conn1) = store.data_mut().listen(2).unwrap();
+        let (_l2, conn2) = store.data_mut().listen(2).unwrap();
+        let mut dup_cfg = make_valid_config();
+        dup_cfg.socket_bridges.push(wit::ContainerSocketBridge {
+            path: String::from("/run/dup"),
+            connector: conn1,
+        });
+        dup_cfg.socket_bridges.push(wit::ContainerSocketBridge {
+            path: String::from("/run/dup"),
+            connector: conn2,
+        });
+        let dup_res = block_on(store.run_concurrent(async |accessor| {
+            <HasSelf<test_store::TestStoreData> as HostWithStore<_>>::create_container(
+                accessor, dup_cfg,
+            )
+            .await
+        }))
+        .expect("concurrent")
+        .expect("host call");
+        assert!(matches!(
+            dup_res,
+            Err(wit::SpawnError {
+                kind: wit::SpawnErrorKind::InvalidPath,
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -3749,6 +3829,7 @@ mod linux_tests {
                             credentials: Credentials::root(),
                             hostname: UtsField::UNSET,
                             domainname: UtsField::UNSET,
+                            socket_bridges: Vec::new(),
                         },
                     )
                     .await
@@ -5508,6 +5589,7 @@ mod linux_tests {
                         credentials: Credentials::root(),
                         hostname: UtsField::from_bytes(b"helios-dyn").unwrap(),
                         domainname: UtsField::from_bytes(b"").unwrap(),
+                        socket_bridges: Vec::new(),
                     },
                 )
                 .await
@@ -5701,6 +5783,7 @@ mod linux_tests {
                 credentials: Credentials::root(),
                 hostname: UtsField::from_configured("dac-test").unwrap(),
                 domainname: UtsField::UNSET,
+                socket_bridges: Vec::new(),
             },
         ))
         .expect("create container");

@@ -5,6 +5,7 @@
 //! / `getsockopt`, `MSG_*` and `SOCK_*` flags) and delegates network I/O and
 //! container authority checks through the [`Network`] trait.
 
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -13,14 +14,15 @@ use core::future::Future;
 use helios_hal::fs::WritePosition;
 use helios_unix::{
     InotifyWatcher, OwnedIcmpSocket, OwnedPacketSocket, OwnedTcpListener, OwnedTcpStream,
-    OwnedUdpSocket, OwnedVsockStream, PairRecvError, PairSendError, SCM_MAX_FD, Socket,
-    SocketFamily, SocketFlag, SocketKind, SocketNetwork, SocketOptionError, SocketSize, SocketTime,
-    TcpSocket, TransportProtocol, UdpSocket, UnixAncillary, UnixCredentials, VsockSocket,
+    OwnedUdpSocket, OwnedUnixBridge, OwnedVsockStream, PairRecvError, PairSendError,
+    PassedDescriptor, PmtuDiscoverMode, SCM_MAX_FD, Socket, SocketFamily, SocketFlag, SocketKind,
+    SocketNetwork, SocketOptionError, SocketSize, SocketTime, StickyIpv6PktInfo, TcpSocket,
+    TransportProtocol, UdpSocket, UnixAncillary, UnixCredentials, UnixSocket, VsockSocket,
 };
 
 use super::icmp::{self, IPPROTO_ICMP, IPPROTO_ICMPV6, IcmpDatagram};
 use super::io::descriptor_errno;
-use super::netlink::{self, AF_NETLINK, NETLINK_ROUTE};
+use super::netlink::{self, AF_NETLINK, IFINDEX_ETH0, IFINDEX_LO, NETLINK_ROUTE};
 use super::packet::{self, AF_PACKET, SockaddrLl};
 use super::{
     Descriptor, Descriptors, EACCES, EBADF, EFAULT, EINVAL, EPERM, Entry, MAX_RW_COUNT, Process,
@@ -56,6 +58,7 @@ const MSG_CTRUNC: u32 = 0x08;
 pub(crate) const MSG_TRUNC: u32 = 0x20;
 pub(crate) const MSG_DONTWAIT: u32 = 0x40;
 const MSG_WAITALL: u32 = 0x100;
+const MSG_ERRQUEUE: u32 = 0x2000;
 const MSG_WAITFORONE: u32 = 0x10000;
 const MSG_CMSG_CLOEXEC: u32 = 0x4000_0000;
 
@@ -112,7 +115,11 @@ const TCP_NODELAY: i32 = 1;
 
 const IP_TOS: i32 = 1;
 const IP_TTL: i32 = 2;
+const IP_PKTINFO: i32 = 8;
+const IP_MTU_DISCOVER: i32 = 10;
+const IP_RECVERR: i32 = 11;
 const IP_RECVTTL: i32 = 12;
+const IP_MTU: i32 = 14;
 const IP_MULTICAST_TTL: i32 = 33;
 const IP_MULTICAST_LOOP: i32 = 34;
 const IP_ADD_MEMBERSHIP: i32 = 35;
@@ -123,13 +130,28 @@ const IPV6_UNICAST_HOPS: i32 = 16;
 const IPV6_MULTICAST_LOOP: i32 = 19;
 const IPV6_ADD_MEMBERSHIP: i32 = 20;
 const IPV6_DROP_MEMBERSHIP: i32 = 21;
+const IPV6_MTU_DISCOVER: i32 = 23;
+const IPV6_MTU: i32 = 24;
+const IPV6_RECVERR: i32 = 25;
 const IPV6_V6ONLY: i32 = 26;
+const IPV6_RECVPKTINFO: i32 = 49;
+const IPV6_PKTINFO: i32 = 50;
 const IPV6_RECVHOPLIMIT: i32 = 51;
 const IPV6_HOPLIMIT: i32 = 52;
+
+/// Size of `struct in_pktinfo` (`include/uapi/linux/in.h`).
+const IN_PKTINFO_LEN: usize = 12;
+/// Size of `struct in6_pktinfo` (`include/uapi/linux/in6.h`).
+const IN6_PKTINFO_LEN: usize = 20;
+/// Size of `struct sock_extended_err` (`include/uapi/linux/errqueue.h`).
+const SOCK_EXTENDED_ERR_LEN: usize = 16;
+const SO_EE_ORIGIN_LOCAL: u8 = 1;
+const SO_EE_ORIGIN_ICMP6: u8 = 3;
 
 const ICMP6_FILTER: i32 = 1;
 
 // Linux errno values (`include/uapi/asm-generic/errno.h`).
+pub const ENOENT: u64 = 2;
 pub const EAGAIN: u64 = 11;
 pub const ENODEV: u64 = 19;
 pub const ESPIPE: u64 = 29;
@@ -171,6 +193,8 @@ const SOCKADDR_IN_LEN: usize = 16;
 const SOCKADDR_IN6_LEN: usize = 28;
 /// Size of `struct sockaddr_vm` (16 bytes, `include/uapi/linux/vm_sockets.h`).
 const SOCKADDR_VM_LEN: usize = 16;
+/// Maximum `sun_path` length in `struct sockaddr_un` (`include/uapi/linux/un.h`).
+const UNIX_PATH_MAX: usize = 108;
 /// Size of `struct msghdr` on 64-bit Linux (56 bytes).
 const MSGHDR_LEN: usize = 56;
 /// Size of `struct mmsghdr` on 64-bit Linux (64 bytes).
@@ -306,6 +330,46 @@ pub struct PacketFrameData {
     pub ifindex: u32,
     pub protocol: u16,
     pub bytes: Bytes,
+    pub original_len: usize,
+}
+
+/// Received packet-destination metadata for `IP_PKTINFO` / `IPV6_PKTINFO`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UdpPktInfo {
+    pub destination: IpAddr,
+    pub local_address: IpAddr,
+    pub ifindex: u32,
+}
+
+/// Received UDP datagram together with packet-info metadata.
+#[derive(Clone, Debug)]
+pub struct UdpRecvPacket {
+    pub data: Bytes,
+    pub peer: SocketAddr,
+    pub original_len: usize,
+    pub pktinfo: Option<UdpPktInfo>,
+}
+
+/// Per-message `IP_PKTINFO` / `IPV6_PKTINFO` overrides for `sendmsg`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UdpSendInfo {
+    pub source: Option<IpAddr>,
+    pub ifindex: Option<u32>,
+}
+
+/// One extended error entry dequeued via `MSG_ERRQUEUE`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UdpRecvError {
+    pub errno: u32,
+    pub origin: u8,
+    pub icmp_type: u8,
+    pub icmp_code: u8,
+    pub info: u32,
+    pub data: u32,
+    pub offender: IpAddr,
+    pub offender_ifindex: u32,
+    pub peer: SocketAddr,
+    pub payload: Bytes,
     pub original_len: usize,
 }
 
@@ -482,6 +546,25 @@ pub trait Network<N: SocketNetwork> {
         Ok(())
     }
 
+    fn udp_set_recverr(&self, socket: N::UdpSocket, ipv6: bool, enabled: bool) -> Result<(), u64> {
+        let _ = (socket, ipv6, enabled);
+        Ok(())
+    }
+
+    fn udp_set_pmtu_discover(
+        &self,
+        socket: N::UdpSocket,
+        mode: PmtuDiscoverMode,
+    ) -> Result<(), u64> {
+        let _ = (socket, mode);
+        Ok(())
+    }
+
+    fn udp_mtu(&self, socket: N::UdpSocket) -> Result<Option<u32>, u64> {
+        let _ = socket;
+        Ok(None)
+    }
+
     fn udp_send<'a>(
         &'a self,
         socket: N::UdpSocket,
@@ -493,6 +576,18 @@ pub trait Network<N: SocketNetwork> {
         core::future::ready(Err(ENETDOWN))
     }
 
+    fn udp_send_with_info<'a>(
+        &'a self,
+        socket: N::UdpSocket,
+        remote: SocketAddr,
+        info: UdpSendInfo,
+        bytes: &'a [u8],
+        timeout_nanos: u64,
+    ) -> impl Future<Output = Result<usize, u64>> + Send + 'a {
+        let _ = info;
+        self.udp_send(socket, remote, bytes, timeout_nanos)
+    }
+
     fn udp_receive(
         &self,
         socket: N::UdpSocket,
@@ -502,6 +597,27 @@ pub trait Network<N: SocketNetwork> {
     ) -> impl Future<Output = Result<Option<(Bytes, SocketAddr, usize)>, u64>> + Send + '_ {
         let _ = (socket, max_bytes, timeout_nanos, peek);
         core::future::ready(Err(ENETDOWN))
+    }
+
+    fn udp_receive_with_pktinfo(
+        &self,
+        socket: N::UdpSocket,
+        max_bytes: u32,
+        timeout_nanos: u64,
+        peek: bool,
+    ) -> impl Future<Output = Result<Option<UdpRecvPacket>, u64>> + Send + '_ {
+        let _ = (socket, max_bytes, timeout_nanos, peek);
+        core::future::ready(Err(ENETDOWN))
+    }
+
+    fn udp_recv_errqueue(
+        &self,
+        socket: N::UdpSocket,
+        max_bytes: u32,
+        peek: bool,
+    ) -> impl Future<Output = Result<Option<UdpRecvError>, u64>> + Send + '_ {
+        let _ = (socket, max_bytes, peek);
+        core::future::ready(Ok(None))
     }
 
     fn udp_readiness(
@@ -742,6 +858,82 @@ pub trait Network<N: SocketNetwork> {
         let _ = socket;
         core::future::ready(Err(ENETDOWN))
     }
+
+    /// Connects an unbound `AF_UNIX` stream socket to an explicitly granted
+    /// cross-ABI bridge at normalized container path `path`.
+    fn unix_bridge_connect<'a>(
+        &'a self,
+        path: &'a str,
+        nonblocking: bool,
+    ) -> impl Future<Output = Result<(Arc<OwnedUnixBridge<N>>, UnixCredentials), u64>> + Send + 'a
+    {
+        let _ = (path, nonblocking);
+        core::future::ready(Err(ENOENT))
+    }
+
+    /// Half-closes or closes a connected cross-ABI `AF_UNIX` bridge stream.
+    fn unix_bridge_shutdown(
+        &self,
+        stream: u64,
+        read: bool,
+        write: bool,
+    ) -> impl Future<Output = Result<(), u64>> + Send + '_ {
+        let _ = (stream, read, write);
+        core::future::ready(Err(EOPNOTSUPP))
+    }
+
+    /// Non-destructive readiness of a connected cross-ABI `AF_UNIX` bridge stream.
+    fn unix_bridge_readiness(
+        &self,
+        stream: u64,
+    ) -> impl Future<Output = Result<SocketReady, u64>> + Send + '_ {
+        let _ = stream;
+        core::future::ready(Err(EOPNOTSUPP))
+    }
+}
+
+/// Ancillary `SCM_RIGHTS` descriptor list transferred across a [`UnixBridge`].
+pub type PassedRights<R> = Vec<
+    PassedDescriptor<
+        <R as Resources>::File,
+        <R as Resources>::Network,
+        <R as Resources>::Data,
+        <R as Resources>::Inotify,
+    >,
+>;
+
+/// Result of one [`UnixBridge::unix_bridge_recv`] call: `(bytes, eof, rights)`.
+pub type UnixBridgeRecv<R> = (Bytes, bool, PassedRights<R>);
+
+/// Cross-ABI `AF_UNIX` bridge payload and `SCM_RIGHTS` translation boundary.
+///
+/// Separate from [`Network`] because translating `SCM_RIGHTS` descriptors
+/// depends on the process's [`Resources`] descriptor set (`memfd` open files)
+/// without leaking kernel types into `helios-linux`.
+pub trait UnixBridge<R: Resources> {
+    fn unix_bridge_send(
+        &self,
+        stream: u64,
+        data: Bytes,
+        rights: PassedRights<R>,
+        nonblocking: bool,
+    ) -> impl Future<Output = Result<usize, u64>> + Send + '_ {
+        let _ = (stream, data, rights, nonblocking);
+        core::future::ready(Err(EOPNOTSUPP))
+    }
+
+    fn unix_bridge_recv(
+        &self,
+        stream: u64,
+        max_bytes: usize,
+        nonblocking: bool,
+        peek: bool,
+        accept_rights: bool,
+        creds: UnixCredentials,
+    ) -> impl Future<Output = Result<UnixBridgeRecv<R>, u64>> + Send + '_ {
+        let _ = (stream, max_bytes, nonblocking, peek, accept_rights, creds);
+        core::future::ready(Err(EOPNOTSUPP))
+    }
 }
 
 type ResourceSocket<R> = Socket<
@@ -768,6 +960,81 @@ fn get_socket<R: Resources>(
         },
         None => Err(EBADF),
     }
+}
+
+/// Parses `struct sockaddr_un` (`include/uapi/linux/un.h`, Linux v6.12
+/// `net/unix/af_unix.c:unix_mkname`) and resolves relative paths against `cwd`
+/// into a normalized absolute container path.
+async fn parse_sockaddr_un<M: UserMemory>(
+    memory: &M,
+    addr: u64,
+    addrlen: u32,
+    cwd: &str,
+) -> Result<String, u64> {
+    let addrlen = addrlen as usize;
+    if !(2..=2 + UNIX_PATH_MAX).contains(&addrlen) {
+        return Err(EINVAL);
+    }
+    let mut raw = [0u8; 2 + UNIX_PATH_MAX];
+    memory
+        .read(addr, &mut raw[..addrlen])
+        .await
+        .map_err(|_| EFAULT)?;
+    let family = u16::from_le_bytes([raw[0], raw[1]]);
+    if family != AF_UNIX {
+        return Err(EAFNOSUPPORT);
+    }
+    if addrlen == 2 {
+        return Err(EINVAL);
+    }
+    let path_bytes = &raw[2..addrlen];
+    // Leading NUL names an abstract-namespace socket, never a granted
+    // filesystem bridge path.
+    if path_bytes[0] == 0 {
+        return Err(ECONNREFUSED);
+    }
+    let nul_pos = path_bytes
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(path_bytes.len());
+    if nul_pos == 0 {
+        return Err(EINVAL);
+    }
+    let raw_path = core::str::from_utf8(&path_bytes[..nul_pos]).map_err(|_| EINVAL)?;
+    Ok(normalize_unix_path(cwd, raw_path))
+}
+
+fn normalize_unix_path(cwd: &str, path: &str) -> String {
+    let mut segments: Vec<&str> = Vec::new();
+    if !path.starts_with('/') {
+        for part in cwd.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    segments.pop();
+                }
+                seg => segments.push(seg),
+            }
+        }
+    }
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            seg => segments.push(seg),
+        }
+    }
+    if segments.is_empty() {
+        return String::from("/");
+    }
+    let mut out = String::new();
+    for seg in segments {
+        out.push('/');
+        out.push_str(seg);
+    }
+    out
 }
 
 async fn parse_sockaddr<M: UserMemory>(
@@ -1240,6 +1507,9 @@ pub(crate) async fn bind<R: Resources, M: UserMemory, Net: Network<R::Network>>(
             Ok(bound) => bound,
             Err(err) => return errno(err),
         };
+        if let Err(err) = apply_udp_bound_options(&sock, owned.id(), family, net) {
+            return errno(err);
+        }
         let local_address = net.encode_ip(target.ip);
         return sock
             .with_udp_mut(|slot| match *slot {
@@ -1500,6 +1770,7 @@ fn install_udp_lazy_bind<N: SocketNetwork, F: Clone, D: Clone, W: InotifyWatcher
 
 pub(crate) async fn connect<R: Resources, M: UserMemory, Net: Network<R::Network>>(
     descriptors: &spin::Mutex<Descriptors<R>>,
+    cwd: &str,
     args: [u64; 6],
     memory: &M,
     net: &Net,
@@ -1513,6 +1784,38 @@ pub(crate) async fn connect<R: Resources, M: UserMemory, Net: Network<R::Network
     };
     if sock.is_pair() {
         return errno(EISCONN);
+    }
+    if let Some(unix) = sock.unix_state() {
+        if matches!(unix, UnixSocket::Bridge { .. }) {
+            return errno(EISCONN);
+        }
+        let path = match parse_sockaddr_un(memory, addr_ptr, addrlen, cwd).await {
+            Ok(path) => path,
+            Err(err) => return errno(err),
+        };
+        if sock.kind() != SocketKind::Stream {
+            return errno(EPROTOTYPE);
+        }
+        let (stream, peer_credentials) =
+            match net.unix_bridge_connect(&path, sock.is_nonblocking()).await {
+                Ok(connected) => connected,
+                Err(err) => return errno(err),
+            };
+        return sock
+            .with_unix_mut(|slot| match slot {
+                UnixSocket::Unbound { options } => {
+                    let options = *options;
+                    *slot = UnixSocket::Bridge {
+                        stream,
+                        peer_path: path,
+                        peer_credentials,
+                        options,
+                    };
+                    0
+                }
+                UnixSocket::Bridge { .. } => errno(EISCONN),
+            })
+            .unwrap_or_else(|| errno(EINVAL));
     }
     let parsed = match parse_sockaddr(memory, addr_ptr, addrlen).await {
         Ok(parsed) => parsed,
@@ -1560,6 +1863,9 @@ pub(crate) async fn connect<R: Resources, M: UserMemory, Net: Network<R::Network
                 };
                 let local_address = net.encode_ip(local.ip);
                 let bound = install_udp_lazy_bind(&sock, owned, local_address, local_port);
+                if let Err(err) = apply_udp_bound_options(&sock, bound.id(), family, net) {
+                    return errno(err);
+                }
                 (bound, family)
             }
         };
@@ -1692,7 +1998,7 @@ pub(crate) async fn getsockname<R: Resources, M: UserMemory, Net: Network<R::Net
         Ok(sock) => sock,
         Err(err) => return errno(err),
     };
-    if sock.is_pair() || sock.is_unix_unbound() {
+    if sock.is_pair() || sock.is_unix_unbound() || sock.is_unix_bridge() {
         return match write_sockaddr_bytes(memory, addr_ptr, addrlen_ptr, &AF_UNIX.to_le_bytes())
             .await
         {
@@ -1816,6 +2122,19 @@ pub(crate) async fn getpeername<R: Resources, M: UserMemory, Net: Network<R::Net
             Err(err) => errno(err),
         };
     }
+    if let Some(UnixSocket::Bridge { peer_path, .. }) = sock.unix_state() {
+        let path_bytes = peer_path.as_bytes();
+        let copy_len = path_bytes.len().min(UNIX_PATH_MAX - 1);
+        let mut encoded = [0u8; 2 + UNIX_PATH_MAX];
+        encoded[0..2].copy_from_slice(&AF_UNIX.to_le_bytes());
+        encoded[2..2 + copy_len].copy_from_slice(&path_bytes[..copy_len]);
+        encoded[2 + copy_len] = 0;
+        let total = 2 + copy_len + 1;
+        return match write_sockaddr_bytes(memory, addr_ptr, addrlen_ptr, &encoded[..total]).await {
+            Ok(()) => 0,
+            Err(err) => errno(err),
+        };
+    }
     if sock.is_icmp() {
         let addr = match icmp::getpeername(&sock, net) {
             Ok(addr) => addr,
@@ -1885,33 +2204,36 @@ pub(crate) enum SendDest {
     Packet(SockaddrLl),
 }
 
-pub(crate) async fn socket_send<
-    N: SocketNetwork,
-    F: Clone,
-    D: Clone,
-    W: InotifyWatcher,
-    Net: Network<N>,
->(
-    sock: &Socket<N, F, D, W>,
+pub(crate) async fn socket_send<R: Resources, Net: Network<R::Network> + UnixBridge<R>>(
+    sock: &ResourceSocket<R>,
     data: Vec<u8>,
     flags: u32,
     dest: Option<SendDest>,
     ctx: SocketContext,
     net: &Net,
 ) -> Result<usize, u64> {
-    socket_send_with_ancillary(sock, data, UnixAncillary::new(), flags, dest, ctx, net).await
+    socket_send_with_ancillary::<R, _>(
+        sock,
+        data,
+        UnixAncillary::new(),
+        UdpSendInfo::default(),
+        flags,
+        dest,
+        ctx,
+        net,
+    )
+    .await
 }
 
-async fn socket_send_with_ancillary<
-    N: SocketNetwork,
-    F: Clone,
-    D: Clone,
-    W: InotifyWatcher,
-    Net: Network<N>,
->(
-    sock: &Socket<N, F, D, W>,
+#[expect(
+    clippy::too_many_arguments,
+    reason = "carries parsed Unix ancillary and IP_PKTINFO / IPV6_PKTINFO send overrides"
+)]
+async fn socket_send_with_ancillary<R: Resources, Net: Network<R::Network> + UnixBridge<R>>(
+    sock: &ResourceSocket<R>,
     data: Vec<u8>,
-    mut ancillary: UnixAncillary<F, N, D, W>,
+    mut ancillary: ResourceAncillary<R>,
+    mut send_info: UdpSendInfo,
     flags: u32,
     dest: Option<SendDest>,
     ctx: SocketContext,
@@ -1971,6 +2293,20 @@ async fn socket_send_with_ancillary<
         };
     }
 
+    if let Some(stream) = sock.unix_bridge_stream() {
+        if dest.is_some() {
+            return Err(EISCONN);
+        }
+        return net
+            .unix_bridge_send(
+                stream.id(),
+                Bytes::from(data),
+                ancillary.rights,
+                nonblocking,
+            )
+            .await;
+    }
+
     if sock.is_tcp() {
         if let Some(res) = poll_connecting(sock, net).await {
             match res {
@@ -2015,7 +2351,7 @@ async fn socket_send_with_ancillary<
     }
 
     if let Some(udp) = sock.udp_state() {
-        let (udp_socket, remote, send_timeout) = match udp {
+        let (family, udp_socket, remote, options) = match udp {
             UdpSocket::Bound {
                 family,
                 socket,
@@ -2038,7 +2374,7 @@ async fn socket_send_with_ancillary<
                         None => return Err(EDESTADDRREQ),
                     },
                 };
-                (socket, remote, options.time(SocketTime::SendTimeout))
+                (family, socket, remote, options)
             }
             UdpSocket::Unbound { family, options } => {
                 let Some(remote) = dest else {
@@ -2055,11 +2391,37 @@ async fn socket_send_with_ancillary<
                 let (owned, local_port) = net.udp_bind(local, options.hop_limit()).await?;
                 let local_address = net.encode_ip(local.ip);
                 let bound = install_udp_lazy_bind(sock, owned, local_address, local_port);
-                (bound, remote, options.time(SocketTime::SendTimeout))
+                apply_udp_bound_options(sock, bound.id(), family, net)?;
+                (family, bound, remote, options)
             }
         };
-        let timeout = effective_timeout(send_timeout, nonblocking);
-        return match net.udp_send(udp_socket.id(), remote, &data, timeout).await {
+        if send_info.source.is_none() && send_info.ifindex.is_none() && family == SocketFamily::Ipv6
+        {
+            let sticky = options.sticky_ipv6_pktinfo();
+            if sticky.addr != [0; 16] {
+                send_info.source = Some(IpAddr::V6(sticky.addr));
+            }
+            if sticky.ifindex != 0 {
+                send_info.ifindex = Some(sticky.ifindex);
+            }
+        }
+        if let Some(src) = send_info.source
+            && src.family() != remote.ip.family()
+        {
+            return Err(EINVAL);
+        }
+        if let Some(ifindex) = send_info.ifindex
+            && ifindex != 0
+            && ifindex != IFINDEX_LO
+            && ifindex != IFINDEX_ETH0
+        {
+            return Err(ENODEV);
+        }
+        let timeout = effective_timeout(options.time(SocketTime::SendTimeout), nonblocking);
+        return match net
+            .udp_send_with_info(udp_socket.id(), remote, send_info, &data, timeout)
+            .await
+        {
             Ok(sent) => Ok(sent),
             Err(ETIMEDOUT) => Err(EAGAIN),
             Err(err) => Err(err),
@@ -2097,56 +2459,107 @@ pub(crate) struct RecvResult<F: Clone, N: SocketNetwork, D: Clone, W: InotifyWat
     pub truncated: bool,
     pub eof: bool,
     pub icmp_ttl: Option<u8>,
+    pub udp_pktinfo: Option<UdpPktInfo>,
+    pub errqueue_error: Option<UdpRecvError>,
     pub ancillary: UnixAncillary<F, N, D, W>,
+}
+
+impl<F: Clone, N: SocketNetwork, D: Clone, W: InotifyWatcher> RecvResult<F, N, D, W> {
+    fn plain(
+        data: Bytes,
+        peer: Option<RecvPeer>,
+        full_len: usize,
+        truncated: bool,
+        eof: bool,
+    ) -> Self {
+        Self {
+            data,
+            peer,
+            full_len,
+            truncated,
+            eof,
+            icmp_ttl: None,
+            udp_pktinfo: None,
+            errqueue_error: None,
+            ancillary: UnixAncillary::new(),
+        }
+    }
 }
 
 /// Core receive routine shared by `read`, `recvfrom`, `recvmsg`, `recvmmsg`
 /// and `sendfile`.
-pub(crate) async fn socket_recv<
-    N: SocketNetwork,
-    F: Clone,
-    D: Clone,
-    W: InotifyWatcher,
-    Net: Network<N>,
->(
-    sock: &Socket<N, F, D, W>,
+pub(crate) async fn socket_recv<R: Resources, Net: Network<R::Network> + UnixBridge<R>>(
+    sock: &ResourceSocket<R>,
     max_len: usize,
     flags: u32,
     net: &Net,
-) -> Result<RecvResult<F, N, D, W>, u64> {
-    socket_recv_bounded(sock, max_len, flags, None, net).await
+) -> Result<RecvResult<R::File, R::Network, R::Data, R::Inotify>, u64> {
+    socket_recv_bounded::<R, _>(
+        sock,
+        max_len,
+        flags,
+        None,
+        false,
+        UnixCredentials::default(),
+        net,
+    )
+    .await
 }
 
-async fn socket_recv_bounded<
-    N: SocketNetwork,
-    F: Clone,
-    D: Clone,
-    W: InotifyWatcher,
-    Net: Network<N>,
->(
-    sock: &Socket<N, F, D, W>,
+async fn socket_recv_bounded<R: Resources, Net: Network<R::Network> + UnixBridge<R>>(
+    sock: &ResourceSocket<R>,
     max_len: usize,
     flags: u32,
     timeout_bound: Option<u64>,
+    accept_rights: bool,
+    creds: UnixCredentials,
     net: &Net,
-) -> Result<RecvResult<F, N, D, W>, u64> {
+) -> Result<RecvResult<R::File, R::Network, R::Data, R::Inotify>, u64> {
     if flags & MSG_OOB != 0 {
         return Err(EOPNOTSUPP);
     }
-    if sock.is_shutdown_read() {
-        return Ok(RecvResult {
-            data: Bytes::new(),
-            peer: None,
-            full_len: 0,
-            truncated: false,
-            eof: true,
-            icmp_ttl: None,
-            ancillary: UnixAncillary::new(),
-        });
+    if sock.is_shutdown_read() && flags & MSG_ERRQUEUE == 0 {
+        return Ok(RecvResult::plain(Bytes::new(), None, 0, false, true));
     }
     let nonblocking = sock.is_nonblocking() || (flags & MSG_DONTWAIT != 0);
     let peek = flags & MSG_PEEK != 0;
     let waitall = flags & MSG_WAITALL != 0 && !nonblocking && !peek;
+
+    // Linux `net/ipv4/ip_sockglue.c:ip_recv_error` / `net/ipv6/datagram.c:ipv6_recv_error`:
+    // `MSG_ERRQUEUE` always returns immediately (`EAGAIN` when the queue is empty).
+    if flags & MSG_ERRQUEUE != 0 {
+        if let Some(UdpSocket::Bound { socket, .. }) = sock.udp_state() {
+            let req = u32::try_from(max_len).unwrap_or(u32::MAX);
+            match net.udp_recv_errqueue(socket.id(), req, peek).await? {
+                Some(err) => {
+                    let truncated = err.original_len > max_len;
+                    let data = if err.payload.len() > max_len {
+                        err.payload.slice(..max_len)
+                    } else {
+                        err.payload.clone()
+                    };
+                    let peer = err.peer;
+                    let original_len = err.original_len;
+                    return Ok(RecvResult {
+                        data,
+                        peer: Some(RecvPeer::Inet(peer)),
+                        full_len: original_len,
+                        truncated,
+                        eof: false,
+                        icmp_ttl: None,
+                        udp_pktinfo: None,
+                        errqueue_error: Some(err),
+                        ancillary: UnixAncillary::new(),
+                    });
+                }
+                None => {
+                    sock.note_read_drained();
+                    return Err(EAGAIN);
+                }
+            }
+        }
+        return Err(EAGAIN);
+    }
 
     if sock.is_netlink() {
         let (data, orig_len) = netlink::recv(sock, max_len, flags)?;
@@ -2158,6 +2571,8 @@ async fn socket_recv_bounded<
             truncated,
             eof: false,
             icmp_ttl: None,
+            udp_pktinfo: None,
+            errqueue_error: None,
             ancillary: UnixAncillary::new(),
         });
     }
@@ -2178,6 +2593,8 @@ async fn socket_recv_bounded<
             truncated,
             eof: false,
             icmp_ttl: None,
+            udp_pktinfo: None,
+            errqueue_error: None,
             ancillary: UnixAncillary::new(),
         });
     }
@@ -2198,6 +2615,8 @@ async fn socket_recv_bounded<
             truncated,
             eof: false,
             icmp_ttl: Some(ttl),
+            udp_pktinfo: None,
+            errqueue_error: None,
             ancillary: UnixAncillary::new(),
         });
     }
@@ -2219,19 +2638,13 @@ async fn socket_recv_bounded<
                 truncated: received.truncated,
                 eof: received.eof,
                 icmp_ttl: None,
+                udp_pktinfo: None,
+                errqueue_error: None,
                 ancillary: received.ancillary,
             });
         }
         if max_len == 0 {
-            return Ok(RecvResult {
-                data: Bytes::new(),
-                peer: None,
-                full_len: 0,
-                truncated: false,
-                eof: false,
-                icmp_ttl: None,
-                ancillary: UnixAncillary::new(),
-            });
+            return Ok(RecvResult::plain(Bytes::new(), None, 0, false, false));
         }
         let first = match sock
             .recv_pair_with_ancillary(max_len, nonblocking, peek)
@@ -2255,6 +2668,8 @@ async fn socket_recv_bounded<
                 truncated: false,
                 eof: first.eof,
                 icmp_ttl: None,
+                udp_pktinfo: None,
+                errqueue_error: None,
                 ancillary: first.ancillary,
             });
         }
@@ -2269,15 +2684,71 @@ async fn socket_recv_bounded<
             }
         }
         let len = received.len();
-        return Ok(RecvResult {
-            data: Bytes::from(received),
-            peer: None,
-            full_len: len,
-            truncated: false,
-            eof: false,
-            icmp_ttl: None,
-            ancillary: UnixAncillary::new(),
-        });
+        return Ok(RecvResult::plain(
+            Bytes::from(received),
+            None,
+            len,
+            false,
+            false,
+        ));
+    }
+
+    if let Some(stream) = sock.unix_bridge_stream() {
+        if max_len == 0 && !accept_rights {
+            return Ok(RecvResult::plain(Bytes::new(), None, 0, false, false));
+        }
+        let (first_data, first_eof, first_rights) = net
+            .unix_bridge_recv(
+                stream.id(),
+                max_len,
+                nonblocking,
+                peek,
+                accept_rights,
+                creds,
+            )
+            .await?;
+        if !waitall
+            || first_eof
+            || first_data.is_empty()
+            || !first_rights.is_empty()
+            || first_data.len() >= max_len
+        {
+            let len = first_data.len();
+            return Ok(RecvResult {
+                data: first_data,
+                peer: None,
+                full_len: len,
+                truncated: false,
+                eof: first_eof,
+                icmp_ttl: None,
+                udp_pktinfo: None,
+                errqueue_error: None,
+                ancillary: UnixAncillary {
+                    rights: first_rights,
+                    creds: None,
+                },
+            });
+        }
+        let mut received = first_data.to_vec();
+        while received.len() < max_len {
+            let need = max_len - received.len();
+            match net
+                .unix_bridge_recv(stream.id(), need, false, peek, false, creds)
+                .await
+            {
+                Ok((chunk, eof, _)) if eof || chunk.is_empty() => break,
+                Ok((chunk, _, _)) => received.extend_from_slice(&chunk),
+                Err(_) => break,
+            }
+        }
+        let len = received.len();
+        return Ok(RecvResult::plain(
+            Bytes::from(received),
+            None,
+            len,
+            false,
+            false,
+        ));
     }
 
     if sock.is_tcp() {
@@ -2298,15 +2769,7 @@ async fn socket_recv_bounded<
             return Err(ENOTCONN);
         };
         if max_len == 0 {
-            return Ok(RecvResult {
-                data: Bytes::new(),
-                peer: None,
-                full_len: 0,
-                truncated: false,
-                eof: false,
-                icmp_ttl: None,
-                ancillary: UnixAncillary::new(),
-            });
+            return Ok(RecvResult::plain(Bytes::new(), None, 0, false, false));
         }
         let timeout = effective_timeout_bounded(
             options.time(SocketTime::ReceiveTimeout),
@@ -2344,15 +2807,13 @@ async fn socket_recv_bounded<
             }
         }
         let len = received.len();
-        return Ok(RecvResult {
-            data: Bytes::from(received),
-            peer: None,
-            full_len: len,
-            truncated: false,
-            eof: len == 0,
-            icmp_ttl: None,
-            ancillary: UnixAncillary::new(),
-        });
+        return Ok(RecvResult::plain(
+            Bytes::from(received),
+            None,
+            len,
+            false,
+            len == 0,
+        ));
     }
 
     if let Some(vsock) = sock.vsock_state() {
@@ -2366,15 +2827,7 @@ async fn socket_recv_bounded<
             return Err(EOPNOTSUPP);
         }
         if max_len == 0 {
-            return Ok(RecvResult {
-                data: Bytes::new(),
-                peer: None,
-                full_len: 0,
-                truncated: false,
-                eof: false,
-                icmp_ttl: None,
-                ancillary: UnixAncillary::new(),
-            });
+            return Ok(RecvResult::plain(Bytes::new(), None, 0, false, false));
         }
         let timeout = effective_timeout_bounded(
             options.time(SocketTime::ReceiveTimeout),
@@ -2411,15 +2864,13 @@ async fn socket_recv_bounded<
             }
         }
         let len = received.len();
-        return Ok(RecvResult {
-            data: Bytes::from(received),
-            peer: None,
-            full_len: len,
-            truncated: false,
-            eof: len == 0,
-            icmp_ttl: None,
-            ancillary: UnixAncillary::new(),
-        });
+        return Ok(RecvResult::plain(
+            Bytes::from(received),
+            None,
+            len,
+            false,
+            len == 0,
+        ));
     }
 
     if let Some(udp) = sock.udp_state() {
@@ -2435,21 +2886,26 @@ async fn socket_recv_bounded<
             timeout_bound,
         );
         let req = u32::try_from(max_len).unwrap_or(u32::MAX);
-        match net.udp_receive(socket.id(), req, timeout, peek).await {
-            Ok(Some((payload, peer, original_len))) => {
-                let truncated = original_len > max_len;
-                let data = if payload.len() > max_len {
-                    payload.slice(..max_len)
+        match net
+            .udp_receive_with_pktinfo(socket.id(), req, timeout, peek)
+            .await
+        {
+            Ok(Some(packet)) => {
+                let truncated = packet.original_len > max_len;
+                let data = if packet.data.len() > max_len {
+                    packet.data.slice(..max_len)
                 } else {
-                    payload
+                    packet.data
                 };
                 return Ok(RecvResult {
                     data,
-                    peer: Some(RecvPeer::Inet(peer)),
-                    full_len: original_len,
+                    peer: Some(RecvPeer::Inet(packet.peer)),
+                    full_len: packet.original_len,
                     truncated,
                     eof: false,
                     icmp_ttl: None,
+                    udp_pktinfo: packet.pktinfo,
+                    errqueue_error: None,
                     ancillary: UnixAncillary::new(),
                 });
             }
@@ -2513,7 +2969,11 @@ async fn write_recv_peer<M: UserMemory>(
     }
 }
 
-pub(crate) async fn sendto<R: Resources, M: UserMemory, Net: Network<R::Network>>(
+pub(crate) async fn sendto<
+    R: Resources,
+    M: UserMemory,
+    Net: Network<R::Network> + UnixBridge<R>,
+>(
     descriptors: &spin::Mutex<Descriptors<R>>,
     args: [u64; 6],
     ctx: SocketContext,
@@ -2539,13 +2999,17 @@ pub(crate) async fn sendto<R: Resources, M: UserMemory, Net: Network<R::Network>
     if len > 0 && memory.read(buf_ptr, &mut data).await.is_err() {
         return errno(EFAULT);
     }
-    match socket_send(&sock, data, flags, dest, ctx, net).await {
+    match socket_send::<R, _>(&sock, data, flags, dest, ctx, net).await {
         Ok(sent) => sent as u64,
         Err(err) => errno(err),
     }
 }
 
-pub(crate) async fn recvfrom<R: Resources, M: UserMemory, Net: Network<R::Network>>(
+pub(crate) async fn recvfrom<
+    R: Resources,
+    M: UserMemory,
+    Net: Network<R::Network> + UnixBridge<R>,
+>(
     descriptors: &spin::Mutex<Descriptors<R>>,
     args: [u64; 6],
     memory: &mut M,
@@ -2565,7 +3029,7 @@ pub(crate) async fn recvfrom<R: Resources, M: UserMemory, Net: Network<R::Networ
     if len > 0 && memory.check_writable(buf_ptr, len).await.is_err() {
         return errno(EFAULT);
     }
-    let result = match socket_recv(&sock, len, flags, net).await {
+    let result = match socket_recv::<R, _>(&sock, len, flags, net).await {
         Ok(result) => result,
         Err(err) => return errno(err),
     };
@@ -2707,7 +3171,100 @@ fn parse_send_cmsgs<R: Resources>(
     Ok(ancillary)
 }
 
-async fn sendmsg_one<R: Resources, M: UserMemory, Net: Network<R::Network>>(
+/// Parses `IPPROTO_IP` / `IPPROTO_IPV6` control messages (`IP_PKTINFO`,
+/// `IPV6_PKTINFO`) from a `sendmsg` control buffer, following Linux v6.12
+/// `net/ipv4/ip_sockglue.c:ip_cmsg_send` and
+/// `net/ipv6/datagram.c:ip6_datagram_send_ctl`.
+fn parse_inet_send_cmsgs(control: &[u8], family: SocketFamily) -> Result<UdpSendInfo, u64> {
+    let mut info = UdpSendInfo::default();
+    let mut pos = 0usize;
+    while control.len().saturating_sub(pos) >= CMSG_HDR_LEN {
+        let remaining = control.len() - pos;
+        let raw_len = u64::from_le_bytes(control[pos..pos + 8].try_into().unwrap());
+        let level = i32::from_le_bytes(control[pos + 8..pos + 12].try_into().unwrap());
+        let ty = i32::from_le_bytes(control[pos + 12..pos + 16].try_into().unwrap());
+        let cmsg_len = usize::try_from(raw_len).map_err(|_| EINVAL)?;
+        if cmsg_len < CMSG_HDR_LEN || cmsg_len > remaining {
+            return Err(EINVAL);
+        }
+        let data = &control[pos + CMSG_HDR_LEN..pos + cmsg_len];
+        match (level, ty) {
+            (IPPROTO_IP, IP_PKTINFO) => {
+                if data.len() != IN_PKTINFO_LEN {
+                    return Err(EINVAL);
+                }
+                let ifindex = i32::from_le_bytes(data[0..4].try_into().unwrap());
+                if ifindex < 0 {
+                    return Err(EINVAL);
+                }
+                let spec_dst = [data[4], data[5], data[6], data[7]];
+                info.ifindex = (ifindex != 0).then_some(ifindex as u32);
+                info.source = (spec_dst != [0; 4]).then_some(IpAddr::V4(spec_dst));
+            }
+            (IPPROTO_IPV6, IPV6_PKTINFO) => {
+                if family != SocketFamily::Ipv6 || data.len() != IN6_PKTINFO_LEN {
+                    return Err(EINVAL);
+                }
+                let mut addr = [0u8; 16];
+                addr.copy_from_slice(&data[0..16]);
+                let ifindex = i32::from_le_bytes(data[16..20].try_into().unwrap());
+                if ifindex < 0 {
+                    return Err(EINVAL);
+                }
+                info.ifindex = (ifindex != 0).then_some(ifindex as u32);
+                info.source = (addr != [0; 16]).then_some(IpAddr::V6(addr));
+            }
+            _ => return Err(EINVAL),
+        }
+        let step = cmsg_align(cmsg_len).ok_or(EINVAL)?;
+        if step >= remaining {
+            break;
+        }
+        pos += step;
+    }
+    Ok(info)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "writes one aligned cmsghdr entry into user memory while tracking control offset and truncation"
+)]
+async fn write_recv_cmsg<M: UserMemory>(
+    memory: &mut M,
+    msg_control: u64,
+    msg_controllen: u64,
+    ctl_off: &mut usize,
+    out_flags: &mut u32,
+    level: i32,
+    ty: i32,
+    payload: &[u8],
+) -> Result<(), u64> {
+    let avail = usize::try_from(msg_controllen).unwrap_or(usize::MAX);
+    let rem = avail.saturating_sub(*ctl_off);
+    let cmsg_len = CMSG_HDR_LEN + payload.len();
+    if msg_control == 0 || rem < cmsg_len {
+        *out_flags |= MSG_CTRUNC;
+        return Ok(());
+    }
+    let write_len = cmsg_align(cmsg_len).unwrap_or(cmsg_len).min(rem);
+    let mut cmsg = vec![0u8; write_len];
+    cmsg[0..8].copy_from_slice(&(cmsg_len as u64).to_le_bytes());
+    cmsg[8..12].copy_from_slice(&level.to_le_bytes());
+    cmsg[12..16].copy_from_slice(&ty.to_le_bytes());
+    cmsg[CMSG_HDR_LEN..cmsg_len].copy_from_slice(payload);
+    match msg_control.checked_add(*ctl_off as u64) {
+        Some(dst) => {
+            memory.write(dst, &cmsg).await.map_err(|_| EFAULT)?;
+            *ctl_off += write_len;
+        }
+        None => {
+            *out_flags |= MSG_CTRUNC;
+        }
+    }
+    Ok(())
+}
+
+async fn sendmsg_one<R: Resources, M: UserMemory, Net: Network<R::Network> + UnixBridge<R>>(
     descriptors: &spin::Mutex<Descriptors<R>>,
     sock: &ResourceSocket<R>,
     msg_ptr: u64,
@@ -2719,7 +3276,7 @@ async fn sendmsg_one<R: Resources, M: UserMemory, Net: Network<R::Network>>(
     let hdr = read_msghdr(memory, msg_ptr).await?;
     let dest = parse_send_dest(sock, memory, hdr.msg_name, hdr.msg_namelen).await?;
     let iovecs = read_iovecs(memory, hdr.msg_iov, hdr.msg_iovlen).await?;
-    let ancillary = if hdr.msg_controllen > 0 {
+    let (ancillary, send_info) = if hdr.msg_controllen > 0 {
         let ctl_len = usize::try_from(hdr.msg_controllen).map_err(|_| ENOBUFS)?;
         if ctl_len > MAX_CONTROL_LEN {
             return Err(ENOBUFS);
@@ -2732,13 +3289,21 @@ async fn sendmsg_one<R: Resources, M: UserMemory, Net: Network<R::Network>>(
             .read(hdr.msg_control, &mut control)
             .await
             .map_err(|_| EFAULT)?;
-        if sock.is_pair() || sock.is_unix_unbound() {
-            parse_send_cmsgs::<R>(descriptors, &control, ctx)?
+        if sock.is_pair() || sock.is_unix_unbound() || sock.is_unix_bridge() {
+            (
+                parse_send_cmsgs::<R>(descriptors, &control, ctx)?,
+                UdpSendInfo::default(),
+            )
+        } else if let Some(family) = sock.family() {
+            (
+                UnixAncillary::new(),
+                parse_inet_send_cmsgs(&control, family)?,
+            )
         } else {
-            UnixAncillary::new()
+            (UnixAncillary::new(), UdpSendInfo::default())
         }
     } else {
-        UnixAncillary::new()
+        (UnixAncillary::new(), UdpSendInfo::default())
     };
     let total: usize = iovecs.iter().map(|(_, len)| *len).sum();
     let mut data = Vec::with_capacity(total);
@@ -2753,18 +3318,30 @@ async fn sendmsg_one<R: Resources, M: UserMemory, Net: Network<R::Network>>(
             .await
             .map_err(|_| EFAULT)?;
     }
-    socket_send_with_ancillary(sock, data, ancillary, flags, dest, ctx, net).await
+    socket_send_with_ancillary::<R, _>(sock, data, ancillary, send_info, flags, dest, ctx, net)
+        .await
 }
 
-async fn recvmsg_one<R: Resources, M: UserMemory, Net: Network<R::Network>>(
-    descriptors: &spin::Mutex<Descriptors<R>>,
-    sock: &ResourceSocket<R>,
+struct RecvMsgArgs {
     msg_ptr: u64,
     flags: u32,
     timeout_bound: Option<u64>,
+    creds: UnixCredentials,
+}
+
+async fn recvmsg_one<R: Resources, M: UserMemory, Net: Network<R::Network> + UnixBridge<R>>(
+    descriptors: &spin::Mutex<Descriptors<R>>,
+    sock: &ResourceSocket<R>,
+    args: RecvMsgArgs,
     memory: &mut M,
     net: &Net,
 ) -> Result<(usize, bool), u64> {
+    let RecvMsgArgs {
+        msg_ptr,
+        flags,
+        timeout_bound,
+        creds,
+    } = args;
     let hdr = read_msghdr(memory, msg_ptr).await?;
     let iovecs = read_iovecs(memory, hdr.msg_iov, hdr.msg_iovlen).await?;
     let total: usize = iovecs.iter().map(|(_, len)| *len).sum();
@@ -2774,8 +3351,16 @@ async fn recvmsg_one<R: Resources, M: UserMemory, Net: Network<R::Network>>(
         }
     }
     let cmsg_cloexec = flags & MSG_CMSG_CLOEXEC != 0;
-    let mut result =
-        socket_recv_bounded(sock, total, flags & !MSG_CMSG_CLOEXEC, timeout_bound, net).await?;
+    let mut result = socket_recv_bounded::<R, _>(
+        sock,
+        total,
+        flags & !MSG_CMSG_CLOEXEC,
+        timeout_bound,
+        true,
+        creds,
+        net,
+    )
+    .await?;
     let mut offset = 0usize;
     for (base, len) in iovecs {
         if offset >= result.data.len() {
@@ -2831,7 +3416,95 @@ async fn recvmsg_one<R: Resources, M: UserMemory, Net: Network<R::Network>>(
     let mut out_flags = (flags & MSG_CMSG_CLOEXEC) | if result.truncated { MSG_TRUNC } else { 0 };
     let mut out_controllen = 0u64;
     let mut fds_touched = !result.ancillary.rights.is_empty();
-    if let (Some(ttl), Some(icmp_state)) = (result.icmp_ttl, sock.icmp_state())
+    if let Some(err) = result.errqueue_error {
+        out_flags |= MSG_ERRQUEUE;
+        let is_v6 = err.origin == SO_EE_ORIGIN_ICMP6 || matches!(err.offender, IpAddr::V6(_));
+        let (level, ty, offender_len) = if is_v6 {
+            (IPPROTO_IPV6, IPV6_RECVERR, SOCKADDR_IN6_LEN)
+        } else {
+            (IPPROTO_IP, IP_RECVERR, SOCKADDR_IN_LEN)
+        };
+        let mut payload = [0u8; SOCK_EXTENDED_ERR_LEN + SOCKADDR_IN6_LEN];
+        payload[0..4].copy_from_slice(&err.errno.to_le_bytes());
+        payload[4] = err.origin;
+        payload[5] = err.icmp_type;
+        payload[6] = err.icmp_code;
+        payload[7] = 0;
+        payload[8..12].copy_from_slice(&err.info.to_le_bytes());
+        payload[12..16].copy_from_slice(&err.data.to_le_bytes());
+        if err.origin != SO_EE_ORIGIN_LOCAL {
+            let mut offender_raw = [0u8; SOCKADDR_IN6_LEN];
+            encode_sockaddr(
+                SocketAddr {
+                    ip: err.offender,
+                    port: 0,
+                },
+                &mut offender_raw,
+            );
+            if let IpAddr::V6(octets) = err.offender
+                && octets[0] == 0xfe
+                && (octets[1] & 0xc0) == 0x80
+            {
+                offender_raw[24..28].copy_from_slice(&err.offender_ifindex.to_le_bytes());
+            }
+            payload[SOCK_EXTENDED_ERR_LEN..SOCK_EXTENDED_ERR_LEN + offender_len]
+                .copy_from_slice(&offender_raw[..offender_len]);
+        }
+        let mut ctl_off = 0usize;
+        write_recv_cmsg(
+            memory,
+            hdr.msg_control,
+            hdr.msg_controllen,
+            &mut ctl_off,
+            &mut out_flags,
+            level,
+            ty,
+            &payload[..SOCK_EXTENDED_ERR_LEN + offender_len],
+        )
+        .await?;
+        out_controllen = ctl_off as u64;
+    } else if let Some(pktinfo) = result.udp_pktinfo {
+        let mut ctl_off = 0usize;
+        match (pktinfo.destination, pktinfo.local_address) {
+            (IpAddr::V4(dst), IpAddr::V4(spec_dst))
+                if sock.options().flag(SocketFlag::RecvPktInfoV4) =>
+            {
+                let mut payload = [0u8; IN_PKTINFO_LEN];
+                payload[0..4].copy_from_slice(&(pktinfo.ifindex as i32).to_le_bytes());
+                payload[4..8].copy_from_slice(&spec_dst);
+                payload[8..12].copy_from_slice(&dst);
+                write_recv_cmsg(
+                    memory,
+                    hdr.msg_control,
+                    hdr.msg_controllen,
+                    &mut ctl_off,
+                    &mut out_flags,
+                    IPPROTO_IP,
+                    IP_PKTINFO,
+                    &payload,
+                )
+                .await?;
+            }
+            (IpAddr::V6(dst), _) if sock.options().flag(SocketFlag::RecvPktInfoV6) => {
+                let mut payload = [0u8; IN6_PKTINFO_LEN];
+                payload[0..16].copy_from_slice(&dst);
+                payload[16..20].copy_from_slice(&(pktinfo.ifindex as i32).to_le_bytes());
+                write_recv_cmsg(
+                    memory,
+                    hdr.msg_control,
+                    hdr.msg_controllen,
+                    &mut ctl_off,
+                    &mut out_flags,
+                    IPPROTO_IPV6,
+                    IPV6_PKTINFO,
+                    &payload,
+                )
+                .await?;
+            }
+            _ => {}
+        }
+        out_controllen = ctl_off as u64;
+    } else if let (Some(ttl), Some(icmp_state)) = (result.icmp_ttl, sock.icmp_state())
         && icmp_state.recv_ttl
         && hdr.msg_control != 0
     {
@@ -2855,7 +3528,7 @@ async fn recvmsg_one<R: Resources, M: UserMemory, Net: Network<R::Network>>(
         } else {
             out_flags |= MSG_CTRUNC;
         }
-    } else if sock.is_pair() {
+    } else if sock.is_pair() || sock.is_unix_bridge() {
         // Linux `include/net/scm.h:scm_recv_unix`: emit `SCM_CREDENTIALS`
         // first (when `SO_PASSCRED` is set on the receiving socket), then
         // `SCM_RIGHTS`.
@@ -2998,7 +3671,11 @@ async fn recvmsg_one<R: Resources, M: UserMemory, Net: Network<R::Network>>(
     Ok((reported, fds_touched))
 }
 
-pub(crate) async fn sendmsg<R: Resources, M: UserMemory, Net: Network<R::Network>>(
+pub(crate) async fn sendmsg<
+    R: Resources,
+    M: UserMemory,
+    Net: Network<R::Network> + UnixBridge<R>,
+>(
     descriptors: &spin::Mutex<Descriptors<R>>,
     args: [u64; 6],
     ctx: SocketContext,
@@ -3018,9 +3695,14 @@ pub(crate) async fn sendmsg<R: Resources, M: UserMemory, Net: Network<R::Network
     }
 }
 
-pub(crate) async fn recvmsg<R: Resources, M: UserMemory, Net: Network<R::Network>>(
+pub(crate) async fn recvmsg<
+    R: Resources,
+    M: UserMemory,
+    Net: Network<R::Network> + UnixBridge<R>,
+>(
     descriptors: &spin::Mutex<Descriptors<R>>,
     args: [u64; 6],
+    ctx: SocketContext,
     memory: &mut M,
     net: &Net,
 ) -> (u64, bool) {
@@ -3031,13 +3713,30 @@ pub(crate) async fn recvmsg<R: Resources, M: UserMemory, Net: Network<R::Network
         Ok(sock) => sock,
         Err(err) => return (errno(err), false),
     };
-    match recvmsg_one::<R, _, _>(descriptors, &sock, msg_ptr, flags, None, memory, net).await {
+    match recvmsg_one::<R, _, _>(
+        descriptors,
+        &sock,
+        RecvMsgArgs {
+            msg_ptr,
+            flags,
+            timeout_bound: None,
+            creds: ctx.effective_ucred(),
+        },
+        memory,
+        net,
+    )
+    .await
+    {
         Ok((read, fds_touched)) => (read as u64, fds_touched),
         Err(err) => (errno(err), false),
     }
 }
 
-pub(crate) async fn sendmmsg<R: Resources, M: UserMemory, Net: Network<R::Network>>(
+pub(crate) async fn sendmmsg<
+    R: Resources,
+    M: UserMemory,
+    Net: Network<R::Network> + UnixBridge<R>,
+>(
     descriptors: &spin::Mutex<Descriptors<R>>,
     args: [u64; 6],
     ctx: SocketContext,
@@ -3094,10 +3793,11 @@ pub(crate) async fn sendmmsg<R: Resources, M: UserMemory, Net: Network<R::Networ
 pub(crate) async fn recvmmsg<
     R: Resources,
     M: UserMemory,
-    Net: Network<R::Network> + super::Clock,
+    Net: Network<R::Network> + UnixBridge<R> + super::Clock,
 >(
     descriptors: &spin::Mutex<Descriptors<R>>,
     args: [u64; 6],
+    ctx: SocketContext,
     memory: &mut M,
     net: &Net,
 ) -> (u64, bool) {
@@ -3162,9 +3862,12 @@ pub(crate) async fn recvmmsg<
         match recvmsg_one::<R, _, _>(
             descriptors,
             &sock,
-            entry_ptr,
-            iter_flags,
-            timeout_bound,
+            RecvMsgArgs {
+                msg_ptr: entry_ptr,
+                flags: iter_flags,
+                timeout_bound,
+                creds: ctx.effective_ucred(),
+            },
             memory,
             net,
         )
@@ -3291,6 +3994,22 @@ pub(crate) async fn shutdown<R: Resources, Net: Network<R::Network>>(
         return 0;
     }
 
+    if let Some(stream) = sock.unix_bridge_stream() {
+        if shut_rd {
+            sock.mark_shutdown_read();
+        }
+        if shut_wr {
+            sock.mark_shutdown_write();
+        }
+        if let Err(err) = net
+            .unix_bridge_shutdown(stream.id(), shut_rd, shut_wr)
+            .await
+        {
+            return errno(err);
+        }
+        return 0;
+    }
+
     if sock.is_unix_unbound() || sock.raw_ip_protocol().is_some() {
         return errno(ENOTCONN);
     }
@@ -3301,7 +4020,7 @@ pub(crate) async fn shutdown<R: Resources, Net: Network<R::Network>>(
 pub(crate) async fn sendfile<
     R: Resources,
     M: super::VirtualMemory,
-    O: Network<R::Network> + super::Stdio + super::Filesystem<R>,
+    O: Network<R::Network> + UnixBridge<R> + super::Stdio + super::Filesystem<R>,
 >(
     process: &Process<R>,
     args: [u64; 6],
@@ -3421,7 +4140,7 @@ pub(crate) async fn sendfile<
         }
         let sent = match &out_entry.descriptor {
             Descriptor::<R>::Socket(sock) => {
-                match socket_send(
+                match socket_send::<R, _>(
                     sock,
                     chunk.to_vec(),
                     0,
@@ -3632,6 +4351,60 @@ fn apply_hop_limit<N: SocketNetwork, F: Clone, D: Clone, W: InotifyWatcher, Net:
     Ok(())
 }
 
+fn apply_udp_bound_options<
+    N: SocketNetwork,
+    F: Clone,
+    D: Clone,
+    W: InotifyWatcher,
+    Net: Network<N>,
+>(
+    sock: &Socket<N, F, D, W>,
+    udp_socket: N::UdpSocket,
+    family: SocketFamily,
+    net: &Net,
+) -> Result<(), u64> {
+    let options = sock.options();
+    net.udp_set_hop_limit(udp_socket, options.hop_limit())?;
+    if options.flag(SocketFlag::RecvErrV4) {
+        net.udp_set_recverr(udp_socket, false, true)?;
+    }
+    if options.flag(SocketFlag::RecvErrV6) {
+        net.udp_set_recverr(udp_socket, true, true)?;
+    }
+    net.udp_set_pmtu_discover(
+        udp_socket,
+        options.pmtu_discover(family == SocketFamily::Ipv6),
+    )?;
+    Ok(())
+}
+
+fn ip_level_matches<N: SocketNetwork, F: Clone, D: Clone, W: InotifyWatcher>(
+    sock: &Socket<N, F, D, W>,
+    level: i32,
+) -> bool {
+    match level {
+        // Linux `net/ipv6/ipv6_sockglue.c:ipv6_setsockopt` delegates `SOL_IP`
+        // options on non-raw IPv6 sockets to `ip_setsockopt`.
+        IPPROTO_IP => {
+            sock.family() == Some(SocketFamily::Ipv4)
+                || (sock.family() == Some(SocketFamily::Ipv6) && sock.raw_ip_protocol().is_none())
+        }
+        IPPROTO_IPV6 => sock.family() == Some(SocketFamily::Ipv6),
+        _ => false,
+    }
+}
+
+fn validate_ifindex(ifindex: i32) -> Result<u32, u64> {
+    if ifindex < 0 {
+        return Err(EINVAL);
+    }
+    let idx = ifindex as u32;
+    if idx != 0 && idx != IFINDEX_LO && idx != IFINDEX_ETH0 {
+        return Err(ENODEV);
+    }
+    Ok(idx)
+}
+
 pub(crate) async fn setsockopt<R: Resources, M: UserMemory, Net: Network<R::Network>>(
     descriptors: &spin::Mutex<Descriptors<R>>,
     args: [u64; 6],
@@ -3733,6 +4506,94 @@ pub(crate) async fn setsockopt<R: Resources, M: UserMemory, Net: Network<R::Netw
             } else {
                 0
             }
+        }
+        (IPPROTO_IP, IP_PKTINFO)
+        | (IPPROTO_IP, IP_RECVERR)
+        | (IPPROTO_IPV6, IPV6_RECVPKTINFO)
+        | (IPPROTO_IPV6, IPV6_RECVERR) => {
+            if !ip_level_matches(&sock, level) {
+                return errno(ENOPROTOOPT);
+            }
+            let raw_val = if level == IPPROTO_IP {
+                read_opt_i32_or_u8(memory, optval, optlen).await
+            } else {
+                read_opt_i32(memory, optval, optlen).await
+            };
+            let val = match raw_val {
+                Ok(v) => v != 0,
+                Err(err) => return errno(err),
+            };
+            let flag = match (level, optname) {
+                (IPPROTO_IP, IP_PKTINFO) => SocketFlag::RecvPktInfoV4,
+                (IPPROTO_IP, IP_RECVERR) => SocketFlag::RecvErrV4,
+                (IPPROTO_IPV6, IPV6_RECVPKTINFO) => SocketFlag::RecvPktInfoV6,
+                (IPPROTO_IPV6, IPV6_RECVERR) => SocketFlag::RecvErrV6,
+                _ => unreachable!(),
+            };
+            if let Err(err) = sock.set_flag(flag, val) {
+                return errno(option_error_errno(err));
+            }
+            if matches!(
+                (level, optname),
+                (IPPROTO_IP, IP_RECVERR) | (IPPROTO_IPV6, IPV6_RECVERR)
+            ) && let Some(UdpSocket::Bound { socket, .. }) = sock.udp_state()
+                && let Err(err) = net.udp_set_recverr(socket.id(), level == IPPROTO_IPV6, val)
+            {
+                return errno(err);
+            }
+            0
+        }
+        (IPPROTO_IP, IP_MTU_DISCOVER) | (IPPROTO_IPV6, IPV6_MTU_DISCOVER) => {
+            if !ip_level_matches(&sock, level) {
+                return errno(ENOPROTOOPT);
+            }
+            let raw_val = if level == IPPROTO_IP {
+                read_opt_i32_or_u8(memory, optval, optlen).await
+            } else {
+                read_opt_i32(memory, optval, optlen).await
+            };
+            let val = match raw_val {
+                Ok(v) => v,
+                Err(err) => return errno(err),
+            };
+            let Some(mode) = PmtuDiscoverMode::from_i32(val) else {
+                return errno(EINVAL);
+            };
+            let is_v6 = level == IPPROTO_IPV6;
+            sock.set_pmtu_discover(is_v6, mode);
+            if let Some(UdpSocket::Bound { family, socket, .. }) = sock.udp_state()
+                && ((is_v6 && family == SocketFamily::Ipv6)
+                    || (!is_v6 && family == SocketFamily::Ipv4))
+                && let Err(err) = net.udp_set_pmtu_discover(socket.id(), mode)
+            {
+                return errno(err);
+            }
+            0
+        }
+        (IPPROTO_IPV6, IPV6_PKTINFO) => {
+            if !ip_level_matches(&sock, IPPROTO_IPV6) {
+                return errno(ENOPROTOOPT);
+            }
+            if optlen == 0 {
+                sock.set_sticky_ipv6_pktinfo(StickyIpv6PktInfo::default());
+                return 0;
+            }
+            if (optlen as usize) < IN6_PKTINFO_LEN {
+                return errno(EINVAL);
+            }
+            let mut raw = [0u8; IN6_PKTINFO_LEN];
+            if memory.read(optval, &mut raw).await.is_err() {
+                return errno(EFAULT);
+            }
+            let mut addr = [0u8; 16];
+            addr.copy_from_slice(&raw[0..16]);
+            let ifindex =
+                match validate_ifindex(i32::from_le_bytes(raw[16..20].try_into().unwrap())) {
+                    Ok(idx) => idx,
+                    Err(err) => return errno(err),
+                };
+            sock.set_sticky_ipv6_pktinfo(StickyIpv6PktInfo { addr, ifindex });
+            0
         }
         (IPPROTO_IP, IP_RECVTTL) if sock.is_icmp() => {
             let val = match read_opt_i32(memory, optval, optlen).await {
@@ -3915,7 +4776,11 @@ pub(crate) async fn setsockopt<R: Resources, M: UserMemory, Net: Network<R::Netw
                         Err(err) => return errno(err),
                     };
                     let local_address = net.encode_ip(local.ip);
-                    install_udp_lazy_bind(&sock, owned, local_address, local_port)
+                    let bound = install_udp_lazy_bind(&sock, owned, local_address, local_port);
+                    if let Err(err) = apply_udp_bound_options(&sock, bound.id(), family, net) {
+                        return errno(err);
+                    }
+                    bound
                 }
             };
             let res = if optname == IP_ADD_MEMBERSHIP {
@@ -3993,7 +4858,7 @@ pub(crate) async fn getsockopt<R: Resources, M: UserMemory, Net: Network<R::Netw
             // Linux `net/core/sock.c:cred_to_ucred`: connected `AF_UNIX`
             // sockets report peer `(pid, euid, egid)`; unconnected/non-unix
             // sockets report `{ pid: 0, uid: -1, gid: -1 }`.
-            let (pid, uid, gid) = match sock.pair_peer_credentials() {
+            let (pid, uid, gid) = match sock.unix_peer_credentials() {
                 Some(creds) => (creds.pid as i32, creds.uid, creds.gid),
                 None => (0i32, u32::MAX, u32::MAX),
             };
@@ -4129,6 +4994,76 @@ pub(crate) async fn getsockopt<R: Resources, M: UserMemory, Net: Network<R::Netw
                 Err(e) => errno(e),
             }
         }
+        (IPPROTO_IP, IP_PKTINFO)
+        | (IPPROTO_IP, IP_RECVERR)
+        | (IPPROTO_IPV6, IPV6_RECVPKTINFO)
+        | (IPPROTO_IPV6, IPV6_RECVERR) => {
+            if !ip_level_matches(&sock, level) {
+                return errno(ENOPROTOOPT);
+            }
+            let flag = match (level, optname) {
+                (IPPROTO_IP, IP_PKTINFO) => SocketFlag::RecvPktInfoV4,
+                (IPPROTO_IP, IP_RECVERR) => SocketFlag::RecvErrV4,
+                (IPPROTO_IPV6, IPV6_RECVPKTINFO) => SocketFlag::RecvPktInfoV6,
+                (IPPROTO_IPV6, IPV6_RECVERR) => SocketFlag::RecvErrV6,
+                _ => unreachable!(),
+            };
+            let val: i32 = i32::from(options.flag(flag));
+            match write_opt_bytes(memory, optval, optlen_ptr, &val.to_le_bytes()).await {
+                Ok(()) => 0,
+                Err(e) => errno(e),
+            }
+        }
+        (IPPROTO_IP, IP_MTU_DISCOVER) | (IPPROTO_IPV6, IPV6_MTU_DISCOVER) => {
+            if !ip_level_matches(&sock, level) {
+                return errno(ENOPROTOOPT);
+            }
+            let val = options.pmtu_discover(level == IPPROTO_IPV6).as_i32();
+            match write_opt_bytes(memory, optval, optlen_ptr, &val.to_le_bytes()).await {
+                Ok(()) => 0,
+                Err(e) => errno(e),
+            }
+        }
+        (IPPROTO_IPV6, IPV6_PKTINFO) => {
+            if !ip_level_matches(&sock, IPPROTO_IPV6) {
+                return errno(ENOPROTOOPT);
+            }
+            let sticky = options.sticky_ipv6_pktinfo();
+            let mut raw = [0u8; IN6_PKTINFO_LEN];
+            raw[0..16].copy_from_slice(&sticky.addr);
+            raw[16..20].copy_from_slice(&(sticky.ifindex as i32).to_le_bytes());
+            match write_opt_bytes(memory, optval, optlen_ptr, &raw).await {
+                Ok(()) => 0,
+                Err(e) => errno(e),
+            }
+        }
+        (IPPROTO_IP, IP_MTU) | (IPPROTO_IPV6, IPV6_MTU) => {
+            if !ip_level_matches(&sock, level) {
+                return errno(ENOPROTOOPT);
+            }
+            let mtu = if let Some(udp) = sock.udp_state() {
+                match udp {
+                    UdpSocket::Bound {
+                        socket,
+                        peer: Some(_),
+                        ..
+                    } => match net.udp_mtu(socket.id()) {
+                        Ok(Some(mtu)) => mtu as i32,
+                        Ok(None) => return errno(ENOTCONN),
+                        Err(err) => return errno(err),
+                    },
+                    _ => return errno(ENOTCONN),
+                }
+            } else if let Some(TcpSocket::Connected { .. }) = sock.tcp_state() {
+                1500
+            } else {
+                return errno(ENOTCONN);
+            };
+            match write_opt_bytes(memory, optval, optlen_ptr, &mtu.to_le_bytes()).await {
+                Ok(()) => 0,
+                Err(e) => errno(e),
+            }
+        }
         (IPPROTO_IP, IP_RECVTTL) | (IPPROTO_IPV6, IPV6_RECVHOPLIMIT) if sock.is_icmp() => {
             let enabled = sock.icmp_state().is_some_and(|slot| slot.recv_ttl);
             match write_opt_bytes(
@@ -4194,6 +5129,32 @@ pub(crate) async fn socket_epoll_ready<
         return ready & (interest | EPOLLERR | EPOLLHUP);
     }
 
+    if let Some(stream) = sock.unix_bridge_stream() {
+        let ready = match net.unix_bridge_readiness(stream.id()).await {
+            Ok(state) => {
+                let mut mask = 0;
+                if state.readable || sock.is_shutdown_read() {
+                    mask |= EPOLLIN;
+                }
+                if state.writable && !sock.is_shutdown_write() {
+                    mask |= EPOLLOUT;
+                }
+                if state.hangup {
+                    mask |= EPOLLIN | EPOLLRDHUP;
+                    if sock.is_shutdown_write() || !state.writable {
+                        mask |= EPOLLHUP;
+                    }
+                }
+                if state.error {
+                    mask |= EPOLLERR;
+                }
+                mask
+            }
+            Err(_) => EPOLLERR | EPOLLHUP,
+        };
+        return ready & (interest | EPOLLERR | EPOLLHUP);
+    }
+
     if let Some(res) = poll_connecting(sock, net).await {
         return match res {
             Ok(ConnectProgress::Pending) => 0,
@@ -4252,6 +5213,9 @@ pub(crate) async fn socket_epoll_ready<
                     }
                     if state.writable {
                         mask |= EPOLLOUT;
+                    }
+                    if state.error {
+                        mask |= EPOLLERR;
                     }
                     mask
                 }

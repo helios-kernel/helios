@@ -3062,6 +3062,7 @@ mod tests {
 
     impl_unit_slot!(
         rpc_ipc::Endpoint,
+        rpc_ipc::Connector,
         rpc_programs::Container,
         rpc_net::TcpListener,
         rpc_net::TcpStream,
@@ -3244,6 +3245,7 @@ mod tests {
     impl rpc_programs::RpcHandler for TestPrograms {
         type Child = String;
         type Container = ();
+        type Connector = ();
         type Endpoint = ();
         type TcpListener = ();
         type TcpStream = ();
@@ -3345,7 +3347,7 @@ mod tests {
 
         async fn create_container(
             &self,
-            _config: ContainerConfig<Self::Endpoint>,
+            _config: ContainerConfig<Self::Endpoint, Self::Connector>,
         ) -> Result<Self::Container, SpawnError> {
             Ok(())
         }
@@ -3958,6 +3960,7 @@ mod tests {
 
         impl_full_unit_slot!(
             rpc_ipc::Endpoint,
+            rpc_ipc::Connector,
             rpc_programs::Container,
             rpc_net::TcpListener,
             rpc_net::TcpStream,
@@ -4296,6 +4299,7 @@ mod tests {
         impl rpc_programs::RpcHandler for FullPrograms {
             type Child = String;
             type Container = ();
+            type Connector = ();
             type Endpoint = ();
             type TcpListener = ();
             type TcpStream = ();
@@ -4399,7 +4403,7 @@ mod tests {
             }
             async fn create_container(
                 &self,
-                _config: ContainerConfig<Self::Endpoint>,
+                _config: ContainerConfig<Self::Endpoint, Self::Connector>,
             ) -> Result<Self::Container, SpawnError> {
                 Ok(())
             }

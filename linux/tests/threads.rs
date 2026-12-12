@@ -35,7 +35,8 @@ async fn dispatch<
         + Filesystem<NoBacking>
         + Tty
         + helios_linux::syscall::Network<helios_unix::NoNetwork>
-        + helios_linux::syscall::Drm<NoBacking>,
+        + helios_linux::syscall::Drm<NoBacking>
+        + helios_linux::syscall::UnixBridge<NoBacking>,
 >(
     process: &mut Process<NoBacking>,
     call: Call,
@@ -340,6 +341,7 @@ impl System for Platform {
 impl helios_linux::syscall::Filesystem<NoBacking> for Platform {}
 impl helios_linux::syscall::Tty for Platform {}
 impl helios_linux::syscall::Drm<NoBacking> for Platform {}
+impl helios_linux::syscall::UnixBridge<NoBacking> for Platform {}
 
 fn drive<T>(future: impl Future<Output = T>) -> T {
     let mut future = std::pin::pin!(future);

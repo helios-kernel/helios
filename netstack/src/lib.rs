@@ -62,21 +62,24 @@ pub use ndp::{
 };
 pub use packet::{
     ArpOperation, ArpPacket, EthernetFrame, EthernetProtocol, Icmpv4DestinationUnreachableCode,
-    Icmpv4Echo, Icmpv4Packet, Icmpv6DestinationUnreachableCode, Icmpv6Echo, Icmpv6Packet,
-    Icmpv6PacketTooBig, Icmpv6RouterAdvertisement, IpProtocol, Ipv4Packet, Ipv6Packet,
-    MAX_TCP_SACK_BLOCKS, NdpOption, NdpOptionIter, NdpOptions, NdpPrefixInformation,
-    NdpRecursiveDnsServers, TcpFlags, TcpHeader, TcpHeaderOptions, TcpOptions, TcpPacket,
-    TcpSackBlock, TcpSackBlocks, TcpTimestampOption, TransportChecksum, TransportPorts, UdpPacket,
+    Icmpv4Echo, Icmpv4Packet, Icmpv4TimeExceeded, Icmpv6DestinationUnreachableCode, Icmpv6Echo,
+    Icmpv6Packet, Icmpv6PacketTooBig, Icmpv6RouterAdvertisement, Icmpv6TimeExceeded, IpProtocol,
+    Ipv4Packet, Ipv6Packet, MAX_TCP_SACK_BLOCKS, NdpOption, NdpOptionIter, NdpOptions,
+    NdpPrefixInformation, NdpRecursiveDnsServers, TcpFlags, TcpHeader, TcpHeaderOptions,
+    TcpOptions, TcpPacket, TcpSackBlock, TcpSackBlocks, TcpTimestampOption, TransportChecksum,
+    TransportPorts, UdpPacket,
 };
 pub use secret::StackSecret;
 pub use stack::{
-    DEFAULT_TCP_LISTEN_BACKLOG, DhcpLease, DnsQueryId, IcmpEchoKey, IcmpEchoReply,
-    Ipv4MulticastMembership, MAX_ICMP_ECHO_EXCHANGES, MAX_IPV4_MULTICAST_MEMBERSHIPS,
-    MAX_OUTBOUND_FRAMES, MAX_UDP_RX, MAX_UDP_SOCKETS, NeighborCache, NeighborEntry, NeighborState,
-    OutboundBatchStatus, Route, RouteTable, RxChecksumOffload, SocketId, Stack, StackConfig,
-    StackEvent, StackInstant, TcpAccept, TcpCloseOutcome, TcpConnectState, TcpConnectTerminalError,
+    DEFAULT_TCP_LISTEN_BACKLOG, DhcpLease, DnsQueryId, IFINDEX_ETH0, IFINDEX_LO, IcmpEchoKey,
+    IcmpEchoReply, Ipv4MulticastMembership, MAX_ICMP_ECHO_EXCHANGES,
+    MAX_IPV4_MULTICAST_MEMBERSHIPS, MAX_OUTBOUND_FRAMES, MAX_UDP_ERROR_QUEUE, MAX_UDP_RX,
+    MAX_UDP_SOCKETS, NeighborCache, NeighborEntry, NeighborState, OutboundBatchStatus,
+    PmtuDiscover, Route, RouteTable, RxChecksumOffload, SocketId, Stack, StackConfig, StackEvent,
+    StackInstant, TcpAccept, TcpCloseOutcome, TcpConnectState, TcpConnectTerminalError,
     TcpListenBacklog, TcpReadIntoState, TcpReadState, TcpSendState, TcpStackCounters, UdpEgress,
-    UdpEndpoint, UdpPayload, UdpReceive, UdpSocketBinding, UdpSocketError, UdpSocketId,
+    UdpEndpoint, UdpErrorOrigin, UdpExtendedError, UdpExtendedErrorKind, UdpPayload, UdpReceive,
+    UdpSocketBinding, UdpSocketError, UdpSocketId,
 };
 pub use tcp::{TCP_RECEIVE_WINDOW_BYTES, TCP_TRANSMIT_BUFFER_BYTES};
 pub use tcp::{
@@ -975,6 +978,9 @@ pub enum StackError {
     /// No local address can route the requested destination.
     #[error("network destination is unroutable")]
     Unroutable,
+    /// A requested local source address or interface is not owned by this host.
+    #[error("requested local address is not available")]
+    AddressNotAvailable,
     /// Socket local and remote address families are inconsistent.
     #[error("network socket address families do not match")]
     AddressFamilyMismatch,

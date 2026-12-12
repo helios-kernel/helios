@@ -396,6 +396,15 @@ impl Blob {
             .map_err(GpuError::from)
     }
 
+    /// Export a presentation-only [`crate::image::ImageBuffer`] retaining this
+    /// blob's storage independently of the originating GPU session.
+    pub fn export_buffer(&self) -> Result<crate::image::ImageBuffer, GpuError> {
+        self.raw
+            .export_buffer()
+            .map(crate::image::ImageBuffer::from)
+            .map_err(GpuError::from)
+    }
+
     /// The virtio resource id the device knows this blob by, which a
     /// renderer's own protocol names it with.
     pub fn resource_id(&self) -> u32 {

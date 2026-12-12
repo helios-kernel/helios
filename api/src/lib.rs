@@ -28,7 +28,12 @@ pub mod display;
 mod error;
 #[cfg(feature = "fs")]
 pub mod fs;
-#[cfg(any(feature = "display", feature = "gpu", feature = "surface"))]
+#[cfg(any(
+    feature = "display",
+    feature = "gpu",
+    feature = "ipc",
+    feature = "surface"
+))]
 pub mod image;
 
 #[cfg(feature = "gpu")]

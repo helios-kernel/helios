@@ -42,19 +42,23 @@ pub use crate::abi::{Abi, Operation};
 pub use crate::seccomp::SeccompTrap;
 pub use crate::signal_frame::SignalFrameError;
 pub use drm::{
-    DMA_BUF_IOCTL_EXPORT_SYNC_FILE, DMA_BUF_IOCTL_SYNC, DMA_BUF_SYNC_END, DMA_BUF_SYNC_READ,
-    DMA_BUF_SYNC_RW, DMA_BUF_SYNC_WRITE, DRM_CAP_DUMB_BUFFER, DRM_CAP_PRIME, DRM_CAP_SYNCOBJ,
-    DRM_CAP_SYNCOBJ_TIMELINE, DRM_CAP_TIMESTAMP_MONOTONIC, DRM_CLOEXEC, DRM_IOCTL_GEM_CLOSE,
-    DRM_IOCTL_GET_CAP, DRM_IOCTL_PRIME_FD_TO_HANDLE, DRM_IOCTL_PRIME_HANDLE_TO_FD,
-    DRM_IOCTL_SYNCOBJ_CREATE, DRM_IOCTL_SYNCOBJ_DESTROY, DRM_IOCTL_SYNCOBJ_EVENTFD,
-    DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, DRM_IOCTL_SYNCOBJ_QUERY,
-    DRM_IOCTL_SYNCOBJ_RESET, DRM_IOCTL_SYNCOBJ_SIGNAL, DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL,
-    DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, DRM_IOCTL_SYNCOBJ_TRANSFER, DRM_IOCTL_SYNCOBJ_WAIT,
-    DRM_IOCTL_VERSION, DRM_IOCTL_VIRTGPU_CONTEXT_INIT, DRM_IOCTL_VIRTGPU_EXECBUFFER,
-    DRM_IOCTL_VIRTGPU_GET_CAPS, DRM_IOCTL_VIRTGPU_GETPARAM, DRM_IOCTL_VIRTGPU_MAP,
-    DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB, DRM_IOCTL_VIRTGPU_RESOURCE_INFO,
-    DRM_IOCTL_VIRTGPU_WAIT, DRM_PRIME_CAP_EXPORT, DRM_PRIME_CAP_IMPORT, DRM_RDWR,
-    DRM_SYNCOBJ_CREATE_SIGNALED, DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE,
+    DMA_BUF_IOCTL_EXPORT_SYNC_FILE, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, DMA_BUF_IOCTL_SYNC,
+    DMA_BUF_SYNC_END, DMA_BUF_SYNC_READ, DMA_BUF_SYNC_RW, DMA_BUF_SYNC_WRITE,
+    DRM_CAP_ADDFB2_MODIFIERS, DRM_CAP_ASYNC_PAGE_FLIP, DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP,
+    DRM_CAP_CRTC_IN_VBLANK_EVENT, DRM_CAP_CURSOR_HEIGHT, DRM_CAP_CURSOR_WIDTH, DRM_CAP_DUMB_BUFFER,
+    DRM_CAP_DUMB_PREFER_SHADOW, DRM_CAP_DUMB_PREFERRED_DEPTH, DRM_CAP_PAGE_FLIP_TARGET,
+    DRM_CAP_PRIME, DRM_CAP_SYNCOBJ, DRM_CAP_SYNCOBJ_TIMELINE, DRM_CAP_TIMESTAMP_MONOTONIC,
+    DRM_CAP_VBLANK_HIGH_CRTC, DRM_CLOEXEC, DRM_IOCTL_GEM_CLOSE, DRM_IOCTL_GET_CAP,
+    DRM_IOCTL_PRIME_FD_TO_HANDLE, DRM_IOCTL_PRIME_HANDLE_TO_FD, DRM_IOCTL_SYNCOBJ_CREATE,
+    DRM_IOCTL_SYNCOBJ_DESTROY, DRM_IOCTL_SYNCOBJ_EVENTFD, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE,
+    DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, DRM_IOCTL_SYNCOBJ_QUERY, DRM_IOCTL_SYNCOBJ_RESET,
+    DRM_IOCTL_SYNCOBJ_SIGNAL, DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL, DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT,
+    DRM_IOCTL_SYNCOBJ_TRANSFER, DRM_IOCTL_SYNCOBJ_WAIT, DRM_IOCTL_VERSION,
+    DRM_IOCTL_VIRTGPU_CONTEXT_INIT, DRM_IOCTL_VIRTGPU_EXECBUFFER, DRM_IOCTL_VIRTGPU_GET_CAPS,
+    DRM_IOCTL_VIRTGPU_GETPARAM, DRM_IOCTL_VIRTGPU_MAP, DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB,
+    DRM_IOCTL_VIRTGPU_RESOURCE_INFO, DRM_IOCTL_VIRTGPU_WAIT, DRM_PRIME_CAP_EXPORT,
+    DRM_PRIME_CAP_IMPORT, DRM_RDWR, DRM_SYNCOBJ_CREATE_SIGNALED,
+    DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE,
     DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE, DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED,
     DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE,
     DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, Drm, DrmBlobCreateRequest, DrmBlobCreateResponse,
@@ -104,9 +108,10 @@ pub use signal::{ProcessSignals, SignalDelivery, SyscallRestart, ThreadSignalSlo
 pub use socket::{
     AcceptedVsockStream, ConnectProgress, EADDRINUSE, EADDRNOTAVAIL, EAFNOSUPPORT, EAGAIN,
     EALREADY, ECONNABORTED, ECONNREFUSED, ECONNRESET, EDESTADDRREQ, EHOSTUNREACH, EINPROGRESS,
-    EISCONN, EMSGSIZE, ENETDOWN, ENETUNREACH, ENOPROTOOPT, ENOTCONN, ENOTSOCK, EPIPE,
-    EPROTONOSUPPORT, EPROTOTYPE, ETIMEDOUT, IpAddr, Ipv4InterfaceAddress, Ipv4RouteEntry, Network,
-    PacketFrameData, SocketAddr, SocketReady,
+    EISCONN, EMSGSIZE, ENETDOWN, ENETUNREACH, ENOENT, ENOPROTOOPT, ENOTCONN, ENOTSOCK, EOPNOTSUPP,
+    EPIPE, EPROTONOSUPPORT, EPROTOTYPE, ETIMEDOUT, IpAddr, Ipv4InterfaceAddress, Ipv4RouteEntry,
+    Network, PacketFrameData, SocketAddr, SocketReady, UdpPktInfo, UdpRecvError, UdpRecvPacket,
+    UdpSendInfo, UnixBridge,
 };
 pub use system::{
     CAP_CHOWN, CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FOWNER, CAP_FSETID, CAP_FULL_SET,
@@ -724,10 +729,9 @@ const ENOMEM: u64 = 12;
 const EACCES: u64 = 13;
 const EFAULT: u64 = 14;
 pub const ENODEV: u64 = 19;
-const EINVAL: u64 = 22;
+pub const EINVAL: u64 = 22;
 const ENOTTY: u64 = 25;
 const ENOSYS: u64 = 38;
-const EOPNOTSUPP: u64 = 95;
 const MAX_RW_COUNT: u64 = 0x7fff_f000; // Linux INT_MAX rounded down to a page.
 
 struct GroupLifecycle {
@@ -1540,7 +1544,7 @@ pub async fn dispatch<
     R: Resources,
     M: VirtualMemory,
     T: Thread<R>,
-    O: Stdio + Clock + System + Filesystem<R> + Tty + Network<R::Network> + Drm<R>,
+    O: Stdio + Clock + System + Filesystem<R> + Tty + Network<R::Network> + UnixBridge<R> + Drm<R>,
 >(
     process: &mut Process<R>,
     call: Call,
@@ -2412,7 +2416,7 @@ async fn dispatch_wait_signal<
 async fn dispatch_fs_io<
     R: Resources,
     M: VirtualMemory,
-    O: Stdio + Clock + System + Filesystem<R> + Tty + Network<R::Network> + Drm<R>,
+    O: Stdio + Clock + System + Filesystem<R> + Tty + Network<R::Network> + UnixBridge<R> + Drm<R>,
 >(
     operation: Operation,
     process: &mut Process<R>,
@@ -2516,7 +2520,7 @@ async fn dispatch_fs_io<
 async fn dispatch_fs_extra<
     R: Resources,
     M: VirtualMemory,
-    O: Stdio + Clock + System + Filesystem<R> + Tty + Network<R::Network> + Drm<R>,
+    O: Stdio + Clock + System + Filesystem<R> + Tty + Network<R::Network> + UnixBridge<R> + Drm<R>,
 >(
     operation: Operation,
     process: &mut Process<R>,
@@ -2744,7 +2748,7 @@ async fn dispatch_fs_xattr_links<
 async fn dispatch_socket<
     R: Resources,
     M: VirtualMemory,
-    O: Stdio + Clock + System + Filesystem<R> + Tty + Network<R::Network> + Drm<R>,
+    O: Stdio + Clock + System + Filesystem<R> + Tty + Network<R::Network> + UnixBridge<R> + Drm<R>,
 >(
     operation: Operation,
     process: &mut Process<R>,
@@ -2788,10 +2792,12 @@ async fn dispatch_socket<
             }
         }
         Operation::Connect => {
+            let cwd = process.shared.cwd.lock().clone();
             match process
                 .signals
                 .interruptible(socket::connect::<R, _, _>(
                     &process.shared.descriptors,
+                    &cwd,
                     arguments,
                     memory,
                     output,
@@ -2860,11 +2866,13 @@ async fn dispatch_socket<
             }
         }
         Operation::Recvmsg => {
+            let ctx = socket_context(process);
             match process
                 .signals
                 .interruptible(socket::recvmsg::<R, _, _>(
                     &process.shared.descriptors,
                     arguments,
+                    ctx,
                     memory,
                     output,
                 ))
@@ -2892,9 +2900,15 @@ async fn dispatch_socket<
             .await,
         ),
         Operation::Recvmmsg => {
-            let (res, fds_touched) =
-                socket::recvmmsg::<R, _, _>(&process.shared.descriptors, arguments, memory, output)
-                    .await;
+            let ctx = socket_context(process);
+            let (res, fds_touched) = socket::recvmmsg::<R, _, _>(
+                &process.shared.descriptors,
+                arguments,
+                ctx,
+                memory,
+                output,
+            )
+            .await;
             if fds_touched {
                 process.sync_memfds(output);
                 output.reap_memfds();
@@ -2939,7 +2953,7 @@ async fn dispatch_socket<
 async fn read<
     R: Resources,
     M: UserMemory,
-    O: Stdio + Clock + System + Filesystem<R> + Network<R::Network>,
+    O: Stdio + Clock + System + Filesystem<R> + Network<R::Network> + UnixBridge<R>,
 >(
     process: &Process<R>,
     args: [u64; 6],
@@ -2971,15 +2985,17 @@ async fn read<
         if memory.check_writable(args[1], limit).await.is_err() {
             return SyscallOutcome::Return(errno(EFAULT));
         }
-        return SyscallOutcome::Return(match socket::socket_recv(sock, limit, 0, output).await {
-            Ok(recv) => {
-                if !recv.data.is_empty() && memory.write(args[1], &recv.data).await.is_err() {
-                    return SyscallOutcome::Return(errno(EFAULT));
+        return SyscallOutcome::Return(
+            match socket::socket_recv::<R, _>(sock, limit, 0, output).await {
+                Ok(recv) => {
+                    if !recv.data.is_empty() && memory.write(args[1], &recv.data).await.is_err() {
+                        return SyscallOutcome::Return(errno(EFAULT));
+                    }
+                    recv.data.len() as u64
                 }
-                recv.data.len() as u64
-            }
-            Err(err) => errno(err),
-        });
+                Err(err) => errno(err),
+            },
+        );
     }
     if matches!(entry.descriptor, Descriptor::<R>::Stdin { .. }) {
         let limit = args[2].min(MAX_RW_COUNT) as usize;
@@ -3057,7 +3073,7 @@ fn socket_context<R: Resources>(process: &Process<R>) -> socket::SocketContext {
 async fn write<
     R: Resources,
     M: VirtualMemory,
-    O: Stdio + System + Filesystem<R> + Network<R::Network>,
+    O: Stdio + System + Filesystem<R> + Network<R::Network> + UnixBridge<R>,
 >(
     process: &Process<R>,
     args: [u64; 6],
@@ -3102,7 +3118,7 @@ async fn write<
         }
         let ctx = socket_context(process);
         return SyscallOutcome::Return(
-            match socket::socket_send(sock, data, 0, None, ctx, output).await {
+            match socket::socket_send::<R, _>(sock, data, 0, None, ctx, output).await {
                 Ok(written) => written as u64,
                 Err(err) => errno(err),
             },

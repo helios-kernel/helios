@@ -22,33 +22,33 @@ use helios_hal::native::SharedDeviceMapping;
 use helios_hal::vmm::PageFlags;
 use helios_linux::abi::Abi;
 use helios_linux::syscall::{
-    Call, Clock, Credentials, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, DMA_BUF_IOCTL_SYNC, DMA_BUF_SYNC_END,
-    DMA_BUF_SYNC_RW, DRM_CAP_PRIME, DRM_CAP_SYNCOBJ, DRM_CAP_SYNCOBJ_TIMELINE,
-    DRM_CAP_TIMESTAMP_MONOTONIC, DRM_CLOEXEC, DRM_IOCTL_GEM_CLOSE, DRM_IOCTL_GET_CAP,
-    DRM_IOCTL_PRIME_FD_TO_HANDLE, DRM_IOCTL_PRIME_HANDLE_TO_FD, DRM_IOCTL_SYNCOBJ_CREATE,
-    DRM_IOCTL_SYNCOBJ_DESTROY, DRM_IOCTL_SYNCOBJ_EVENTFD, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE,
-    DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, DRM_IOCTL_SYNCOBJ_QUERY, DRM_IOCTL_SYNCOBJ_RESET,
-    DRM_IOCTL_SYNCOBJ_SIGNAL, DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL, DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT,
-    DRM_IOCTL_SYNCOBJ_TRANSFER, DRM_IOCTL_SYNCOBJ_WAIT, DRM_IOCTL_VERSION,
-    DRM_IOCTL_VIRTGPU_CONTEXT_INIT, DRM_IOCTL_VIRTGPU_EXECBUFFER, DRM_IOCTL_VIRTGPU_GET_CAPS,
-    DRM_IOCTL_VIRTGPU_GETPARAM, DRM_IOCTL_VIRTGPU_MAP, DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB,
-    DRM_IOCTL_VIRTGPU_RESOURCE_INFO, DRM_IOCTL_VIRTGPU_WAIT, DRM_PRIME_CAP_EXPORT,
-    DRM_PRIME_CAP_IMPORT, DRM_RDWR, DRM_SYNCOBJ_CREATE_SIGNALED,
-    DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE,
+    Call, Clock, Credentials, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, DMA_BUF_IOCTL_IMPORT_SYNC_FILE,
+    DMA_BUF_IOCTL_SYNC, DMA_BUF_SYNC_END, DMA_BUF_SYNC_RW, DRM_CAP_PRIME, DRM_CAP_SYNCOBJ,
+    DRM_CAP_SYNCOBJ_TIMELINE, DRM_CAP_TIMESTAMP_MONOTONIC, DRM_CLOEXEC, DRM_IOCTL_GEM_CLOSE,
+    DRM_IOCTL_GET_CAP, DRM_IOCTL_PRIME_FD_TO_HANDLE, DRM_IOCTL_PRIME_HANDLE_TO_FD,
+    DRM_IOCTL_SYNCOBJ_CREATE, DRM_IOCTL_SYNCOBJ_DESTROY, DRM_IOCTL_SYNCOBJ_EVENTFD,
+    DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, DRM_IOCTL_SYNCOBJ_QUERY,
+    DRM_IOCTL_SYNCOBJ_RESET, DRM_IOCTL_SYNCOBJ_SIGNAL, DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL,
+    DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, DRM_IOCTL_SYNCOBJ_TRANSFER, DRM_IOCTL_SYNCOBJ_WAIT,
+    DRM_IOCTL_VERSION, DRM_IOCTL_VIRTGPU_CONTEXT_INIT, DRM_IOCTL_VIRTGPU_EXECBUFFER,
+    DRM_IOCTL_VIRTGPU_GET_CAPS, DRM_IOCTL_VIRTGPU_GETPARAM, DRM_IOCTL_VIRTGPU_MAP,
+    DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB, DRM_IOCTL_VIRTGPU_RESOURCE_INFO,
+    DRM_IOCTL_VIRTGPU_WAIT, DRM_PRIME_CAP_EXPORT, DRM_PRIME_CAP_IMPORT, DRM_RDWR,
+    DRM_SYNCOBJ_CREATE_SIGNALED, DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE,
     DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE, DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED,
-    DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, Denied, Drm,
-    DrmBlobCreateRequest, DrmBlobCreateResponse, DrmContextInitParam, DrmDeviceMap, DrmError,
-    DrmExecbufferRequest, DrmFdKind, DrmPollState, DrmResourceInfo, DrmSyncFenceInfo,
-    DrmSyncFileInfo, DrmVersionInfo, Filesystem, MapError, MemoryFault, MemoryTotals, Network,
-    Process, READY_IN, Region, Resources, SYNC_IOC_FILE_INFO, SYNC_IOC_MERGE, SpawnError,
-    SpawnedProcess, SpawnedThread, Start, Stdio, Stream, SyscallOutcome, System, Thread, Tty,
-    UserMemory, VIRTGPU_BLOB_FLAG_USE_MAPPABLE, VIRTGPU_BLOB_FLAG_USE_SHAREABLE,
-    VIRTGPU_BLOB_MEM_HOST3D, VIRTGPU_CONTEXT_PARAM_CAPSET_ID, VIRTGPU_CONTEXT_PARAM_DEBUG_NAME,
-    VIRTGPU_CONTEXT_PARAM_NUM_RINGS, VIRTGPU_CONTEXT_PARAM_POLL_RINGS_MASK,
-    VIRTGPU_EXECBUF_FENCE_FD_IN, VIRTGPU_EXECBUF_FENCE_FD_OUT, VIRTGPU_EXECBUF_RING_IDX,
-    VIRTGPU_EXECBUF_SYNCOBJ_RESET, VIRTGPU_PARAM_3D_FEATURES, VIRTGPU_PARAM_BLOB_ALIGNMENT,
-    VIRTGPU_PARAM_SUPPORTED_CAPSET_IDS, VIRTGPU_WAIT_NOWAIT, VirtualMemory, WriteError, dispatch,
-    standard_streams,
+    DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE,
+    DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, Denied, Drm, DrmBlobCreateRequest,
+    DrmBlobCreateResponse, DrmContextInitParam, DrmDeviceMap, DrmError, DrmExecbufferRequest,
+    DrmFdKind, DrmPollState, DrmResourceInfo, DrmSyncFenceInfo, DrmSyncFileInfo, DrmVersionInfo,
+    Filesystem, MapError, MemoryFault, MemoryTotals, Network, Process, READY_IN, Region, Resources,
+    SYNC_IOC_FILE_INFO, SYNC_IOC_MERGE, SpawnError, SpawnedProcess, SpawnedThread, Start, Stdio,
+    Stream, SyscallOutcome, System, Thread, Tty, UserMemory, VIRTGPU_BLOB_FLAG_USE_MAPPABLE,
+    VIRTGPU_BLOB_FLAG_USE_SHAREABLE, VIRTGPU_BLOB_MEM_HOST3D, VIRTGPU_CONTEXT_PARAM_CAPSET_ID,
+    VIRTGPU_CONTEXT_PARAM_DEBUG_NAME, VIRTGPU_CONTEXT_PARAM_NUM_RINGS,
+    VIRTGPU_CONTEXT_PARAM_POLL_RINGS_MASK, VIRTGPU_EXECBUF_FENCE_FD_IN,
+    VIRTGPU_EXECBUF_FENCE_FD_OUT, VIRTGPU_EXECBUF_RING_IDX, VIRTGPU_EXECBUF_SYNCOBJ_RESET,
+    VIRTGPU_PARAM_3D_FEATURES, VIRTGPU_PARAM_BLOB_ALIGNMENT, VIRTGPU_PARAM_SUPPORTED_CAPSET_IDS,
+    VIRTGPU_WAIT_NOWAIT, VirtualMemory, WriteError, dispatch, standard_streams,
 };
 use helios_sync::Notify;
 use helios_unix::{EventFd, FileDescriptor, FileDescriptorEntry, NoNetwork, OpenFile};
@@ -516,6 +516,8 @@ fn fake_device_mapping(base: u64, bytes: u64) -> Arc<SharedDeviceMapping> {
     Arc::new(unsafe { SharedDeviceMapping::new(region, None, NonNull::dangling(), noop_drop) })
 }
 
+impl helios_linux::syscall::UnixBridge<MockResources> for MockHost {}
+
 impl Drm<MockResources> for MockHost {
     fn drm_fd_kind(&self, file: &MockFile) -> Option<DrmFdKind> {
         Some(match *file {
@@ -900,6 +902,21 @@ impl Drm<MockResources> for MockHost {
         Ok(MockFile::SyncFile { id })
     }
 
+    fn dmabuf_import_sync_file(
+        &self,
+        file: &MockFile,
+        _flags: u32,
+        sync_file: &MockFile,
+    ) -> Result<(), DrmError> {
+        if !matches!(file, MockFile::DmaBuf { .. }) {
+            return Err(DrmError::NotTty);
+        }
+        if !matches!(sync_file, MockFile::SyncFile { .. }) {
+            return Err(DrmError::Invalid);
+        }
+        Ok(())
+    }
+
     fn sync_file_info(&self, file: &MockFile) -> Result<DrmSyncFileInfo, DrmError> {
         let MockFile::SyncFile { id } = *file else {
             return Err(DrmError::NotTty);
@@ -966,6 +983,16 @@ fn make_process(abi: Abi) -> (Process<MockResources>, u64) {
         },
     );
     (proc, fd as u64)
+}
+
+fn install_mock_fd(proc: &mut Process<MockResources>, file: MockFile) -> u64 {
+    proc.descriptors_handle()
+        .lock()
+        .insert_entry(FileDescriptorEntry::new(
+            FileDescriptor::File(OpenFile::new(file)),
+            true,
+        ))
+        .unwrap() as u64
 }
 
 fn call(
@@ -1879,6 +1906,71 @@ fn drm_syncobj_sync_file_poll_and_epoll_both_abis() {
             1
         );
         assert_eq!(mem.read_u32(ev_out), EPOLLIN);
+
+        // SYNCOBJ_TRANSFER accepts both WAIT_FOR_SUBMIT and WAIT_AVAILABLE flags.
+        let tr_addr = 0x1000_4940;
+        mem.write_u32(tr_addr, h1);
+        mem.write_u32(tr_addr + 4, h1);
+        mem.write_u64(tr_addr + 8, 1);
+        mem.write_u64(tr_addr + 16, 2);
+        mem.write_u32(
+            tr_addr + 24,
+            DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE,
+        );
+        mem.write_u32(tr_addr + 28, 0);
+        assert_eq!(
+            call(
+                &mut proc,
+                &mut mem,
+                &mut host,
+                a.ioctl,
+                [drm_fd, DRM_IOCTL_SYNCOBJ_TRANSFER as u64, tr_addr, 0, 0, 0]
+            ),
+            0
+        );
+
+        // DMA_BUF_IOCTL_IMPORT_SYNC_FILE rejects invalid flags (0 / unknown bits) and
+        // imports a valid sync_file on a dma-buf fd.
+        let dmabuf_fd = install_mock_fd(&mut proc, MockFile::DmaBuf { id: 9, size: 4096 });
+        let imp_addr = 0x1000_4980;
+        mem.write_u32(imp_addr, 0);
+        mem.write_u32(imp_addr + 4, merged_sf as u32);
+        assert_eq!(
+            errno_val(call(
+                &mut proc,
+                &mut mem,
+                &mut host,
+                a.ioctl,
+                [
+                    dmabuf_fd,
+                    DMA_BUF_IOCTL_IMPORT_SYNC_FILE as u64,
+                    imp_addr,
+                    0,
+                    0,
+                    0
+                ]
+            )),
+            EINVAL
+        );
+        mem.write_u32(imp_addr, DMA_BUF_SYNC_RW as u32);
+        mem.write_u32(imp_addr + 4, merged_sf as u32);
+        assert_eq!(
+            call(
+                &mut proc,
+                &mut mem,
+                &mut host,
+                a.ioctl,
+                [
+                    dmabuf_fd,
+                    DMA_BUF_IOCTL_IMPORT_SYNC_FILE as u64,
+                    imp_addr,
+                    0,
+                    0,
+                    0
+                ]
+            ),
+            0
+        );
 
         // SYNCOBJ_DESTROY + close.
         let sd_addr = 0x1000_4900;

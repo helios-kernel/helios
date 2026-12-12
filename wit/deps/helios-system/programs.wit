@@ -20,7 +20,7 @@ package helios:system@0.1.0;
 /// interface boundary so the common case does not need to express
 /// streams in its wire format.
 interface programs {
-  use ipc.{endpoint};
+  use ipc.{connector, endpoint};
   use net.{tcp-listener, tcp-stream};
   use serial.{serial-port};
   use vsock.{vsock-listener, vsock-stream};
@@ -420,6 +420,18 @@ interface programs {
     supplementary-groups: list<u32>,
   }
 
+  /// Explicit cross-ABI `AF_UNIX` socket bridge exposed inside a Linux container.
+  ///
+  /// Connecting to `path` inside the container opens a bidirectional stream
+  /// directly to the peer `ipc.listener`, translating `SCM_RIGHTS` `memfd`
+  /// descriptors to and from attenuated `ipc.shared-buffer` attachments.
+  record container-socket-bridge {
+    /// Normalized absolute path inside the container (e.g. `/run/wayland-0`).
+    path: string,
+    /// Connect capability moved into the container's explicit bridge table.
+    connector: connector,
+  }
+
   /// Configuration of a new Linux container, bounded by the authority its
   /// `capability-grants` derive from the caller.
   record container-config {
@@ -439,6 +451,9 @@ interface programs {
     /// subset of the caller's authority. Directory grants are refused here;
     /// filesystem authority comes solely from `root` and `mounts`.
     capability-grants: list<capability-grant>,
+    /// Explicit cross-ABI `AF_UNIX` socket bridges visible inside this
+    /// container. Containers see only paths listed here.
+    socket-bridges: list<container-socket-bridge>,
   }
 
   record container-spawn-request {
