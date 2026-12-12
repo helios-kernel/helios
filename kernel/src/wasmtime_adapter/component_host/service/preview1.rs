@@ -2632,7 +2632,11 @@ where
             | Preview1Descriptor::FifoRead(_)
             | Preview1Descriptor::FifoWrite(_)
             | Preview1Descriptor::FifoReadWrite(_) => 2,
-            Preview1Descriptor::Event(_) | Preview1Descriptor::Epoll(_) => 2,
+            Preview1Descriptor::Event(_)
+            | Preview1Descriptor::Timer(_)
+            | Preview1Descriptor::Signal(_)
+            | Preview1Descriptor::PidFd(_)
+            | Preview1Descriptor::Epoll(_) => 2,
             Preview1Descriptor::Preopen { .. } => 3,
             Preview1Descriptor::File(file) => p1_filetype(file.node().kind),
             Preview1Descriptor::NullDevice
