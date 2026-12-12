@@ -6048,6 +6048,15 @@ where
         timeout_nanos: u64,
     ) -> Result<usize, u64> {
         self.check_udp_open()?;
+        let net = self.shared.current_net();
+        if !net.allows_remote_ip(remote.ip) {
+            return Err(syscall::ENETUNREACH);
+        }
+        if let Some(src) = info.source
+            && !net.allows_bind_ip(src)
+        {
+            return Err(syscall::EADDRNOTAVAIL);
+        }
         let service = self
             .shared
             .runtime_state
@@ -15643,6 +15652,10 @@ mod tests {
             launched_instance,
             signal_state: WasixSignalState::new(),
             container: Arc::clone(&container),
+            namespaces: container.namespaces_root().root_set(),
+            user_ns_handle: process.user_ns_handle(),
+            pid_chain: process.pid_chain().to_vec(),
+            proc_entries: alloc::vec![(container.proc_registry().clone(), pid.get(), 0)],
             grants: LinuxGrants::derive(&root_auth),
             pid,
             ppid: 0,
