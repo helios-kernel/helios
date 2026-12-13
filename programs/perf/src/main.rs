@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::env;
 use std::fmt::{self, Write as _};
 use std::io::{self, Write as _};
