@@ -360,6 +360,47 @@ def test_timer_wheel_surface_selects_miri_and_loom_without_triggering_on_unrelat
     assert "loom-timer-wheel" not in kernel_lanes
 
 
+def test_x86_vmm_surface_selects_miri_x86_vmm_without_triggering_on_unrelated_crates(ci_jobs, tmp_path):
+    vmm_changed = changed_surfaces(ci_jobs, ["x86-vmm/src/address_space.rs"])
+    assert "x86_vmm" in vmm_changed
+    assert "x86" in vmm_changed
+    assert "shared" not in vmm_changed
+    vmm_lanes = json.loads(select_lanes(ci_jobs, tmp_path, vmm_changed)["lanes"])
+    assert "miri-x86-vmm" in vmm_lanes
+    assert "test-kernel" in vmm_lanes
+    assert "lint-x86" in vmm_lanes
+    assert "lint-host" in vmm_lanes
+    assert "check-host" in vmm_lanes
+    assert "miri-sync" not in vmm_lanes
+
+    kernel_changed = changed_surfaces(ci_jobs, ["kernel/src/lib.rs"])
+    assert "x86_vmm" not in kernel_changed
+    kernel_lanes = json.loads(select_lanes(ci_jobs, tmp_path, kernel_changed)["lanes"])
+    assert "miri-x86-vmm" not in kernel_lanes
+
+    x86_changed = changed_surfaces(ci_jobs, ["x86/src/vmm.rs"])
+    assert "x86_vmm" not in x86_changed
+    x86_lanes = json.loads(select_lanes(ci_jobs, tmp_path, x86_changed)["lanes"])
+    assert "miri-x86-vmm" not in x86_lanes
+
+
+def test_paged_bytes_surface_selects_miri_paged_bytes_without_triggering_on_unrelated_crates(
+    ci_jobs, tmp_path
+):
+    pb_changed = changed_surfaces(ci_jobs, ["paged-bytes/src/lib.rs"])
+    assert "paged_bytes" in pb_changed
+    assert "kernel" in pb_changed
+    pb_lanes = json.loads(select_lanes(ci_jobs, tmp_path, pb_changed)["lanes"])
+    assert "miri-paged-bytes" in pb_lanes
+    assert "test-libraries" in pb_lanes
+    assert "test-kernel" in pb_lanes
+
+    kernel_changed = changed_surfaces(ci_jobs, ["kernel/src/lib.rs"])
+    assert "paged_bytes" not in kernel_changed
+    kernel_lanes = json.loads(select_lanes(ci_jobs, tmp_path, kernel_changed)["lanes"])
+    assert "miri-paged-bytes" not in kernel_lanes
+
+
 def test_chunked_slab_surface_selects_miri_chunked_slab_without_triggering_on_unrelated_crates(
     ci_jobs, tmp_path
 ):
@@ -373,6 +414,24 @@ def test_chunked_slab_surface_selects_miri_chunked_slab_without_triggering_on_un
     assert "chunked_slab" not in netstack_changed
     netstack_lanes = json.loads(select_lanes(ci_jobs, tmp_path, netstack_changed)["lanes"])
     assert "miri-chunked-slab" not in netstack_lanes
+
+
+def test_virtio_surface_selects_miri_virtio_without_triggering_on_unrelated_crates(ci_jobs, tmp_path):
+    for path in [
+        "virtio/src/queue/split.rs",
+        "tpm/src/window.rs",
+        "i6300esb/src/lib.rs",
+        "hal/src/mmio.rs",
+    ]:
+        changed = changed_surfaces(ci_jobs, [path])
+        assert "virtio" in changed, f"expected virtio surface for {path}"
+        lanes = json.loads(select_lanes(ci_jobs, tmp_path, changed)["lanes"])
+        assert "miri-virtio" in lanes, f"expected miri-virtio lane for {path}"
+
+    kernel_changed = changed_surfaces(ci_jobs, ["kernel/src/lib.rs"])
+    assert "virtio" not in kernel_changed
+    kernel_lanes = json.loads(select_lanes(ci_jobs, tmp_path, kernel_changed)["lanes"])
+    assert "miri-virtio" not in kernel_lanes
 
 
 def test_helios_cli_producer_covers_every_selected_consumer_and_consumers_only_download(ci_jobs, tmp_path):

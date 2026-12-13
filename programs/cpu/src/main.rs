@@ -12,6 +12,8 @@
 //! with a non-zero exit; each case has its own message, so a script can
 //! tell a refusal from a request that named the wrong processor.
 
+#![forbid(unsafe_code)]
+
 use std::env;
 use std::fmt;
 use std::num::ParseIntError;

@@ -4,7 +4,12 @@
 //! Uses a host [`Machine`] backed by `helios_kernel`'s `UserMemoryPool` so
 //! `SwapSpace`'s frame allocation/deallocation and the address space's own
 //! commit/decommit paths share one pool and accounting can be checked
-//! byte-for-byte.
+//! byte-for-byte. Because `UserMemoryPool` relies on `frame_alloc`'s
+//! `with_exposed_provenance_mut` and a process-lifetime static buffer, the
+//! strict-provenance Miri coverage of x86-vmm's swap leaf encoding, detach,
+//! put-back, aging, and orphan draining lives in `tests/miri_vmm.rs`.
+
+#![cfg(not(miri))]
 
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::ptr::NonNull;

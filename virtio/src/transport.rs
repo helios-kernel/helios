@@ -45,8 +45,13 @@ const CONFIG_SPACE_OFFSET: usize = 0x100;
 /// to complete (virtio 1.2 §4.2.2.1). Each poll is an MMIO read (roughly
 /// 0.1–2 µs on real hardware or KVM), so one million polls allow hundreds
 /// of milliseconds for a slow device while still failing fast if hardware
-/// refuses to clear `REG_STATUS`.
+/// refuses to clear `REG_STATUS`. Under Miri, use a small bound so the
+/// stuck-reset fail-fast test exercises the same loop without spinning a
+/// million interpreted iterations.
+#[cfg(not(miri))]
 const MMIO_RESET_MAX_POLLS: usize = 1_000_000;
+#[cfg(miri)]
+const MMIO_RESET_MAX_POLLS: usize = 64;
 
 /// The virtio device kinds this kernel drives.
 ///

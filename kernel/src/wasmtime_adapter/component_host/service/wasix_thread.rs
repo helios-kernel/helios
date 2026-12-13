@@ -98,7 +98,7 @@ where
     // would leave the process's end waiting for an exit nobody publishes,
     // so nothing may await between the admission and the spawn.
     Ok(memory
-        .write(GuestAddress::wasm32(ret_tid), 4, move |slot| {
+        .with_write_slot(GuestAddress::wasm32(ret_tid), 4, move |mut slot| {
             // The thread joins its process's table before its task exists,
             // so the process's end cannot miss it: an end that came first
             // refuses it here, and one that comes later finds it in the
@@ -112,7 +112,7 @@ where
                 Err(errno) => return errno,
             };
             store_data.set_thread_id(tid);
-            slot.copy_from_slice(&tid.to_le_bytes());
+            slot.write_all(&tid.to_le_bytes());
 
             let thread_threads = threads.clone();
             let thread_exit = exit.clone();
@@ -811,13 +811,7 @@ pub(super) async fn wasix_futex_armed_word<Armed>(
     futex: GuestAddress,
     arm: impl FnOnce() -> Armed,
 ) -> Result<(Armed, u32), GuestAccessError> {
-    memory
-        .read(futex, 4, |word| {
-            let armed = arm();
-            let word = word.try_into().expect("a futex word is four bytes");
-            (armed, u32::from_le_bytes(word))
-        })
-        .await
+    memory.load_u32_armed(futex, arm).await
 }
 
 pub(super) fn wasix_futex_wake<CpuImpl, Net, StorageImpl, VsockImpl>(

@@ -4,6 +4,8 @@
 //! [`inputs`] is always available: it names, locates and verifies the pinned
 //! files. Everything else is behind the `generate` feature.
 
+#![forbid(unsafe_code)]
+
 pub mod inputs;
 
 #[cfg(feature = "generate")]

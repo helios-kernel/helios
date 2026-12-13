@@ -4,6 +4,8 @@
 //! program exists so the echo path is reachable from a shell and from
 //! the inspector VM smoke.
 
+#![forbid(unsafe_code)]
+
 use std::env;
 use std::fmt;
 use std::io;

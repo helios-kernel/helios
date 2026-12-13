@@ -145,19 +145,19 @@ impl<B: DmaBuffer + AsMut<[u8]>, const K: usize> Lend for [B; K] {
 
 /// Bytes `range` of lent buffer `buffer`, or the error that names what the
 /// chain asked for and what was lent.
-fn lent_bytes<'a, L: Lend>(
+fn lent_bytes_mut<'a, L: Lend>(
     lent: &'a mut L,
     buffer: usize,
     range: &Range<usize>,
-) -> Result<&'a [u8], VirtqueueError> {
-    let bytes: &'a [u8] = lent.lent(buffer).ok_or(VirtqueueError::LentOutOfRange {
+) -> Result<&'a mut [u8], VirtqueueError> {
+    let bytes: &'a mut [u8] = lent.lent(buffer).ok_or(VirtqueueError::LentOutOfRange {
         buffer,
         end: range.end,
         len: 0,
     })?;
     let len = bytes.len();
     bytes
-        .get(range.clone())
+        .get_mut(range.clone())
         .ok_or(VirtqueueError::LentOutOfRange {
             buffer,
             end: range.end,
@@ -277,11 +277,15 @@ impl<B: DmaBuffer> ControlSlots<B> {
                 }
                 Part::DeviceRead { address, len } => (device_entry(*address, *len, false)?, false),
                 Part::DeviceWrite { address, len } => (device_entry(*address, *len, true)?, true),
-                Part::LentRead { buffer, range } => {
-                    (entry(dma, lent_bytes(lent, *buffer, range)?, false)?, false)
-                }
+                Part::LentRead { buffer, range } => (
+                    entry(dma, lent_bytes_mut(lent, *buffer, range)?, false)?,
+                    false,
+                ),
                 Part::LentWrite { buffer, range } => {
-                    (entry(dma, lent_bytes(lent, *buffer, range)?, true)?, true)
+                    let bytes = lent_bytes_mut(lent, *buffer, range)?;
+                    #[cfg(test)]
+                    crate::testing::register_transient_dma(bytes.as_mut_ptr(), bytes.len(), true);
+                    (entry(dma, bytes, true)?, true)
                 }
                 Part::Response(len) => {
                     let offset = self.request + response_used;

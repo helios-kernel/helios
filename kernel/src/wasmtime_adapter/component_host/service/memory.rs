@@ -23,6 +23,226 @@ pub(super) struct Preview1IovRanges(SmallVec<[(usize, usize); 8]>);
 pub(super) struct Preview1Memory {
     pub(super) base: usize,
     pub(super) len: usize,
+    /// `true` when backed by a `wasmtime::SharedMemory` (`wasm_threads` +
+    /// `shared_memory`), where another Wasm thread may concurrently read or
+    /// mutate any byte. When `true`, host paths must never form Rust `&[u8]`
+    /// or `&mut [u8]` references over the guest backing or execute non-atomic
+    /// `memcpy`; all accesses go through atomic byte/word operations.
+    pub(super) shared: bool,
+}
+
+impl Preview1Memory {
+    /// View over an exclusively owned, non-shared Wasm linear memory.
+    pub(super) fn exclusive_mut(bytes: &mut [u8]) -> Self {
+        Self {
+            base: bytes.as_mut_ptr() as usize,
+            len: bytes.len(),
+            shared: false,
+        }
+    }
+
+    /// View over a `wasmtime::SharedMemory` at its current length, deriving a
+    /// writable pointer through `UnsafeCell::raw_get`.
+    pub(super) fn of_shared(memory: &SharedMemory) -> Self {
+        let data = memory.data();
+        Self {
+            base: core::cell::UnsafeCell::raw_get(data.as_ptr()) as usize,
+            len: data.len(),
+            shared: true,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn from_test_slice(bytes: &[u8]) -> Self {
+        Self {
+            base: bytes.as_ptr() as usize,
+            len: bytes.len(),
+            shared: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn from_test_shared(cells: &[core::cell::UnsafeCell<u8>]) -> Self {
+        Self {
+            base: core::cell::UnsafeCell::raw_get(cells.as_ptr()) as usize,
+            len: cells.len(),
+            shared: true,
+        }
+    }
+}
+
+/// Atomically copies `dst.len()` bytes from `src` into `dst` using `Relaxed`
+/// byte loads.
+///
+/// # Safety
+///
+/// `src` must be valid for atomic reads of `dst.len()` bytes for the duration
+/// of this call.
+#[inline]
+unsafe fn atomic_read_bytes(src: *const u8, dst: &mut [u8]) {
+    for (index, byte) in dst.iter_mut().enumerate() {
+        let slot = src.wrapping_add(index).cast_mut();
+        // SAFETY: `slot` points to a live, resident byte in `SharedMemory`;
+        // `AtomicU8` has the same size and alignment as `u8`.
+        let atomic = unsafe { core::sync::atomic::AtomicU8::from_ptr(slot) };
+        *byte = atomic.load(core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Atomically copies `src` into `dst[..src.len()]` using `Relaxed` byte
+/// stores.
+///
+/// # Safety
+///
+/// `dst` must be valid for atomic writes of `src.len()` bytes for the duration
+/// of this call.
+#[inline]
+unsafe fn atomic_write_bytes(dst: *mut u8, src: &[u8]) {
+    for (index, &byte) in src.iter().enumerate() {
+        let slot = dst.wrapping_add(index);
+        // SAFETY: `slot` points to a live, resident byte in `SharedMemory`;
+        // `AtomicU8` has the same size and alignment as `u8`.
+        let atomic = unsafe { core::sync::atomic::AtomicU8::from_ptr(slot) };
+        atomic.store(byte, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Atomically loads a little-endian `u32` word at `src` with `SeqCst`
+/// ordering. Uses a single 32-bit `AtomicU32` load when `src` is 4-byte
+/// aligned, falling back to fenced atomic byte loads when unaligned.
+///
+/// # Safety
+///
+/// `src` must be valid for atomic reads of 4 bytes for the duration of this
+/// call.
+#[inline]
+unsafe fn atomic_load_u32_seq_cst(src: *const u8) -> u32 {
+    let word_ptr = src.cast::<u32>().cast_mut();
+    if word_ptr.is_aligned() {
+        // SAFETY: `word_ptr` is 4-byte aligned and valid for atomic 32-bit reads.
+        let atomic = unsafe { core::sync::atomic::AtomicU32::from_ptr(word_ptr) };
+        u32::from_le(atomic.load(core::sync::atomic::Ordering::SeqCst))
+    } else {
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        let mut bytes = [0_u8; 4];
+        // SAFETY: `src` is valid for atomic reads of 4 bytes.
+        unsafe { atomic_read_bytes(src, &mut bytes) };
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        u32::from_le_bytes(bytes)
+    }
+}
+
+/// Copies `dst.len()` bytes from a validated, resident guest address `src`.
+///
+/// # Safety
+///
+/// `src` must point to at least `dst.len()` mapped, resident guest bytes.
+/// When `shared` is `false`, no other thread may concurrently mutate those
+/// bytes.
+#[inline]
+unsafe fn copy_from_guest(src: *const u8, dst: &mut [u8], shared: bool) {
+    if dst.is_empty() {
+        return;
+    }
+    if shared {
+        // SAFETY: caller guarantees `src` is valid for atomic reads of `dst.len()` bytes.
+        unsafe { atomic_read_bytes(src, dst) };
+    } else {
+        // SAFETY: caller guarantees `src` is exclusively readable and disjoint from `dst`.
+        unsafe { core::ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), dst.len()) };
+    }
+}
+
+/// Copies `src` into a validated, resident guest address `dst`.
+///
+/// # Safety
+///
+/// `dst` must point to at least `src.len()` mapped, resident guest bytes.
+/// When `shared` is `false`, no other thread may concurrently access those
+/// bytes.
+#[inline]
+unsafe fn copy_to_guest(dst: *mut u8, src: &[u8], shared: bool) {
+    if src.is_empty() {
+        return;
+    }
+    if shared {
+        // SAFETY: caller guarantees `dst` is valid for atomic writes of `src.len()` bytes.
+        unsafe { atomic_write_bytes(dst, src) };
+    } else {
+        // SAFETY: caller guarantees `dst` is exclusively writable and disjoint from `src`.
+        unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len()) };
+    }
+}
+
+/// A validated, resident source span inside guest linear memory that can be
+/// read synchronously without forming `&[u8]` over shared memory.
+pub(super) struct GuestReadSlot<'a> {
+    start: *const u8,
+    len: usize,
+    shared: bool,
+    _borrow: core::marker::PhantomData<&'a ()>,
+}
+
+impl GuestReadSlot<'_> {
+    pub(super) fn read_at(&self, offset: usize, dst: &mut [u8]) {
+        let end = offset
+            .checked_add(dst.len())
+            .expect("guest read slot offset overflow");
+        assert!(
+            end <= self.len,
+            "guest read slot read {offset}..{end} exceeds slot length {}",
+            self.len
+        );
+        if dst.is_empty() {
+            return;
+        }
+        // SAFETY: `offset + dst.len() <= self.len` inside the validated, resident span.
+        let src = unsafe { self.start.add(offset) };
+        // SAFETY: `src` points to `dst.len()` resident guest bytes; `copy_from_guest`
+        // uses atomic loads when `self.shared` is true.
+        unsafe { copy_from_guest(src, dst, self.shared) };
+    }
+}
+
+/// A validated, resident destination span inside guest linear memory that can
+/// be written synchronously without forming `&mut [u8]` over shared memory.
+pub(super) struct GuestWriteSlot<'a> {
+    start: *mut u8,
+    len: usize,
+    shared: bool,
+    _borrow: core::marker::PhantomData<&'a ()>,
+}
+
+impl GuestWriteSlot<'_> {
+    pub(super) fn write_at(&mut self, offset: usize, bytes: &[u8]) {
+        let end = offset
+            .checked_add(bytes.len())
+            .expect("guest write slot offset overflow");
+        assert!(
+            end <= self.len,
+            "guest write slot write {offset}..{end} exceeds slot length {}",
+            self.len
+        );
+        if bytes.is_empty() {
+            return;
+        }
+        // SAFETY: `offset + bytes.len() <= self.len` inside the validated, resident span.
+        let dst = unsafe { self.start.add(offset) };
+        // SAFETY: `dst` points to `bytes.len()` resident guest bytes; `copy_to_guest`
+        // uses atomic stores when `self.shared` is true.
+        unsafe { copy_to_guest(dst, bytes, self.shared) };
+    }
+
+    pub(super) fn write_all(&mut self, bytes: &[u8]) {
+        assert_eq!(
+            bytes.len(),
+            self.len,
+            "write_all length {} must match guest slot length {}",
+            bytes.len(),
+            self.len
+        );
+        self.write_at(0, bytes);
+    }
 }
 
 /// A guest's linear memory as an async host function reaches it.
@@ -157,11 +377,7 @@ impl Preview1AsyncMemory {
 
     /// `memory` at its current size.
     pub(super) fn of_shared(memory: &SharedMemory) -> Self {
-        let data = memory.data();
-        Self::new(Preview1Memory {
-            base: data.as_ptr().cast::<u8>() as usize,
-            len: data.len(),
-        })
+        Self::new(Preview1Memory::of_shared(memory))
     }
 
     /// The length of the guest's linear memory.
@@ -174,12 +390,9 @@ impl Preview1AsyncMemory {
         &self,
         ptr: GuestAddress,
     ) -> Result<[u8; N], GuestAccessError> {
-        self.read(ptr, N, |bytes| {
-            let mut array = [0_u8; N];
-            array.copy_from_slice(bytes);
-            array
-        })
-        .await
+        let mut array = [0_u8; N];
+        self.read_into(ptr, &mut array).await?;
+        Ok(array)
     }
 
     pub(super) async fn read_u8(&self, ptr: GuestAddress) -> Result<u8, GuestAccessError> {
@@ -205,7 +418,10 @@ impl Preview1AsyncMemory {
         ptr: GuestAddress,
         len: usize,
     ) -> Result<Vec<u8>, GuestAccessError> {
-        self.read(ptr, len, <[u8]>::to_vec).await
+        self.check_bounds(ptr, len)?;
+        let mut out = vec![0_u8; len];
+        self.read_into(ptr, &mut out).await?;
+        Ok(out)
     }
 
     /// The UTF-8 string of `len` bytes at `ptr`. A range outside linear
@@ -221,10 +437,8 @@ impl Preview1AsyncMemory {
         ptr: GuestAddress,
         bytes: &[u8],
     ) -> Result<(), GuestAccessError> {
-        self.write(ptr, bytes.len(), |destination| {
-            destination.copy_from_slice(bytes)
-        })
-        .await
+        self.with_write_slot(ptr, bytes.len(), |mut slot| slot.write_all(bytes))
+            .await
     }
 
     pub(super) async fn write_u8(
@@ -310,15 +524,201 @@ impl Preview1AsyncMemory {
         ranges: &'a Preview1IovRanges,
     ) -> RegisteredTcpReadBuffer<'a> {
         // SAFETY: `iov_ranges` checked every span against this linear
-        // memory, which never moves or shrinks while the instance lives,
-        // and the guest that owns it is suspended in the host call that
-        // holds the buffer.
-        unsafe { RegisteredTcpReadBuffer::new(self.memory.base, &ranges.0, self.residency) }
+        // memory, which never moves or shrinks while the instance lives;
+        // `self.memory.shared` selects atomic byte stores when concurrent
+        // Wasm threads may access this memory.
+        unsafe {
+            RegisteredTcpReadBuffer::new(
+                self.memory.base,
+                &ranges.0,
+                self.residency,
+                self.memory.shared,
+            )
+        }
     }
 
-    /// Runs `access` over the `len` guest bytes at `ptr` once they are
-    /// all present, in the poll that found them so.
-    pub(super) async fn read<R>(
+    /// Copies `dst.len()` guest bytes at `ptr` into `dst` once every page is
+    /// present, using atomic loads when backed by `SharedMemory`.
+    pub(super) async fn read_into(
+        &self,
+        ptr: GuestAddress,
+        dst: &mut [u8],
+    ) -> Result<(), GuestAccessError> {
+        self.with_read_slot(ptr, dst.len(), |slot| slot.read_at(0, dst))
+            .await
+    }
+
+    /// Runs `access` with a validated [`GuestReadSlot`] over `len` guest bytes
+    /// at `ptr` in the poll that found every page present.
+    pub(super) async fn with_read_slot<R>(
+        &self,
+        ptr: GuestAddress,
+        len: usize,
+        access: impl FnOnce(GuestReadSlot<'_>) -> R,
+    ) -> Result<R, GuestAccessError> {
+        let start = self.checked_host_address(ptr, len)?;
+        let shared = self.memory.shared;
+        self.present(start, len, || {
+            access(GuestReadSlot {
+                start: start as *const u8,
+                len,
+                shared,
+                _borrow: core::marker::PhantomData,
+            })
+        })
+        .await
+    }
+
+    /// Runs `access` with a validated [`GuestWriteSlot`] over `len` guest
+    /// bytes at `ptr` in the poll that found every page present.
+    pub(super) async fn with_write_slot<R>(
+        &self,
+        ptr: GuestAddress,
+        len: usize,
+        access: impl FnOnce(GuestWriteSlot<'_>) -> R,
+    ) -> Result<R, GuestAccessError> {
+        let start = self.checked_host_address(ptr, len)?;
+        let shared = self.memory.shared;
+        self.present(start, len, || {
+            access(GuestWriteSlot {
+                start: start as *mut u8,
+                len,
+                shared,
+                _borrow: core::marker::PhantomData,
+            })
+        })
+        .await
+    }
+
+    /// Runs `arm` and then loads the `u32` futex word at `ptr` in the poll
+    /// that found its page present. When backed by `SharedMemory`, uses a
+    /// `SeqCst` atomic load so concurrent Wasm threads cannot trigger a data
+    /// race or aliasing violation.
+    pub(super) async fn load_u32_armed<Armed>(
+        &self,
+        ptr: GuestAddress,
+        arm: impl FnOnce() -> Armed,
+    ) -> Result<(Armed, u32), GuestAccessError> {
+        let start = self.checked_host_address(ptr, 4)?;
+        let shared = self.memory.shared;
+        self.present(start, 4, || {
+            let armed = arm();
+            let word = if shared {
+                // SAFETY: `start..start + 4` is validated and resident in this poll.
+                unsafe { atomic_load_u32_seq_cst(start as *const u8) }
+            } else {
+                let mut bytes = [0_u8; 4];
+                // SAFETY: `start..start + 4` is validated, resident, and exclusive.
+                unsafe { copy_from_guest(start as *const u8, &mut bytes, false) };
+                u32::from_le_bytes(bytes)
+            };
+            (armed, word)
+        })
+        .await
+    }
+
+    /// Lets a synchronous producer fill up to `len` bytes into a Rust
+    /// `&mut [u8]` slice and writes the produced prefix to guest memory at
+    /// `ptr`. On exclusive memory this passes the guest slice directly
+    /// (zero-copy); on `SharedMemory` it stages through a bounded buffer and
+    /// commits the produced bytes with atomic stores, never forming `&mut [u8]`
+    /// over shared guest memory.
+    pub(super) async fn write_into_slice_or_staged<R>(
+        &self,
+        ptr: GuestAddress,
+        len: usize,
+        produce: impl FnOnce(&mut [u8]) -> (usize, R),
+    ) -> Result<R, GuestAccessError> {
+        let start = self.checked_host_address(ptr, len)?;
+        let shared = self.memory.shared;
+        self.present(start, len, || {
+            if !shared {
+                // SAFETY: `checked_host_address` proved the range lies inside
+                // exclusive guest linear memory, `present` verified residency
+                // in this poll, and the owning store is suspended here.
+                let dst = unsafe { core::slice::from_raw_parts_mut(start as *mut u8, len) };
+                return produce(dst).1;
+            }
+            if len <= CAPTURE_PAGE_BYTES {
+                let mut stack = [0_u8; CAPTURE_PAGE_BYTES];
+                let (written, result) = produce(&mut stack[..len]);
+                assert!(
+                    written <= len,
+                    "producer reported {written} bytes into a {len}-byte staging slice"
+                );
+                // SAFETY: `start..start + written` lies within the validated,
+                // resident shared guest range.
+                unsafe { atomic_write_bytes(start as *mut u8, &stack[..written]) };
+                result
+            } else {
+                let capped = len.min(GUEST_IO_CHUNK_BYTES);
+                let mut staging = vec![0_u8; capped];
+                let (written, result) = produce(&mut staging);
+                assert!(
+                    written <= capped,
+                    "producer reported {written} bytes into a {capped}-byte staging slice"
+                );
+                // SAFETY: `start..start + written` lies within the validated,
+                // resident shared guest range.
+                unsafe { atomic_write_bytes(start as *mut u8, &staging[..written]) };
+                result
+            }
+        })
+        .await
+    }
+
+    /// Copies `[0..len)` of this memory into a freshly acquired, exclusively
+    /// owned `SharedMemory` (`fork` child) without creating `&[u8]` over a
+    /// shared source or losing mutable provenance on the destination.
+    pub(super) async fn copy_to_exclusive_shared_memory(
+        &self,
+        destination: &SharedMemory,
+        len: usize,
+    ) -> Result<(), GuestAccessError> {
+        if len > destination.data_size() {
+            return Err(GuestAccessError::OutOfBounds);
+        }
+        let start = self.checked_host_address(GuestAddress::wasm32(0), len)?;
+        let shared = self.memory.shared;
+        self.present(start, len, || {
+            let dst_base = core::cell::UnsafeCell::raw_get(destination.data().as_ptr());
+            if shared {
+                let mut buf = [0_u8; CAPTURE_PAGE_BYTES];
+                let mut done = 0usize;
+                while done < len {
+                    let take = CAPTURE_PAGE_BYTES.min(len - done);
+                    let src = (start as *const u8).wrapping_add(done);
+                    // SAFETY: `src..src + take` is valid for atomic reads.
+                    unsafe { atomic_read_bytes(src, &mut buf[..take]) };
+                    let dst = dst_base.wrapping_add(done);
+                    // SAFETY: `destination` is exclusively owned by this fork and
+                    // `done + take <= destination.data_size()`.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(buf.as_ptr(), dst, take);
+                    }
+                    done += take;
+                }
+            } else if len > 0 {
+                // SAFETY: source is exclusive and resident; `destination` is
+                // exclusively owned by this fork and disjoint from source.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(start as *const u8, dst_base, len);
+                }
+            }
+        })
+        .await
+    }
+
+    /// Runs `access` over a contiguous `&[u8]` slice of `len` guest bytes at
+    /// `ptr` in the poll that found every page present.
+    ///
+    /// # Safety
+    ///
+    /// When `self` is backed by a `SharedMemory`, the caller must guarantee
+    /// that no other thread concurrently mutates `[ptr..ptr + len)` for the
+    /// duration of `access` (for example, the trusted compiler plugin after
+    /// `compile` has returned and its worker pool is quiescent).
+    pub(super) async unsafe fn read_quiescent_slice<R>(
         &self,
         ptr: GuestAddress,
         len: usize,
@@ -327,28 +727,9 @@ impl Preview1AsyncMemory {
         let start = self.checked_host_address(ptr, len)?;
         self.present(start, len, || {
             // SAFETY: `checked_host_address` proved the range lies inside
-            // the guest's linear memory, which never moves or shrinks while
-            // the instance lives, and `present` runs this in the poll that
-            // found every page of it present.
+            // guest linear memory, `present` verified residency in this poll,
+            // and the caller guarantees no concurrent mutation on shared memory.
             access(unsafe { core::slice::from_raw_parts(start as *const u8, len) })
-        })
-        .await
-    }
-
-    /// Runs `access` over the `len` guest bytes at `ptr`, mutably, once
-    /// they are all present, in the poll that found them so.
-    pub(super) async fn write<R>(
-        &self,
-        ptr: GuestAddress,
-        len: usize,
-        access: impl FnOnce(&mut [u8]) -> R,
-    ) -> Result<R, GuestAccessError> {
-        let start = self.checked_host_address(ptr, len)?;
-        self.present(start, len, || {
-            // SAFETY: as in `read`; the guest is suspended in this host
-            // call, so nothing else on its store touches the range while
-            // the closure runs.
-            access(unsafe { core::slice::from_raw_parts_mut(start as *mut u8, len) })
         })
         .await
     }
@@ -362,8 +743,10 @@ impl Preview1AsyncMemory {
         ptr: GuestAddress,
         len: usize,
     ) -> Result<Result<ChargedPages, PageCaptureError>, GuestAccessError> {
-        self.read(ptr, len, |source| capture_slice(pool, instance, source))
-            .await
+        self.with_read_slot(ptr, len, |slot| {
+            capture_from_slot(pool, instance, &slot, len)
+        })
+        .await
     }
 
     /// Copies all of linear memory into charged user pages, leaving
@@ -373,8 +756,9 @@ impl Preview1AsyncMemory {
         pool: &'static UserMemoryPool,
         instance: &crate::RegisteredInstance,
     ) -> Result<Result<ChargedPages, PageCaptureError>, GuestAccessError> {
-        self.read(GuestAddress::wasm32(0), self.memory.len, |source| {
-            capture_sparse_slice(pool, instance, source)
+        let len = self.memory.len;
+        self.with_read_slot(GuestAddress::wasm32(0), len, |slot| {
+            capture_sparse_from_slot(pool, instance, &slot, len)
         })
         .await
     }
@@ -387,9 +771,16 @@ impl Preview1AsyncMemory {
         ptr: GuestAddress,
     ) -> Result<(), GuestAccessError> {
         let len = usize::try_from(pages.len()).map_err(|_| GuestAccessError::OutOfBounds)?;
-        self.write(ptr, len, |destination| {
-            let copied = pages.read(0, destination);
-            debug_assert_eq!(copied, len, "the pages hold exactly the captured length");
+        self.with_write_slot(ptr, len, |mut slot| {
+            let mut buf = [0_u8; CAPTURE_PAGE_BYTES];
+            let mut done = 0usize;
+            while done < len {
+                let take = CAPTURE_PAGE_BYTES.min(len - done);
+                let copied = pages.read(done as u64, &mut buf[..take]);
+                debug_assert_eq!(copied, take, "the pages hold exactly the captured length");
+                slot.write_at(done, &buf[..take]);
+                done += take;
+            }
         })
         .await
     }
@@ -413,7 +804,15 @@ impl Preview1AsyncMemory {
     ) -> Result<usize, GuestAccessError> {
         let start = p1_checked_guest_array(self.memory.len, ptr, len, 1)
             .map_err(|_| GuestAccessError::OutOfBounds)?;
-        Ok(self.memory.base + start)
+        let addr = self
+            .memory
+            .base
+            .checked_add(start)
+            .ok_or(GuestAccessError::OutOfBounds)?;
+        if addr.checked_add(len).is_none() {
+            return Err(GuestAccessError::OutOfBounds);
+        }
+        Ok(addr)
     }
 
     async fn present<R>(
@@ -439,6 +838,7 @@ impl Preview1AsyncMemory {
             memory: Preview1Memory {
                 base: swap.base(),
                 len: swap.len(),
+                shared: false,
             },
             residency: Some(swap.residency()),
         }
@@ -615,20 +1015,21 @@ where
     StorageImpl: crate::Storage,
     VsockImpl: crate::ComponentVsockService,
 {
-    if let Some(memory) = p1_caller_export(caller, "memory").and_then(|export| export.into_memory())
-    {
-        let data = memory.data(&mut *caller);
-        return Some(Preview1Memory {
-            base: data.as_ptr() as usize,
-            len: data.len(),
-        });
+    if let Some(export) = p1_caller_export(caller, "memory") {
+        match export {
+            wasmtime::Extern::Memory(memory) => {
+                // Use `data_mut` so the derived base pointer carries writable provenance.
+                let data = memory.data_mut(&mut *caller);
+                return Some(Preview1Memory::exclusive_mut(data));
+            }
+            wasmtime::Extern::SharedMemory(shared_memory) => {
+                return Some(Preview1Memory::of_shared(&shared_memory));
+            }
+            _ => {}
+        }
     }
     let shared_memory = caller.data().imported_memory.as_ref()?;
-    let data = shared_memory.data();
-    Some(Preview1Memory {
-        base: data.as_ptr().cast::<u8>() as usize,
-        len: data.len(),
-    })
+    Some(Preview1Memory::of_shared(shared_memory))
 }
 
 pub(super) fn p1_memory_from_store<CpuImpl, Net, StorageImpl, VsockImpl>(
@@ -640,19 +1041,21 @@ where
     StorageImpl: crate::Storage,
     VsockImpl: crate::ComponentVsockService,
 {
-    if let Some(memory) = p1_store_export(store, "memory").and_then(|export| export.into_memory()) {
-        let data = memory.data(&mut *store);
-        return Some(Preview1Memory {
-            base: data.as_ptr() as usize,
-            len: data.len(),
-        });
+    if let Some(export) = p1_store_export(store, "memory") {
+        match export {
+            wasmtime::Extern::Memory(memory) => {
+                // Use `data_mut` so the derived base pointer carries writable provenance.
+                let data = memory.data_mut(&mut *store);
+                return Some(Preview1Memory::exclusive_mut(data));
+            }
+            wasmtime::Extern::SharedMemory(shared_memory) => {
+                return Some(Preview1Memory::of_shared(&shared_memory));
+            }
+            _ => {}
+        }
     }
     let shared_memory = store.data().imported_memory.as_ref()?;
-    let data = shared_memory.data();
-    Some(Preview1Memory {
-        base: data.as_ptr().cast::<u8>() as usize,
-        len: data.len(),
-    })
+    Some(Preview1Memory::of_shared(shared_memory))
 }
 
 pub(super) fn preview1_read_memory(
@@ -660,15 +1063,9 @@ pub(super) fn preview1_read_memory(
     ptr: GuestAddress,
     len: usize,
 ) -> Result<Vec<u8>, ProgramExecError> {
-    let start = preview1_memory_start(memory, ptr, len)?;
-    // SAFETY: the bounds check above proves `start <= memory.len`, so
-    // `memory.base + start` stays within the guest linear memory allocation.
-    let start_ptr = unsafe { (memory.base as *const u8).add(start) };
-    // SAFETY: the bounds check above proves `start..start + len` lies
-    // inside the guest's linear memory, which stays mapped for as long
-    // as the borrow of `memory` lasts.
-    let source = unsafe { core::slice::from_raw_parts(start_ptr, len) };
-    Ok(source.to_vec())
+    let mut out = vec![0_u8; len];
+    preview1_read_memory_into(memory, ptr, &mut out)?;
+    Ok(out)
 }
 
 /// Bytes in one user-pool frame: the unit a page capture is charged in.
@@ -751,13 +1148,14 @@ pub(super) enum PageCaptureError {
     },
 }
 
-/// Copies `source` into pages charged to `instance`, whole and in order.
-fn capture_slice(
+/// Copies `len` bytes from `slot` into pages charged to `instance`, whole and
+/// in order, without forming `&[u8]` over shared guest memory.
+fn capture_from_slot(
     pool: &'static UserMemoryPool,
     instance: &crate::RegisteredInstance,
-    source: &[u8],
+    slot: &GuestReadSlot<'_>,
+    len: usize,
 ) -> Result<ChargedPages, PageCaptureError> {
-    let len = source.len();
     let mut data = PagedBytes::new(pool);
     let needed = data.frames_to_commit(0..len as u64);
     let mut frames =
@@ -767,27 +1165,30 @@ fn capture_slice(
         })?;
     let mut done = 0;
     data.write(0, len, &mut frames, |run| {
-        // Every byte of the run, because a whole page arrives from the
-        // pool uninitialised: the runs are consecutive and sum to `len`.
-        run.copy_from_slice(&source[done..done + run.len()]);
+        // The runs are consecutive, page-bounded, and sum to `len`.
+        slot.read_at(done, run);
         done += run.len();
     });
     debug_assert_eq!(done, len, "the runs cover the whole window");
     Ok(ChargedPages::new(data, instance))
 }
 
-/// Copies all of `source` into pages charged to `instance`, page by page,
-/// leaving every all-zero page a hole.
-fn capture_sparse_slice(
+/// Copies `len` bytes from `slot` into pages charged to `instance`, page by
+/// page, leaving every all-zero page a hole, without forming `&[u8]` over
+/// shared guest memory.
+fn capture_sparse_from_slot(
     pool: &'static UserMemoryPool,
     instance: &crate::RegisteredInstance,
-    source: &[u8],
+    slot: &GuestReadSlot<'_>,
+    len: usize,
 ) -> Result<ChargedPages, PageCaptureError> {
     let mut data = PagedBytes::new(pool);
+    let mut page_buf = [0_u8; CAPTURE_PAGE_BYTES];
     let mut at = 0;
-    while at < source.len() {
-        let run = CAPTURE_PAGE_BYTES.min(source.len() - at);
-        let page = &source[at..at + run];
+    while at < len {
+        let run = CAPTURE_PAGE_BYTES.min(len - at);
+        let page = &mut page_buf[..run];
+        slot.read_at(at, page);
         if page != &ZERO_PAGE[..run] {
             let range = at as u64..(at + run) as u64;
             let needed = data.frames_to_commit(range);
@@ -799,14 +1200,14 @@ fn capture_sparse_slice(
             })?;
             let mut done = 0;
             data.write(at as u64, run, &mut frames, |chunk| {
-                // Every byte of the chunk, as in `capture_slice`.
+                // Every byte of the chunk, as in `capture_from_slot`.
                 chunk.copy_from_slice(&page[done..done + chunk.len()]);
                 done += chunk.len();
             });
         }
         at += run;
     }
-    drop(data.set_len(source.len() as u64));
+    drop(data.set_len(len as u64));
     Ok(ChargedPages::new(data, instance))
 }
 
@@ -824,14 +1225,20 @@ pub(super) fn capture_window(
     len: usize,
 ) -> Result<ChargedPages, PageCaptureError> {
     let start = preview1_memory_start(memory, ptr, len).map_err(PageCaptureError::OutOfBounds)?;
-    // SAFETY: the bounds check above proves `start <= memory.len`, so
-    // `memory.base + start` stays within the guest linear memory allocation.
-    let start_ptr = unsafe { (memory.base as *const u8).add(start) };
-    // SAFETY: the bounds check above proves `start..start + len` lies
-    // inside the guest's linear memory, which stays mapped for the
-    // duration of this call.
-    let source = unsafe { core::slice::from_raw_parts(start_ptr, len) };
-    capture_slice(pool, instance, source)
+    let start_addr = memory
+        .base
+        .checked_add(start)
+        .ok_or(PageCaptureError::OutOfBounds(ProgramExecError {
+            kind: ProgramExecErrorKind::InvalidBinary,
+            detail: ProgramExecErrorDetail::GuestMemoryAccessOverflow,
+        }))?;
+    let slot = GuestReadSlot {
+        start: start_addr as *const u8,
+        len,
+        shared: memory.shared,
+        _borrow: core::marker::PhantomData,
+    };
+    capture_from_slot(pool, instance, &slot, len)
 }
 
 /// Copies all of `memory` into pages charged to `instance`, page by page,
@@ -847,10 +1254,13 @@ pub(super) fn capture_memory_sparse(
     instance: &crate::RegisteredInstance,
     memory: Preview1Memory,
 ) -> Result<ChargedPages, PageCaptureError> {
-    // SAFETY: `0..memory.len` is the guest memory view that stays mapped for
-    // the duration of this call.
-    let source = unsafe { core::slice::from_raw_parts(memory.base as *const u8, memory.len) };
-    capture_sparse_slice(pool, instance, source)
+    let slot = GuestReadSlot {
+        start: memory.base as *const u8,
+        len: memory.len,
+        shared: memory.shared,
+        _borrow: core::marker::PhantomData,
+    };
+    capture_sparse_from_slot(pool, instance, &slot, memory.len)
 }
 
 /// Writes `pages` into guest memory at `ptr`, page runs straight from the
@@ -866,15 +1276,25 @@ pub(super) fn restore_pages(
         detail: ProgramExecErrorDetail::GuestMemoryAccessOverflow,
     })?;
     let start = preview1_memory_start(memory, ptr, len)?;
-    // SAFETY: the bounds check above proves `start <= memory.len`, so
-    // `memory.base + start` stays within the guest linear memory allocation.
-    let start_ptr = unsafe { (memory.base as *mut u8).add(start) };
-    // SAFETY: the bounds check above proves `start..start + len` lies
-    // inside the guest memory view captured for this call, and nothing else
-    // reaches the destination while the rewind restores it.
-    let destination = unsafe { core::slice::from_raw_parts_mut(start_ptr, len) };
-    let copied = pages.read(0, destination);
-    debug_assert_eq!(copied, len, "the pages hold exactly the captured length");
+    let start_addr = memory.base.checked_add(start).ok_or(ProgramExecError {
+        kind: ProgramExecErrorKind::InvalidBinary,
+        detail: ProgramExecErrorDetail::GuestMemoryAccessOverflow,
+    })?;
+    let mut slot = GuestWriteSlot {
+        start: start_addr as *mut u8,
+        len,
+        shared: memory.shared,
+        _borrow: core::marker::PhantomData,
+    };
+    let mut buf = [0_u8; CAPTURE_PAGE_BYTES];
+    let mut done = 0usize;
+    while done < len {
+        let take = CAPTURE_PAGE_BYTES.min(len - done);
+        let copied = pages.read(done as u64, &mut buf[..take]);
+        debug_assert_eq!(copied, take, "the pages hold exactly the captured length");
+        slot.write_at(done, &buf[..take]);
+        done += take;
+    }
     Ok(())
 }
 
@@ -884,14 +1304,15 @@ pub(super) fn preview1_read_memory_into(
     bytes: &mut [u8],
 ) -> Result<(), ProgramExecError> {
     let start = preview1_memory_start(memory, ptr, bytes.len())?;
-    // SAFETY: the bounds check above proves `start <= memory.len`, so
-    // `memory.base + start` stays within the guest linear memory allocation.
-    let start_ptr = unsafe { (memory.base as *const u8).add(start) };
-    // SAFETY: preview1/WASIX host calls run synchronously on the owning
-    // store task. The bounds check above proves the source range lies inside
-    // the guest memory view captured for this host call.
+    let start_addr = memory.base.checked_add(start).ok_or(ProgramExecError {
+        kind: ProgramExecErrorKind::InvalidBinary,
+        detail: ProgramExecErrorDetail::GuestMemoryAccessOverflow,
+    })?;
+    // SAFETY: `preview1_memory_start` proved `start..start + bytes.len()` lies
+    // inside the guest memory view; `copy_from_guest` uses atomic loads when
+    // `memory.shared` is true.
     unsafe {
-        core::ptr::copy_nonoverlapping(start_ptr, bytes.as_mut_ptr(), bytes.len());
+        copy_from_guest(start_addr as *const u8, bytes, memory.shared);
     }
     Ok(())
 }
@@ -930,13 +1351,14 @@ pub(super) fn preview1_write_memory(
     if end > memory.len {
         return p1::errno::FAULT;
     }
-    // SAFETY: the bounds check above proves `start <= memory.len`, so
-    // `memory.base + start` stays within the guest linear memory allocation.
-    let start_ptr = unsafe { (memory.base as *mut u8).add(start) };
+    let Some(start_addr) = memory.base.checked_add(start) else {
+        return p1::errno::FAULT;
+    };
     // SAFETY: the bounds check above proves the destination range lies inside
-    // the guest memory view captured for this host call.
+    // the guest memory view; `copy_to_guest` uses atomic stores when
+    // `memory.shared` is true.
     unsafe {
-        core::ptr::copy_nonoverlapping(bytes.as_ptr(), start_ptr, bytes.len());
+        copy_to_guest(start_addr as *mut u8, bytes, memory.shared);
     }
     p1::errno::SUCCESS
 }
@@ -961,14 +1383,16 @@ pub(super) async fn p1_read_iovs_with_byte_len(
         return Err(P1Stop::Errno(p1::errno::INVAL));
     }
     let memory_len = memory.len();
+    let count = iovs_len as usize;
     let layout = memory
-        .read(iovs, iovs_len as usize * P1_IOVEC_BYTES, |table| {
+        .with_read_slot(iovs, count * P1_IOVEC_BYTES, |table| {
             let mut result = Preview1Iovs::new();
             let mut byte_len = 0_u32;
-            for entry in table.as_chunks::<P1_IOVEC_BYTES>().0 {
-                let (ptr, len) = entry.split_at(4);
-                let ptr = u32::from_le_bytes(ptr.try_into().expect("an iovec holds a u32 address"));
-                let len = u32::from_le_bytes(len.try_into().expect("an iovec holds a u32 length"));
+            let mut entry = [0_u8; P1_IOVEC_BYTES];
+            for index in 0..count {
+                table.read_at(index * P1_IOVEC_BYTES, &mut entry);
+                let ptr = u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]);
+                let len = u32::from_le_bytes([entry[4], entry[5], entry[6], entry[7]]);
                 p1_checked_guest_array(memory_len, GuestAddress::wasm32(ptr), len as usize, 1)?;
                 // Iovecs may overlap, so the sum is not bounded by memory; it is
                 // bounded by the `size` result type, as POSIX `readv`/`writev`
@@ -1050,9 +1474,7 @@ impl Preview1Gather {
             let take = available.min(rest.len());
             let (head, tail) = rest.split_at_mut(take);
             let source = GuestAddress::wasm32(ptr).offset(self.offset as u64);
-            memory
-                .read(source, take, |bytes| head.copy_from_slice(bytes))
-                .await?;
+            memory.read_into(source, head).await?;
             rest = tail;
             self.offset += take;
             self.remaining -= take;
@@ -1120,7 +1542,12 @@ impl Preview1Gather {
                     continue;
                 }
                 let take = available.min(left);
-                let at = memory.memory.base + ptr as usize + offset;
+                let at = memory
+                    .memory
+                    .base
+                    .checked_add(ptr as usize)
+                    .and_then(|v| v.checked_add(offset))
+                    .ok_or(GuestAccessError::OutOfBounds)?;
                 if let Some(fault) =
                     residency.fault_in_first_swapped(VirtRange::new(VirtAddr::new(at), take))
                 {
@@ -1152,19 +1579,21 @@ impl Preview1Gather {
                 continue;
             }
             let take = available.min(rest.len());
+            let src_addr = memory
+                .memory
+                .base
+                .checked_add(ptr as usize)
+                .and_then(|v| v.checked_add(self.offset))
+                .expect("validated gather iovec address overflowed");
+            let (head, tail) = rest.split_at_mut(take);
             // SAFETY: `Self::new` checked every iovec against the guest's
             // linear memory, which never moves or shrinks while the
-            // instance lives, and `bring_in` found these pages present in
-            // this poll, which a page leaves only while its instance is
-            // off every processor.
-            let source = unsafe {
-                core::slice::from_raw_parts(
-                    (memory.memory.base + ptr as usize + self.offset) as *const u8,
-                    take,
-                )
-            };
-            let (head, tail) = rest.split_at_mut(take);
-            head.copy_from_slice(source);
+            // instance lives, `bring_in` found these pages present in
+            // this poll, and `copy_from_guest` uses atomic loads when backed
+            // by `SharedMemory`.
+            unsafe {
+                copy_from_guest(src_addr as *const u8, head, memory.memory.shared);
+            }
             rest = tail;
             self.offset += take;
             self.remaining -= take;
@@ -1408,10 +1837,7 @@ mod tests {
     /// `GuestResidency::with_present`'s, tested with the swap service.
     fn memory_over(backing: &mut [u8]) -> Preview1AsyncMemory {
         Preview1AsyncMemory {
-            memory: Preview1Memory {
-                base: backing.as_mut_ptr() as usize,
-                len: backing.len(),
-            },
+            memory: Preview1Memory::exclusive_mut(backing),
             residency: None,
         }
     }
@@ -1424,9 +1850,11 @@ mod tests {
     fn a_write_lands_on_exactly_the_bytes_it_names() {
         let mut backing = vec![0_u8; 64];
         let memory = memory_over(&mut backing);
-        run(memory.write(GuestAddress::wasm32(8), 4, |bytes| {
-            bytes.copy_from_slice(&0xdead_beef_u32.to_le_bytes())
-        }))
+        run(
+            memory.with_write_slot(GuestAddress::wasm32(8), 4, |mut slot| {
+                slot.write_all(&0xdead_beef_u32.to_le_bytes())
+            }),
+        )
         .expect("in bounds");
         let mut expected = vec![0_u8; 64];
         expected[8..12].copy_from_slice(&0xdead_beef_u32.to_le_bytes());
@@ -1437,8 +1865,7 @@ mod tests {
     fn a_read_sees_the_bytes_it_names() {
         let mut backing: Vec<u8> = (0..64).collect();
         let memory = memory_over(&mut backing);
-        let seen =
-            run(memory.read(GuestAddress::wasm32(60), 4, <[u8]>::to_vec)).expect("in bounds");
+        let seen = run(memory.read_bytes(GuestAddress::wasm32(60), 4)).expect("in bounds");
         assert_eq!(seen, [60, 61, 62, 63]);
     }
 
@@ -1450,11 +1877,11 @@ mod tests {
         let memory = memory_over(&mut backing);
         let mut ran = false;
         assert_eq!(
-            run(memory.write(GuestAddress::wasm32(61), 4, |_| ran = true)),
+            run(memory.with_write_slot(GuestAddress::wasm32(61), 4, |_| ran = true)),
             Err(GuestAccessError::OutOfBounds)
         );
         assert_eq!(
-            run(memory.read(GuestAddress::wasm32(u32::MAX), 2, |_| ())),
+            run(memory.with_read_slot(GuestAddress::wasm32(u32::MAX), 2, |_| ())),
             Err(GuestAccessError::OutOfBounds)
         );
         assert!(!ran, "an out-of-bounds access never reaches its closure");
@@ -1581,7 +2008,7 @@ mod tests {
         let mut backing = vec![0_u8; 64];
         let memory = memory_over(&mut backing);
         assert_eq!(
-            run(memory.read(GuestAddress::wasm32(64), 0, <[u8]>::len)),
+            run(memory.read_bytes(GuestAddress::wasm32(64), 0)).map(|bytes| bytes.len()),
             Ok(0)
         );
     }
@@ -1779,12 +2206,14 @@ mod tests {
             text,
         } = driver_over_an_evicted_page();
         let memory = Preview1AsyncMemory::over_swap(&swap);
-        let read = memory.read(
+        let read = memory.with_read_slot(
             GuestAddress::wasm32((TEST_PAGE - 100) as u32),
             text.len(),
-            |bytes| {
+            |slot| {
+                let mut bytes = vec![0_u8; text.len()];
+                slot.read_at(0, &mut bytes);
                 let idle = registry.idle_instances(cpu.now().ticks(), 0);
-                (bytes.to_vec(), idle)
+                (bytes, idle)
             },
         );
         let mut driven = core::pin::pin!(in_guest_turn(turns, read));
@@ -1828,5 +2257,123 @@ mod tests {
             error.detail,
             ProgramExecErrorDetail::RuntimeFailure(_)
         ));
+    }
+
+    #[test]
+    fn shared_memory_accessors_preserve_padding_and_handle_aligned_and_unaligned_futex() {
+        let cells: Vec<core::cell::UnsafeCell<u8>> =
+            (0..64).map(|_| core::cell::UnsafeCell::new(0xcc)).collect();
+        let memory = Preview1AsyncMemory {
+            memory: Preview1Memory::from_test_shared(&cells),
+            residency: None,
+        };
+        run(async {
+            // `with_write_slot` writes only the specified sub-ranges, leaving padding untouched.
+            memory
+                .with_write_slot(GuestAddress::wasm32(4), 12, |mut slot| {
+                    slot.write_at(0, &0x1122_3344_u32.to_le_bytes());
+                    slot.write_at(8, &0x5566_7788_u32.to_le_bytes());
+                })
+                .await?;
+            let mut armed_called = false;
+            let (tag, aligned) = memory
+                .load_u32_armed(GuestAddress::wasm32(4), || {
+                    armed_called = true;
+                    7u8
+                })
+                .await?;
+            assert!(armed_called);
+            assert_eq!(tag, 7);
+            assert_eq!(aligned, 0x1122_3344);
+            // Padding bytes 8..12 remain 0xcc.
+            assert_eq!(
+                memory.read_bytes(GuestAddress::wasm32(8), 4).await?,
+                [0xcc; 4]
+            );
+            // Unaligned futex load falls back to fenced atomic byte reads.
+            memory
+                .write_bytes(GuestAddress::wasm32(17), &0xdead_beef_u32.to_le_bytes())
+                .await?;
+            let (_, unaligned) = memory
+                .load_u32_armed(GuestAddress::wasm32(17), || ())
+                .await?;
+            assert_eq!(unaligned, 0xdead_beef);
+            // Staged slice producer commits only the produced prefix.
+            let produced = memory
+                .write_into_slice_or_staged(GuestAddress::wasm32(24), 16, |buf| {
+                    buf[..5].copy_from_slice(b"hello");
+                    (5, 5usize)
+                })
+                .await?;
+            assert_eq!(produced, 5);
+            assert_eq!(
+                memory.read_bytes(GuestAddress::wasm32(24), 6).await?,
+                [b'h', b'e', b'l', b'l', b'o', 0xcc]
+            );
+            Ok::<_, GuestAccessError>(())
+        })
+        .expect("shared memory operations succeed");
+    }
+
+    #[test]
+    fn shared_memory_concurrent_host_access_is_data_race_free() {
+        use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+        use std::sync::Arc;
+
+        #[repr(C, align(4))]
+        struct SyncSharedBuf([core::cell::UnsafeCell<u8>; 128]);
+        // SAFETY: all concurrent accesses in this test use same-size atomic operations.
+        unsafe impl Sync for SyncSharedBuf {}
+
+        let cells = Arc::new(SyncSharedBuf(core::array::from_fn(|_| {
+            core::cell::UnsafeCell::new(0)
+        })));
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer_cells = Arc::clone(&cells);
+        let writer_stop = Arc::clone(&stop);
+        let writer = std::thread::spawn(move || {
+            let mut v = 0u32;
+            while !writer_stop.load(Ordering::Relaxed) {
+                v = v.wrapping_add(1);
+                // Futex word at offset 0: 4-byte atomic store (matching Wasm `i32.atomic.store`).
+                let futex_ptr = writer_cells.0[0].get().cast::<u32>();
+                // SAFETY: `SyncSharedBuf` is 4-byte aligned and live for the thread's lifetime.
+                let futex = unsafe { AtomicU32::from_ptr(futex_ptr) };
+                futex.store(v.to_le(), Ordering::SeqCst);
+                // Byte payload region at offset 8..40: 1-byte atomic stores.
+                for cell in &writer_cells.0[8..40] {
+                    // SAFETY: `cell.get()` is live for the thread's lifetime; atomic store.
+                    let atom = unsafe { AtomicU8::from_ptr(cell.get()) };
+                    atom.store(v as u8, Ordering::Relaxed);
+                }
+            }
+        });
+
+        let memory = Preview1AsyncMemory {
+            memory: Preview1Memory::from_test_shared(&cells.0),
+            residency: None,
+        };
+        run(async {
+            for i in 0..16u8 {
+                let _ = memory.read_bytes(GuestAddress::wasm32(8), 32).await?;
+                let _ = memory
+                    .load_u32_armed(GuestAddress::wasm32(0), || ())
+                    .await?;
+                memory
+                    .write_bytes(GuestAddress::wasm32(64), &[i; 16])
+                    .await?;
+                let _ = memory
+                    .write_into_slice_or_staged(GuestAddress::wasm32(80), 8, |buf| {
+                        buf[..4].copy_from_slice(&[i; 4]);
+                        (4, 4usize)
+                    })
+                    .await?;
+            }
+            Ok::<_, GuestAccessError>(())
+        })
+        .expect("concurrent shared memory host accesses succeed");
+
+        stop.store(true, Ordering::Relaxed);
+        writer.join().expect("writer thread joined cleanly");
     }
 }

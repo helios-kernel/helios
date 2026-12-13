@@ -1,0 +1,13 @@
+[package]
+name = "helios-paged-bytes"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[dependencies]
+bytes = { version = "1.12.2", default-features = false }
+helios-hal.workspace = true
+thiserror = { version = "2.0.21", default-features = false }
+
+[lints]
+workspace = true

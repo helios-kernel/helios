@@ -3621,6 +3621,7 @@ dependencies = [
  "helios-hal",
  "helios-linux",
  "helios-netstack",
+ "helios-paged-bytes",
  "helios-sync",
  "helios-timer-wheel",
  "helios-unix",
@@ -3807,6 +3808,15 @@ dependencies = [
  "zenwave",
  "zeroize",
  "zstd 0.14.5",
+]
+
+[[package]]
+name = "helios-paged-bytes"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "helios-hal",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

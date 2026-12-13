@@ -5,6 +5,8 @@
 //! implementation lives in `helios-webgpu`; this crate only binds it to the
 //! component world.
 
+#![forbid(unsafe_code)]
+
 use helios_webgpu::component::provider::Provider;
 
 // The export macro names the generated bindings through this module path.

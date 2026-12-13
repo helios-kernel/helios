@@ -53,6 +53,7 @@
 //! discards the plugin's runtime.
 
 #![no_std]
+#![forbid(unsafe_code)]
 
 use thiserror::Error;
 

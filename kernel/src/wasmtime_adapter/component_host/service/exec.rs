@@ -2407,18 +2407,7 @@ where
     let parent = Preview1AsyncMemory::of_shared(&parent_memory);
     in_wasix_guest_turn(
         store.data().guest_turns(),
-        parent.read(GuestAddress::wasm32(0), current_bytes, |source| {
-            // SAFETY: the fork's memory came out of the pool for this
-            // fork alone and holds at least `current_bytes` (checked
-            // above); no instance runs over it yet.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    source.as_ptr(),
-                    fork_memory.data().as_ptr().cast::<u8>().cast_mut(),
-                    current_bytes,
-                );
-            }
-        }),
+        parent.copy_to_exclusive_shared_memory(&fork_memory, current_bytes),
     )
     .await?;
     if let Some(copy_started) = copy_started {
@@ -2838,18 +2827,12 @@ mod tests {
     }
 
     fn view(bytes: &[u8]) -> Preview1Memory {
-        Preview1Memory {
-            base: bytes.as_ptr() as usize,
-            len: bytes.len(),
-        }
+        Preview1Memory::from_test_slice(bytes)
     }
 
     /// The view a restore writes through.
     fn view_mut(bytes: &mut [u8]) -> Preview1Memory {
-        Preview1Memory {
-            base: bytes.as_mut_ptr() as usize,
-            len: bytes.len(),
-        }
+        Preview1Memory::exclusive_mut(bytes)
     }
 
     /// The charge of a process snapshot is the frames of its non-zero pages

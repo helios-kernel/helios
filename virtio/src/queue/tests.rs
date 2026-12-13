@@ -248,8 +248,19 @@ fn split_available_index_keeps_working_past_a_u16_wrap() {
     let mut queue = VirtQueue::new(&transport, 0, 8, 1, features(VirtioFeatures::empty()))
         .expect("queue should initialize");
 
+    #[cfg(miri)]
+    let (start, rounds) = {
+        let start = u16::MAX - 7;
+        match &mut queue.ring {
+            Ring::Split(ring) => ring.seed_wrap_indices(start),
+            Ring::Packed(_) => panic!("expected a split ring"),
+        }
+        (start, 16_u32)
+    };
+    #[cfg(not(miri))]
+    let (start, rounds) = (0_u16, u32::from(u16::MAX) + 5);
+
     let buffer = [3_u8; 8];
-    let rounds = u32::from(u16::MAX) + 5;
     for round in 0..rounds {
         let token = queue
             .submit(&transport, &[&buffer], &mut [])
@@ -260,7 +271,7 @@ fn split_available_index_keeps_working_past_a_u16_wrap() {
 
     assert_eq!(
         split(&queue).published_avail_idx(),
-        (rounds % (u32::from(u16::MAX) + 1)) as u16
+        start.wrapping_add(rounds as u16)
     );
     assert_eq!(queue.available_descriptors(), 8);
 }
@@ -664,6 +675,12 @@ fn packed_concurrent_publish_observes_post_barrier_id_and_len() {
     use core::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
+    struct SendDescPtr(*mut super::packed::PackedDescriptor);
+    // SAFETY: the main thread joins the worker before reusing or dropping
+    // the descriptor ring, and the worker writes only the slot's body before
+    // publishing `flags` via an atomic release store.
+    unsafe impl Send for SendDescPtr {}
+
     let transport = transport();
     let mut queue = VirtQueue::new(&transport, 0, 8, 1, features(VirtioFeatures::RING_PACKED))
         .expect("queue should initialize");
@@ -671,7 +688,11 @@ fn packed_concurrent_publish_observes_post_barrier_id_and_len() {
     // Verify repeatedly across ring wrap-arounds that a concurrent device
     // updating `id` and `len` before releasing `flags` is never observed
     // with pre-publish values.
+    #[cfg(miri)]
+    const ROUNDS: usize = 16;
+    #[cfg(not(miri))]
     const ROUNDS: usize = 200;
+
     let mut buffer = [0_u8; 64];
     for round in 0..ROUNDS {
         let id = queue
@@ -680,17 +701,19 @@ fn packed_concurrent_publish_observes_post_barrier_id_and_len() {
         let position = (round % 8) as u16;
         let wrap = (round / 8) % 2 == 0;
         let expected_len = (round as u32 % 64) + 1;
-        let ring_ptr = packed(&queue) as *const super::packed::PackedRing<FakeTransport> as usize;
+        let desc_ptr = SendDescPtr(packed(&queue).raw_descriptor_ptr(position));
         let started = Arc::new(AtomicBool::new(false));
         let started_dev = Arc::clone(&started);
 
         let handle = std::thread::spawn(move || {
-            // SAFETY: the main thread joins this handle before mutating or
-            // dropping `queue`, and only the device-side descriptor slot at
-            // `position` is written while the driver polls `flags`.
-            let ring = unsafe { &*(ring_ptr as *const super::packed::PackedRing<FakeTransport>) };
+            let desc_ptr = desc_ptr;
             started_dev.store(true, Ordering::Release);
-            ring.device_complete(position, wrap, id, expected_len);
+            // SAFETY: `queue` stays alive and owns its resident descriptor
+            // ring until `handle.join()` completes, and only the device
+            // writes `len`/`id`/`flags` for this in-flight slot.
+            unsafe {
+                super::packed::device_complete_raw_ptr(desc_ptr.0, wrap, id, expected_len);
+            }
         });
 
         while !started.load(Ordering::Acquire) {
@@ -1414,4 +1437,144 @@ fn packed_used_ring_view_tracks_idle_and_completion_lock_free() {
     // Once popped and cursor synced, ring reports idle again.
     // SAFETY: `queue` is alive for the duration of this test.
     assert!(unsafe { view.poll_idle(queue.used_cursor_bits()) });
+}
+
+#[test]
+fn split_corrupted_cyclic_dma_descriptor_table_does_not_loop_or_corrupt_pool() {
+    let transport = transport();
+    let mut queue = VirtQueue::new(&transport, 0, 8, 2, features(VirtioFeatures::empty()))
+        .expect("queue should initialize");
+
+    let input = [1_u8; 16];
+    let mut output = [0_u8; 16];
+    let token = queue
+        .submit(&transport, &[&input], &mut [&mut output])
+        .expect("submission should succeed");
+    assert_eq!(queue.available_descriptors(), 6);
+
+    // Malicious device rewrites DMA descriptor slots into a cycle pointing
+    // back at `token` and out-of-range indices. Because `release_chain`
+    // walks the driver-private shadow table, reclamation stays bounded and
+    // returns the exact original descriptors.
+    split(&queue).device_corrupt_descriptor(
+        token,
+        super::split::Descriptor {
+            addr: 0,
+            len: 0,
+            flags: DESC_F_NEXT,
+            next: token,
+        },
+    );
+    split(&queue).device_corrupt_descriptor(
+        1,
+        super::split::Descriptor {
+            addr: 0,
+            len: 0,
+            flags: DESC_F_NEXT,
+            next: 99,
+        },
+    );
+
+    split(&queue).device_complete(token, 16);
+    assert_eq!(queue.pop_used_with_len(), Ok(Some((token, 16))));
+    assert_eq!(queue.available_descriptors(), 8);
+}
+
+#[test]
+fn split_used_idx_jumping_past_in_flight_is_a_device_fault() {
+    let transport = transport();
+    let mut queue = VirtQueue::new(&transport, 0, 8, 1, features(VirtioFeatures::empty()))
+        .expect("queue should initialize");
+
+    let buffer = [1_u8; 8];
+    let token = queue
+        .submit(&transport, &[&buffer], &mut [])
+        .expect("submission should succeed");
+    let free_before = queue.available_descriptors();
+
+    // Only one chain is in flight, but the device jumps `used.idx` ahead by 4.
+    split(&queue).device_poison_used_slot(0, u32::from(token), 8);
+    split(&queue).device_set_used_idx(4);
+    assert_faulted_without_touching_the_pool(&transport, &mut queue, free_before);
+}
+
+#[test]
+fn split_in_order_batch_exceeding_announced_used_idx_is_a_device_fault() {
+    let transport = transport();
+    let mut queue = VirtQueue::new(&transport, 0, 8, 1, features(VirtioFeatures::IN_ORDER))
+        .expect("queue should initialize");
+
+    let buffer = [1_u8; 8];
+    let _first = queue
+        .submit(&transport, &[&buffer], &mut [])
+        .expect("first submission should succeed");
+    let _second = queue
+        .submit(&transport, &[&buffer], &mut [])
+        .expect("second submission should succeed");
+    let third = queue
+        .submit(&transport, &[&buffer], &mut [])
+        .expect("third submission should succeed");
+    let free_before = queue.available_descriptors();
+
+    // Device names the 3rd in-flight chain (a batch of 3) but only advances
+    // `used.idx` by 1. Accepting it would advance `last_used_idx` past `used.idx`.
+    split(&queue).device_complete_batch(third, 8, 1);
+    assert_faulted_without_touching_the_pool(&transport, &mut queue, free_before);
+}
+
+#[test]
+fn packed_unexpected_wrap_and_half_flipped_flags_are_ignored_until_valid() {
+    let transport = transport();
+    let mut queue = VirtQueue::new(&transport, 0, 8, 1, features(VirtioFeatures::RING_PACKED))
+        .expect("packed queue should initialize");
+
+    let mut output = [0_u8; 16];
+    let id = queue
+        .submit(&transport, &[], &mut [&mut output])
+        .expect("submission should succeed");
+
+    // Stale wrap (both clear when `used_wrap == true`), half-flipped USED
+    // only, and driver-available AVAIL only must all report no completion.
+    for non_used_flags in [0_u16, PACKED_F_USED, PACKED_F_AVAIL] {
+        packed(&queue).device_set_flags(0, non_used_flags);
+        assert!(!queue.has_pending_used());
+        assert_eq!(queue.pop_used_with_len(), Ok(None));
+        assert!(!queue.is_faulted());
+    }
+
+    // Valid completion with both AVAIL and USED matching `used_wrap == true`.
+    packed(&queue).device_complete(0, true, id, 16);
+    assert!(queue.has_pending_used());
+    assert_eq!(queue.pop_used_with_len(), Ok(Some((id, 16))));
+    assert_eq!(queue.available_descriptors(), 8);
+}
+
+#[test]
+fn packed_spurious_used_when_idle_faults_without_mutating_state() {
+    let transport = transport();
+    let mut queue = VirtQueue::new(&transport, 0, 8, 1, features(VirtioFeatures::RING_PACKED))
+        .expect("packed queue should initialize");
+
+    packed(&queue).device_complete(0, true, 0, 0);
+    assert_faulted_without_touching_the_pool(&transport, &mut queue, 8);
+}
+
+#[test]
+fn split_and_packed_oversized_used_len_is_returned_without_ub() {
+    for extra in [VirtioFeatures::empty(), VirtioFeatures::RING_PACKED] {
+        let transport = transport();
+        let mut queue =
+            VirtQueue::new(&transport, 0, 8, 1, features(extra)).expect("queue should initialize");
+        let mut output = [0_u8; 16];
+        let id = queue
+            .submit(&transport, &[], &mut [&mut output])
+            .expect("submission should succeed");
+
+        match &queue.ring {
+            Ring::Split(ring) => ring.device_complete(id, u32::MAX),
+            Ring::Packed(ring) => ring.device_complete(0, true, id, u32::MAX),
+        }
+        assert_eq!(queue.pop_used_with_len(), Ok(Some((id, u32::MAX))));
+        assert_eq!(queue.available_descriptors(), 8);
+    }
 }

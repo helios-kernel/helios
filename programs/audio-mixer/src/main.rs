@@ -7,6 +7,8 @@
 //! - Linux container clients speaking PulseAudio native protocol over the
 //!   cross-ABI `AF_UNIX` `IpcListener` bridge (`/run/pulse/native`)
 
+#![forbid(unsafe_code)]
+
 pub mod error;
 pub mod mixer;
 pub mod pulse;

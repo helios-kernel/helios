@@ -14,6 +14,16 @@
 //! `just test-units` reaches it.
 
 #![no_std]
+#![deny(
+    unsafe_op_in_unsafe_fn,
+    clippy::undocumented_unsafe_blocks,
+    clippy::multiple_unsafe_ops_per_block,
+    clippy::missing_safety_doc,
+    clippy::borrow_as_ptr,
+    clippy::ptr_as_ptr,
+    clippy::cast_ptr_alignment,
+    clippy::transmute_ptr_to_ptr
+)]
 
 extern crate alloc;
 
@@ -48,15 +58,29 @@ pub use address_space::{USER_VA_BASE, USER_VA_END, X86UserAddressSpace};
 /// The address space dereferences what [`Machine::frame_pointer`]
 /// returns, so an implementation guarantees:
 ///
+/// - [`Machine::root_table`] returns a live, 4 KiB-aligned level-4 page
+///   table whose physical address fits in x86-64's 52-bit physical address
+///   field, is never reclaimed while the address space lives, and whose
+///   entries in the user-VA window are never accessed through a concurrent
+///   non-atomic `&mut` reference while the address space exists;
 /// - for every physical address inside a frame or run that
 ///   [`Machine::root_table`], [`Machine::allocate_table`],
 ///   [`Machine::allocate_frame`], [`Machine::allocate_frame_beside`] or
 ///   [`Machine::allocate_run`] produced, or that a caller of
 ///   `substitute_memory` or `substitute_device` names, `frame_pointer`
-///   returns a pointer through which those bytes are readable and
-///   writable for as long as the frame is not given back;
-/// - [`Machine::allocate_table`] returns a zeroed frame nothing else uses,
-///   and a table frame is never reclaimed while the address space lives;
+///   returns a non-null pointer with provenance covering that frame or run
+///   through which those bytes are readable and writable for as long as
+///   the frame is not given back;
+/// - for every 4 KiB-aligned page-table or user-frame physical address,
+///   `frame_pointer` returns a pointer aligned to at least
+///   `align_of::<AtomicU64>()` (in practice 4 KiB-aligned);
+/// - [`Machine::allocate_table`] returns a zeroed, 4 KiB-aligned frame
+///   fitting in x86-64's 52-bit physical address field that nothing else
+///   uses, and a table frame is never reclaimed while the address space
+///   lives;
+/// - [`Machine::allocate_frame`] and [`Machine::allocate_frame_beside`]
+///   return frames disjoint from every other live frame and page table so
+///   frame-to-frame copies never overlap;
 /// - [`Machine::physical_address`] is the inverse of `frame_pointer`.
 pub unsafe trait Machine: Send + Sync + 'static {
     /// The level-4 table of the address space the executing processor
