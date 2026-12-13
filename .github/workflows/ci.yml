@@ -103,6 +103,7 @@ jobs:
               - '!x86/**'
               - '!x86-vmm/**'
               - '!kernel/**'
+              - '!dma/**'
               - '!virtio/**'
               - '!netstack/**'
               - '!chunked-slab/**'
@@ -152,6 +153,7 @@ jobs:
             kernel:
               - '!**/*.md'
               - 'kernel/**'
+              - 'dma/**'
               - 'paged-bytes/**'
               - 'virtio/**'
               - 'netstack/**'
@@ -168,6 +170,11 @@ jobs:
               - '!**/*.md'
               - 'sync/**'
               - 'hal/src/critical_section.rs'
+            # `helios-dma` and the DMA HAL contract it implements.
+            dma:
+              - '!**/*.md'
+              - 'dma/**'
+              - 'hal/src/dma.rs'
             # `helios-paged-bytes` and the page-size contract it rests on.
             paged_bytes:
               - '!**/*.md'

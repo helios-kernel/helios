@@ -1,0 +1,21 @@
+[package]
+name = "helios-dma"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[dependencies]
+crossbeam-utils.workspace = true
+helios-hal.workspace = true
+helios-sync = { workspace = true, features = ["runtime"] }
+spin = { version = "0.12.3", default-features = false, features = ["mutex", "spin_mutex"] }
+tracing.workspace = true
+
+[dev-dependencies]
+futures-lite = "2.7.0"
+
+[target.'cfg(loom)'.dependencies]
+loom = { version = "0.7.3", features = ["futures"] }
+
+[lints]
+workspace = true

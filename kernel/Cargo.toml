@@ -40,6 +40,7 @@ wasmtime-bare-metal = [
 [dependencies]
 helios-sync = { workspace = true, features = ["runtime"] }
 helios-timer-wheel.workspace = true
+helios-dma.workspace = true
 helios-unix = { workspace = true, optional = true }
 helios-linux = { path = "../linux", default-features = false, optional = true }
 helios-btrfs = { path = "../btrfs", default-features = false, features = ["write"] }

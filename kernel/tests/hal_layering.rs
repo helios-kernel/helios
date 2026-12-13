@@ -73,6 +73,7 @@ const PACKAGE_LAYERS: &[(&str, Layer)] = &[
     ("helios-sync", Layer::DeviceAndProtocolLibraries),
     ("helios-paged-bytes", Layer::DeviceAndProtocolLibraries),
     ("helios-timer-wheel", Layer::DeviceAndProtocolLibraries),
+    ("helios-dma", Layer::DeviceAndProtocolLibraries),
     // Compatibility layers
     ("helios-unix", Layer::CompatibilityLayers),
     ("helios-linux", Layer::CompatibilityLayers),
@@ -315,10 +316,11 @@ fn workspace_dependencies_respect_layering() {
                         || (package.name == "helios-virtio"
                             && dependency.name == "helios-netstack")
                         || (package.name == "helios-netstack"
-                            && dependency.name == "helios-chunked-slab");
+                            && dependency.name == "helios-chunked-slab")
+                        || (package.name == "helios-dma" && dependency.name == "helios-sync");
                     if !allowed {
                         violations.push(format!(
-                            "device/protocol library may depend only on hal/ (plus virtio/ on netstack/ and netstack/ on chunked-slab/): {} -> {} ({})",
+                            "device/protocol library may depend only on hal/ (plus virtio/ on netstack/, netstack/ on chunked-slab/, and dma/ on sync/): {} -> {} ({})",
                             package.name,
                             dependency.name,
                             dep_layer.label()

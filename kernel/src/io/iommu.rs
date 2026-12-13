@@ -847,7 +847,6 @@ mod tests {
     use core::alloc::Layout;
     use core::future::Future;
     use core::ops::Range;
-    use core::ptr;
     use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     use futures_lite::future::block_on;
@@ -1004,16 +1003,23 @@ mod tests {
 
     struct HostChunkRegion {
         layout: Layout,
-        base: usize,
+        base: core::ptr::NonNull<u8>,
         chunk_bytes: usize,
         lent: Vec<AtomicBool>,
         returned: ProgressSignal,
     }
 
+    // SAFETY: `HostChunkRegion::base` owns an aligned heap block for the life
+    // of the region, with chunk ownership synchronized by `lent`.
+    unsafe impl Send for HostChunkRegion {}
+    // SAFETY: All interior mutation on `HostChunkRegion` is synchronized by
+    // atomics and `ProgressSignal`.
+    unsafe impl Sync for HostChunkRegion {}
+
     impl Drop for HostChunkRegion {
         fn drop(&mut self) {
             // SAFETY: allocated with `self.layout` in `HostChunkSource::new`.
-            unsafe { dealloc(ptr::with_exposed_provenance_mut(self.base), self.layout) };
+            unsafe { dealloc(self.base.as_ptr(), self.layout) };
         }
     }
 
@@ -1026,10 +1032,10 @@ mod tests {
                 Layout::from_size_align(chunk_bytes * capacity, chunk_bytes).expect("chunk layout");
             // SAFETY: non-zero layout.
             let base = unsafe { alloc_zeroed(layout) };
-            assert!(!base.is_null());
+            let base = core::ptr::NonNull::new(base).expect("non-null host chunk region");
             Self(Arc::new(HostChunkRegion {
                 layout,
-                base: base.expose_provenance(),
+                base,
                 chunk_bytes,
                 lent: (0..capacity).map(|_| AtomicBool::new(false)).collect(),
                 returned: ProgressSignal::new(),
@@ -1037,7 +1043,10 @@ mod tests {
         }
     }
 
-    impl ChunkSource for HostChunkSource {
+    // SAFETY: `HostChunkSource` hands out disjoint, `chunk_bytes`-aligned,
+    // zeroed slices of its live `HostChunkRegion` allocation via `lent` CAS
+    // and keeps the backing memory alive until every clone drops.
+    unsafe impl ChunkSource for HostChunkSource {
         fn lend(&self, bytes: usize) -> Option<LentChunk> {
             assert_eq!(bytes, self.0.chunk_bytes);
             let slot = (0..self.0.lent.len()).find(|&slot| {
@@ -1045,17 +1054,21 @@ mod tests {
                     .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
                     .is_ok()
             })?;
-            Some(LentChunk::new(self.0.base + slot * bytes, bytes))
+            // SAFETY: `slot * bytes < self.0.layout.size()`.
+            let ptr = unsafe { self.0.base.as_ptr().add(slot * bytes) };
+            let ptr = core::ptr::NonNull::new(ptr).expect("non-null chunk pointer");
+            Some(LentChunk::new(ptr, bytes))
         }
 
         fn take_back(&self, chunk: LentChunk) {
-            let slot = (chunk.start() - self.0.base) / self.0.chunk_bytes;
+            let slot = (chunk.start() - self.0.base.addr().get()) / self.0.chunk_bytes;
             assert!(self.0.lent[slot].swap(false, Ordering::SeqCst));
             self.0.returned.signal();
         }
 
         fn span(&self) -> Range<usize> {
-            self.0.base..self.0.base + self.0.lent.len() * self.0.chunk_bytes
+            let base = self.0.base.addr().get();
+            base..base + self.0.lent.len() * self.0.chunk_bytes
         }
 
         fn want_chunk(&self) -> ProgressMark {
