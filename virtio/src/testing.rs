@@ -775,16 +775,17 @@ pub(crate) fn register_transient_dma(ptr: *mut u8, len: usize, writable: bool) {
     {
         return;
     }
-    // Evict any stale transient entries overlapping `start..end`.
-    let overlapping: Vec<usize> = table
-        .transient
-        .iter()
-        .filter_map(|(&base, &(_, region_len, _))| {
-            (start < base + region_len && base < end).then_some(base)
-        })
-        .collect();
-    for key in overlapping {
-        table.transient.remove(&key);
+    // Evict any stale transient entries overlapping `start..end`. Because
+    // `table.transient` maintains non-overlapping ranges sorted by start
+    // address, only the immediate predecessor (`< start`) and entries whose
+    // start lies in `start..end` can overlap.
+    if let Some((&base, &(_, region_len, _))) = table.transient.range(..start).next_back()
+        && base + region_len > start
+    {
+        table.transient.remove(&base);
+    }
+    while let Some((&base, _)) = table.transient.range(start..end).next() {
+        table.transient.remove(&base);
     }
     table
         .transient

@@ -310,9 +310,9 @@ miri-chunked-slab:
     MIRIFLAGS="-Zmiri-tree-borrows -Zmiri-strict-provenance" \
         cargo miri test -p helios-chunked-slab
 
-# Run `helios-virtio`, `helios-tpm` (lib), `i6300esb`, and `helios-hal` MMIO
-# tests under Miri with both Stacked Borrows and Tree Borrows and strict
-# pointer provenance.
+# Run `helios-hal` MMIO, `helios-tpm` (lib), `i6300esb`, and every
+# `unsafe`-exercising module of `helios-virtio` under Miri with both Stacked
+# Borrows and Tree Borrows and strict pointer provenance.
 miri-virtio:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -330,8 +330,11 @@ miri-virtio:
         MIRIFLAGS="${flags}" cargo miri test -p helios-hal -- mmio::tests
         MIRIFLAGS="${flags}" cargo miri test -p helios-tpm --lib
         MIRIFLAGS="${flags}" cargo miri test -p i6300esb
-        MIRIFLAGS="${flags}" cargo miri test -p helios-virtio --lib
+        MIRIFLAGS="${flags}" cargo miri test -p helios-virtio --lib -- \
+            queue:: bus:: pci:: transport:: discovery::tests::mmio_ \
+            block:: net:: console:: inflight::
     done
+
 # Run `helios-sync` weak-memory-order model checks under Loom.
 loom-sync:
     #!/usr/bin/env bash
