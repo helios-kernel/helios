@@ -51,6 +51,250 @@ use crate::memory::{
 
 const PAGE: u64 = PhysFrame::SIZE as u64;
 
+/// Centralized, bounds-checked direct-map accessors for 4 KiB user frames.
+///
+/// Every raw byte/atomic access to a direct-mapped frame in this module goes
+/// through these helpers so:
+/// - every offset and length is validated against `PhysFrame::SIZE` before any
+///   pointer arithmetic;
+/// - frames reachable by concurrent user slices or other processes
+///   (`FrameRef::SharedWritable`, live `SharedPageObject` pages) use atomic
+///   byte accesses and never form Rust `&[u8]` / `&mut [u8]` references;
+/// - device apertures (`FrameRef::Device`) use volatile byte operations;
+/// - single-frame bounds guarantee no slice or copy ever spans across two
+///   distinct physical frame allocations.
+mod frame_io {
+    use core::ptr::NonNull;
+    use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+
+    use helios_hal::pmm::PhysFrame;
+
+    #[inline]
+    fn check_bounds(offset: usize, len: usize) {
+        let end = offset
+            .checked_add(len)
+            .expect("frame_io offset + len overflow");
+        assert!(
+            end <= PhysFrame::SIZE,
+            "frame_io span {offset}..{end} exceeds 4 KiB frame"
+        );
+    }
+
+    /// Copies `src` into an exclusively owned 4 KiB frame at `offset`.
+    ///
+    /// # Safety
+    ///
+    /// `dst` must point to a valid, exclusively owned 4 KiB direct-mapped frame
+    /// (not concurrently accessed by another processor or user slice) disjoint
+    /// from `src`.
+    #[inline]
+    pub(super) unsafe fn copy_exclusive_from_slice(dst: NonNull<u8>, offset: usize, src: &[u8]) {
+        check_bounds(offset, src.len());
+        if src.is_empty() {
+            return;
+        }
+        let target = dst.as_ptr().wrapping_add(offset);
+        // SAFETY: `offset + src.len() <= PhysFrame::SIZE` and `dst` is an
+        // exclusively owned 4 KiB frame disjoint from `src`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(src.as_ptr(), target, src.len());
+        }
+    }
+
+    /// Copies `dst.len()` bytes from an exclusively readable 4 KiB frame at `offset`.
+    ///
+    /// # Safety
+    ///
+    /// `src` must point to a valid 4 KiB direct-mapped frame that is not
+    /// concurrently mutated for the duration of this call and is disjoint from
+    /// `dst`.
+    #[inline]
+    pub(super) unsafe fn copy_exclusive_to_slice(src: NonNull<u8>, offset: usize, dst: &mut [u8]) {
+        check_bounds(offset, dst.len());
+        if dst.is_empty() {
+            return;
+        }
+        let source = src.as_ptr().wrapping_add(offset);
+        // SAFETY: `offset + dst.len() <= PhysFrame::SIZE` and `src` is a live
+        // 4 KiB frame with no concurrent writers, disjoint from `dst`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(source, dst.as_mut_ptr(), dst.len());
+        }
+    }
+
+    /// Copies `len` bytes from a potentially shared 4 KiB frame into a freshly
+    /// allocated, exclusively owned 4 KiB frame using atomic reads.
+    ///
+    /// # Safety
+    ///
+    /// `src` and `dst` must each point to valid, disjoint 4 KiB direct-mapped
+    /// frames, with `dst` exclusively owned by the caller.
+    #[inline]
+    pub(super) unsafe fn copy_shared_to_exclusive(src: NonNull<u8>, dst: NonNull<u8>, len: usize) {
+        check_bounds(0, len);
+        for index in 0..len {
+            let src_slot = src.as_ptr().wrapping_add(index);
+            // SAFETY: `index < len <= PhysFrame::SIZE` in the live 4 KiB source frame.
+            let atom = unsafe { AtomicU8::from_ptr(src_slot) };
+            let byte = atom.load(Ordering::Relaxed);
+            let dst_slot = dst.as_ptr().wrapping_add(index);
+            // SAFETY: `index < len <= PhysFrame::SIZE` in the exclusively owned destination frame.
+            unsafe {
+                dst_slot.write(byte);
+            }
+        }
+    }
+
+    /// Zeroes `len` bytes at `offset` in an exclusively owned 4 KiB frame.
+    ///
+    /// # Safety
+    ///
+    /// `dst` must point to a valid, exclusively owned 4 KiB direct-mapped frame.
+    #[inline]
+    pub(super) unsafe fn zero_exclusive(dst: NonNull<u8>, offset: usize, len: usize) {
+        check_bounds(offset, len);
+        if len == 0 {
+            return;
+        }
+        let target = dst.as_ptr().wrapping_add(offset);
+        // SAFETY: `offset + len <= PhysFrame::SIZE` in an exclusively owned 4 KiB frame.
+        unsafe {
+            core::ptr::write_bytes(target, 0, len);
+        }
+    }
+
+    /// Copies `dst.len()` bytes from a live/shared 4 KiB frame using relaxed
+    /// atomic byte loads (no Rust `&[u8]` aliasing or data races).
+    ///
+    /// # Safety
+    ///
+    /// `src` must point to a live 4 KiB direct-mapped frame for this call.
+    #[inline]
+    pub(super) unsafe fn read_atomic(src: NonNull<u8>, offset: usize, dst: &mut [u8]) {
+        check_bounds(offset, dst.len());
+        for (i, out) in dst.iter_mut().enumerate() {
+            let slot = src.as_ptr().wrapping_add(offset + i);
+            // SAFETY: `offset + i < PhysFrame::SIZE` inside a live 4 KiB frame;
+            // `AtomicU8` has identical layout to `u8`.
+            let atom = unsafe { AtomicU8::from_ptr(slot) };
+            *out = atom.load(Ordering::Relaxed);
+        }
+    }
+
+    /// Copies `src` into a live/shared 4 KiB frame using relaxed atomic byte
+    /// stores (no Rust `&mut [u8]` aliasing or data races).
+    ///
+    /// # Safety
+    ///
+    /// `dst` must point to a live 4 KiB direct-mapped frame for this call.
+    #[inline]
+    pub(super) unsafe fn write_atomic(dst: NonNull<u8>, offset: usize, src: &[u8]) {
+        check_bounds(offset, src.len());
+        for (i, &byte) in src.iter().enumerate() {
+            let slot = dst.as_ptr().wrapping_add(offset + i);
+            // SAFETY: `offset + i < PhysFrame::SIZE` inside a live 4 KiB frame;
+            // `AtomicU8` has identical layout to `u8`.
+            let atom = unsafe { AtomicU8::from_ptr(slot) };
+            atom.store(byte, Ordering::Relaxed);
+        }
+    }
+
+    /// Zeroes `len` bytes at `offset` in a live/shared 4 KiB frame using
+    /// relaxed atomic byte stores.
+    ///
+    /// # Safety
+    ///
+    /// `dst` must point to a live 4 KiB direct-mapped frame for this call.
+    #[inline]
+    pub(super) unsafe fn zero_atomic(dst: NonNull<u8>, offset: usize, len: usize) {
+        check_bounds(offset, len);
+        for i in 0..len {
+            let slot = dst.as_ptr().wrapping_add(offset + i);
+            // SAFETY: `offset + i < PhysFrame::SIZE` inside a live 4 KiB frame.
+            let atom = unsafe { AtomicU8::from_ptr(slot) };
+            atom.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// Compares a live/shared 4 KiB frame against an immutable baseline 4 KiB
+    /// frame without forming `&[u8]` over the live shared frame.
+    ///
+    /// # Safety
+    ///
+    /// Both `live` and `clean` must point to live 4 KiB direct-mapped frames
+    /// for this call, and `clean` must have no concurrent writers.
+    #[inline]
+    pub(super) unsafe fn shared_differs_from_clean(live: NonNull<u8>, clean: NonNull<u8>) -> bool {
+        for i in 0..PhysFrame::SIZE {
+            let live_slot = live.as_ptr().wrapping_add(i);
+            // SAFETY: `i < PhysFrame::SIZE` inside the live 4 KiB frame.
+            let a = unsafe { AtomicU8::from_ptr(live_slot) }.load(Ordering::Relaxed);
+            let clean_slot = clean.as_ptr().wrapping_add(i);
+            // SAFETY: `i < PhysFrame::SIZE` inside the immutable baseline frame.
+            let b = unsafe { clean_slot.read() };
+            if a != b {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Reads `dst.len()` bytes from a mapped device aperture using volatile
+    /// byte loads.
+    ///
+    /// # Safety
+    ///
+    /// `src` must point to a live 4 KiB device-memory kernel alias.
+    #[inline]
+    pub(super) unsafe fn read_volatile(src: NonNull<u8>, offset: usize, dst: &mut [u8]) {
+        check_bounds(offset, dst.len());
+        for (i, out) in dst.iter_mut().enumerate() {
+            let slot = src.as_ptr().wrapping_add(offset + i);
+            // SAFETY: `offset + i < PhysFrame::SIZE` in a live device mapping.
+            *out = unsafe { slot.read_volatile() };
+        }
+    }
+
+    /// Writes `src` into a mapped device aperture using volatile byte stores.
+    ///
+    /// # Safety
+    ///
+    /// `dst` must point to a live 4 KiB device-memory kernel alias.
+    #[inline]
+    pub(super) unsafe fn write_volatile(dst: NonNull<u8>, offset: usize, src: &[u8]) {
+        check_bounds(offset, src.len());
+        for (i, &byte) in src.iter().enumerate() {
+            let slot = dst.as_ptr().wrapping_add(offset + i);
+            // SAFETY: `offset + i < PhysFrame::SIZE` in a live device mapping.
+            unsafe { slot.write_volatile(byte) };
+        }
+    }
+
+    /// Borrows the aligned 32-bit word at `offset` in a 4 KiB RAM frame as an
+    /// [`AtomicU32`].
+    ///
+    /// # Safety
+    ///
+    /// `frame` must point to a live, 4-byte-aligned 4 KiB RAM direct-mapped
+    /// frame that remains allocated for `'a`.
+    #[inline]
+    pub(super) unsafe fn atomic_u32<'a>(frame: NonNull<u8>, offset: usize) -> &'a AtomicU32 {
+        check_bounds(offset, 4);
+        assert!(
+            offset.is_multiple_of(4),
+            "atomic_u32 offset {offset} is not 4-byte aligned"
+        );
+        let ptr = frame.as_ptr().wrapping_add(offset).cast::<u32>();
+        assert!(
+            ptr.is_aligned(),
+            "frame_io atomic_u32 pointer {ptr:p} is not 4-byte aligned"
+        );
+        // SAFETY: `ptr` is aligned, non-null, and lives inside a 4 KiB RAM frame
+        // for `'a`; `AtomicU32` has identical layout to `u32`.
+        unsafe { AtomicU32::from_ptr(ptr) }
+    }
+}
+
 fn deallocate_user_frame_current(frame: NonNull<u8>) {
     deallocate_user_frame_on(helios_hal::cpu::current_processor(), frame);
 }
@@ -526,9 +770,9 @@ impl SharedPageObject {
         let frame = allocate_shared_frame()?;
         let n = bytes.len().min(PhysFrame::SIZE);
         if n > 0 {
-            // SAFETY: `frame` owns a valid 4 KiB page and `n <= PhysFrame::SIZE`.
+            // SAFETY: `frame` is a freshly allocated, exclusively owned 4 KiB page.
             unsafe {
-                core::ptr::copy_nonoverlapping(bytes.as_ptr(), frame.as_ptr().as_ptr(), n);
+                frame_io::copy_exclusive_from_slice(frame.as_ptr(), 0, &bytes[..n]);
             }
         }
         Ok(frame)
@@ -538,13 +782,10 @@ impl SharedPageObject {
     /// copy of `source`.
     pub fn copy_frame(source: &SharedFrame) -> Result<SharedFrame, NativeError> {
         let frame = allocate_shared_frame()?;
-        // SAFETY: `source` and `frame` each own a valid, disjoint 4 KiB page.
+        // SAFETY: `source` is a live 4 KiB frame and `frame` is a freshly
+        // allocated, exclusively owned, disjoint 4 KiB page.
         unsafe {
-            core::ptr::copy_nonoverlapping(
-                source.as_ptr().as_ptr(),
-                frame.as_ptr().as_ptr(),
-                PhysFrame::SIZE,
-            );
+            frame_io::copy_shared_to_exclusive(source.as_ptr(), frame.as_ptr(), PhysFrame::SIZE);
         }
         Ok(frame)
     }
@@ -559,32 +800,28 @@ impl SharedPageObject {
         let frame = allocate_shared_frame()?;
         let n = valid_bytes.min(PhysFrame::SIZE);
         if n > 0 {
-            // SAFETY: `source` and `frame` each own a valid, disjoint 4 KiB
-            // page and `n <= PhysFrame::SIZE`.
+            // SAFETY: `source` is a live 4 KiB frame and `frame` is a freshly
+            // allocated, exclusively owned, disjoint 4 KiB page.
             unsafe {
-                core::ptr::copy_nonoverlapping(
-                    source.as_ptr().as_ptr(),
-                    frame.as_ptr().as_ptr(),
-                    n,
-                );
+                frame_io::copy_shared_to_exclusive(source.as_ptr(), frame.as_ptr(), n);
             }
         }
         Ok(frame)
     }
 
-    /// Safely copies up to `dst.len()` bytes from an immutable [`SharedFrame`]
-    /// starting at `offset` (bounded to `PhysFrame::SIZE`), returning the count
-    /// of bytes copied.
+    /// Safely copies up to `dst.len()` bytes from a [`SharedFrame`] starting
+    /// at `offset` (bounded to `PhysFrame::SIZE`), returning the count of
+    /// bytes copied.
     pub fn read_frame_slice(source: &SharedFrame, offset: usize, dst: &mut [u8]) -> usize {
         if offset >= PhysFrame::SIZE || dst.is_empty() {
             return 0;
         }
         let n = dst.len().min(PhysFrame::SIZE - offset);
-        // SAFETY: `offset < PhysFrame::SIZE`, keeping `src_ptr` within the 4 KiB frame.
-        let src_ptr = unsafe { source.as_ptr().as_ptr().add(offset) };
-        // SAFETY: `offset + n <= PhysFrame::SIZE` and `source` stays alive for this call.
-        let src = unsafe { core::slice::from_raw_parts(src_ptr, n) };
-        dst[..n].copy_from_slice(src);
+        // SAFETY: `source` stays alive for this call; atomic reads avoid
+        // aliasing UB if `source` is concurrently mapped writable.
+        unsafe {
+            frame_io::read_atomic(source.as_ptr(), offset, &mut dst[..n]);
+        }
         n
     }
 
@@ -662,27 +899,17 @@ impl SharedPageObject {
         }
         let frame = allocate_shared_frame()?;
         if !bytes.is_empty() {
-            // SAFETY: `frame` is a newly allocated, unshared 4 KiB user frame
-            // and `bytes.len() <= PAGE`.
+            // SAFETY: `frame` is a newly allocated, unshared 4 KiB user frame.
             unsafe {
-                core::ptr::copy_nonoverlapping(
-                    bytes.as_ptr(),
-                    frame.as_ptr().as_ptr(),
-                    bytes.len(),
-                );
+                frame_io::copy_exclusive_from_slice(frame.as_ptr(), 0, bytes);
             }
         }
         let clean = if state.track_dirty {
             let clean_frame = allocate_shared_frame()?;
             if !bytes.is_empty() {
-                // SAFETY: `clean_frame` is a newly allocated, unshared 4 KiB
-                // user frame and `bytes.len() <= PAGE`.
+                // SAFETY: `clean_frame` is a newly allocated, unshared 4 KiB user frame.
                 unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        bytes.as_ptr(),
-                        clean_frame.as_ptr().as_ptr(),
-                        bytes.len(),
-                    );
+                    frame_io::copy_exclusive_from_slice(clean_frame.as_ptr(), 0, bytes);
                 }
             }
             Some(Arc::new(clean_frame))
@@ -734,13 +961,10 @@ impl SharedPageObject {
         let Some(clean) = &slot.clean else {
             return false;
         };
-        // SAFETY: both `slot.frame` and `clean` own valid 4 KiB direct-mapped frames.
-        let live_slice =
-            unsafe { core::slice::from_raw_parts(slot.frame.as_ptr().as_ptr(), PAGE as usize) };
-        // SAFETY: `clean` owns a valid 4 KiB direct-mapped frame while `state` is locked.
-        let clean_slice =
-            unsafe { core::slice::from_raw_parts(clean.as_ptr().as_ptr(), PAGE as usize) };
-        live_slice != clean_slice
+        // SAFETY: both `slot.frame` and `clean` own valid 4 KiB direct-mapped
+        // frames while `state` is locked; `clean` is never mapped into user
+        // space and `shared_differs_from_clean` reads `slot.frame` atomically.
+        unsafe { frame_io::shared_differs_from_clean(slot.frame.as_ptr(), clean.as_ptr()) }
     }
 
     /// Extracts all resident frames as uniquely owned `SharedFrame`s when this
@@ -771,22 +995,18 @@ impl SharedPageObject {
             let step = (bytes.len() - done).min(PAGE as usize - into_page);
             if let Some(slot) = state.pages.get_mut(&page_index) {
                 let src = &bytes[done..done + step];
-                // SAFETY: `into_page <= PAGE`, keeping `dst` within the 4 KiB frame.
-                let dst = unsafe { slot.frame.as_ptr().as_ptr().add(into_page) };
-                // SAFETY: `into_page + step <= PAGE`, and `slot.frame` stays
-                // live while `state` is locked.
+                // SAFETY: `slot.frame` is a live 4 KiB frame while `state` is
+                // locked; atomic stores avoid data races with user mappings.
                 unsafe {
-                    core::ptr::copy_nonoverlapping(src.as_ptr(), dst, step);
+                    frame_io::write_atomic(slot.frame.as_ptr(), into_page, src);
                 }
                 if let Some(clean) = &mut slot.clean
                     && let Some(clean_base) = ensure_clean_unique(clean)
                 {
-                    // SAFETY: `into_page <= PAGE`, keeping `clean_dst` within `clean`.
-                    let clean_dst = unsafe { clean_base.as_ptr().add(into_page) };
-                    // SAFETY: `into_page + step <= PAGE`, and `clean` is uniquely
-                    // owned under `state`.
+                    // SAFETY: `clean` is uniquely owned under `state` and never
+                    // mapped into user space.
                     unsafe {
-                        core::ptr::copy_nonoverlapping(src.as_ptr(), clean_dst, step);
+                        frame_io::copy_exclusive_from_slice(clean_base, into_page, src);
                     }
                 }
             }
@@ -809,12 +1029,15 @@ impl SharedPageObject {
             let into_page = (pos % PAGE) as usize;
             let step = (out.len() - done).min(PAGE as usize - into_page);
             if let Some(slot) = state.pages.get(&page_index) {
-                // SAFETY: `into_page <= PAGE`, keeping `src_ptr` within the 4 KiB frame.
-                let src_ptr = unsafe { slot.frame.as_ptr().as_ptr().add(into_page) };
-                // SAFETY: `into_page + step <= PAGE` and `slot.frame` is a live
-                // 4 KiB direct-mapped frame while `state` is locked.
-                let src = unsafe { core::slice::from_raw_parts(src_ptr, step) };
-                out[done..done + step].copy_from_slice(src);
+                // SAFETY: `slot.frame` is a live 4 KiB frame while `state` is
+                // locked; atomic reads avoid aliasing UB with user mappings.
+                unsafe {
+                    frame_io::read_atomic(
+                        slot.frame.as_ptr(),
+                        into_page,
+                        &mut out[done..done + step],
+                    );
+                }
             }
             done += step;
         }
@@ -831,20 +1054,18 @@ impl SharedPageObject {
             && let Some(slot) = state.pages.get_mut(&(eof_page - 1))
         {
             let zero_len = PAGE as usize - tail_offset;
-            // SAFETY: `tail_offset < PAGE` within the live 4 KiB frame.
-            let dst = unsafe { slot.frame.as_ptr().as_ptr().add(tail_offset) };
-            // SAFETY: `tail_offset + zero_len == PAGE` within the live 4 KiB frame.
+            // SAFETY: `slot.frame` is a live 4 KiB frame while `state` is
+            // locked; atomic stores avoid data races with user mappings.
             unsafe {
-                core::ptr::write_bytes(dst, 0, zero_len);
+                frame_io::zero_atomic(slot.frame.as_ptr(), tail_offset, zero_len);
             }
             if let Some(clean) = &mut slot.clean
                 && let Some(clean_base) = ensure_clean_unique(clean)
             {
-                // SAFETY: `tail_offset < PAGE` within `clean`'s 4 KiB frame.
-                let clean_dst = unsafe { clean_base.as_ptr().add(tail_offset) };
-                // SAFETY: `tail_offset + zero_len == PAGE` within `clean`'s 4 KiB frame.
+                // SAFETY: `clean` is uniquely owned under `state` and never
+                // mapped into user space.
                 unsafe {
-                    core::ptr::write_bytes(clean_dst, 0, zero_len);
+                    frame_io::zero_exclusive(clean_base, tail_offset, zero_len);
                 }
             }
         }
@@ -864,6 +1085,8 @@ impl SharedPageObject {
             return Vec::new();
         }
         let mut runs = Vec::new();
+        let mut live_buf = [0_u8; PhysFrame::SIZE];
+        let mut clean_buf = [0_u8; PhysFrame::SIZE];
         let mut done = 0u64;
         while done < valid_len {
             let pos = file_offset.saturating_add(done);
@@ -873,14 +1096,19 @@ impl SharedPageObject {
             if let Some(slot) = state.pages.get(&page_index)
                 && let Some(clean) = &slot.clean
             {
-                // SAFETY: `into_page <= PAGE` inside the live 4 KiB frame.
-                let live_ptr = unsafe { slot.frame.as_ptr().as_ptr().add(into_page) };
-                // SAFETY: `into_page + step <= PAGE` inside the live 4 KiB frame.
-                let live_slice = unsafe { core::slice::from_raw_parts(live_ptr, step) };
-                // SAFETY: `into_page <= PAGE` inside `clean`'s 4 KiB frame.
-                let clean_ptr = unsafe { clean.as_ptr().as_ptr().add(into_page) };
-                // SAFETY: `into_page + step <= PAGE` inside `clean`'s 4 KiB frame.
-                let clean_slice = unsafe { core::slice::from_raw_parts(clean_ptr, step) };
+                let live_slice = &mut live_buf[..step];
+                let clean_slice = &mut clean_buf[..step];
+                // SAFETY: `slot.frame` is live while `state` is locked;
+                // snapshotting atomically avoids aliasing UB and TOCTOU
+                // drift between diffing and copying dirty runs.
+                unsafe {
+                    frame_io::read_atomic(slot.frame.as_ptr(), into_page, live_slice);
+                }
+                // SAFETY: `clean` is a live kernel-private baseline frame with
+                // no concurrent writers while `state` is locked.
+                unsafe {
+                    frame_io::copy_exclusive_to_slice(clean.as_ptr(), into_page, clean_slice);
+                }
                 let mut idx = 0usize;
                 while idx < step {
                     if live_slice[idx] == clean_slice[idx] {
@@ -917,11 +1145,10 @@ impl SharedPageObject {
                 && let Some(clean_base) = ensure_clean_unique(clean)
             {
                 let src = &bytes[done..done + step];
-                // SAFETY: `into_page <= PAGE` inside `clean`'s 4 KiB frame.
-                let clean_dst = unsafe { clean_base.as_ptr().add(into_page) };
-                // SAFETY: `into_page + step <= PAGE` inside `clean`'s 4 KiB frame.
+                // SAFETY: `clean` is uniquely owned under `state` and never
+                // mapped into user space.
                 unsafe {
-                    core::ptr::copy_nonoverlapping(src.as_ptr(), clean_dst, step);
+                    frame_io::copy_exclusive_from_slice(clean_base, into_page, src);
                 }
             }
             done += step;
@@ -1050,7 +1277,7 @@ impl FrameRef {
         }
     }
 
-    fn release(self, processor: helios_hal::cpu::ProcessorId) {
+    fn release(self, processor: helios_hal::cpu::ProcessorId, _proof: ShootdownProof) {
         match self {
             Self::Unique(ptr) => deallocate_user_frame_on(processor, ptr),
             Self::Cow(shared) | Self::SharedWritable(shared) => drop(shared),
@@ -1070,27 +1297,93 @@ fn hardware_flags(flags: PageFlags, is_cow: bool) -> PageFlags {
     }
 }
 
-/// What a change took out of the tables: the frames to free once its
-/// shootdown is done, and the page span `[first, last)` it removed or
-/// narrowed translations in, empty when it touched none.
-struct Removed {
+/// Zero-sized witness proving that every active processor has invalidated any
+/// cached TLB translation for a removed frame (or that the address space is
+/// being exclusively dropped with `&mut self`).
+#[derive(Clone, Copy)]
+struct ShootdownProof(());
+
+/// Linear token tracking hardware page-table removals or permission
+/// narrowings whose TLB shootdown has not yet completed.
+///
+/// Every code path that uninstalls or narrows a PTE records the affected page
+/// (and any removed [`FrameRef`]) in a `PendingShootdown` and must consume it
+/// via [`Self::complete`] or [`Self::flush_tlb`]. Dropping a `PendingShootdown`
+/// with an uncompleted shootdown or unreleased frames panics immediately so
+/// frames can never be reclaimed ahead of TLB invalidation.
+#[must_use = "pending TLB shootdown must be completed before releasing removed frames"]
+struct PendingShootdown {
     frames: Vec<FrameRef>,
     first: u64,
     last: u64,
+    flushed: bool,
 }
 
-impl Removed {
+impl PendingShootdown {
     fn new() -> Self {
         Self {
             frames: Vec::new(),
             first: u64::MAX,
             last: 0,
+            flushed: true,
         }
     }
 
     fn touch(&mut self, base: u64) {
         self.first = self.first.min(base);
         self.last = self.last.max(base + PAGE);
+        self.flushed = false;
+    }
+
+    fn record_narrowed(&mut self, base: u64) {
+        self.touch(base);
+    }
+
+    fn record_unmapped_alias(&mut self, base: u64) {
+        self.touch(base);
+    }
+
+    fn record_unmapped(&mut self, base: u64, frame: FrameRef) {
+        self.touch(base);
+        self.frames.push(frame);
+    }
+
+    /// Runs the TLB shootdown for any recorded span `[first, last)` and mints a
+    /// [`ShootdownProof`] witness. Used by break-before-make paths that install
+    /// a replacement PTE or copy frame bytes before releasing the old frame.
+    fn flush_tlb<Tables: UserTranslation>(
+        &mut self,
+        space: &NativeSpace<Tables>,
+        tables: &Tables,
+    ) -> ShootdownProof {
+        if !self.flushed {
+            space.invalidate_if_active(tables, self.first, self.last);
+            self.first = u64::MAX;
+            self.last = 0;
+            self.flushed = true;
+        }
+        ShootdownProof(())
+    }
+
+    /// Completes the pending TLB shootdown and releases every removed frame.
+    fn complete<Tables: UserTranslation>(mut self, space: &NativeSpace<Tables>, tables: &Tables) {
+        let proof = self.flush_tlb(space, tables);
+        let processor = helios_hal::cpu::current_processor();
+        for frame in self.frames.drain(..) {
+            frame.release(processor, proof);
+        }
+    }
+}
+
+impl Drop for PendingShootdown {
+    fn drop(&mut self) {
+        assert!(
+            self.flushed && self.frames.is_empty(),
+            "PendingShootdown dropped without completing TLB shootdown ({:#x}..{:#x}, {} frames)",
+            self.first,
+            self.last,
+            self.frames.len()
+        );
     }
 }
 
@@ -1098,7 +1391,7 @@ impl Removed {
 /// pages it had installed already taken back out.
 struct Failed {
     error: NativeError,
-    removed: Removed,
+    removed: PendingShootdown,
 }
 
 fn processor_bit_or_zero(processor: ProcessorId) -> u64 {
@@ -1206,12 +1499,8 @@ impl<Tables: UserTranslation> NativeSpace<Tables> {
 
     /// Completes a change: invalidates what it removed or narrowed wherever
     /// a slice may hold it, then frees the frames it took out.
-    fn complete(&self, tables: &Tables, removed: Removed) {
-        self.invalidate_if_active(tables, removed.first, removed.last);
-        let processor = helios_hal::cpu::current_processor();
-        for frame in removed.frames {
-            frame.release(processor);
-        }
+    fn complete(&self, tables: &Tables, pending: PendingShootdown) {
+        pending.complete(self, tables);
     }
 }
 
@@ -1244,18 +1533,17 @@ impl<Tables: UserTranslation> SpaceState<Tables> {
     /// Another thread's slice may have reached any committed page, so their
     /// frames wait for the shootdown. Swapped-out pages have no hardware PTE
     /// and queue their tokens onto `orphan_tokens`.
-    fn take(&mut self, first: u64, last: u64) -> Removed {
-        let mut removed = Removed::new();
+    fn take(&mut self, first: u64, last: u64) -> PendingShootdown {
+        let mut pending = PendingShootdown::new();
         for (base, frame) in self.pages.remove_range_refs(first, last) {
             if let FrameRef::Swapped(token) = frame {
                 self.pages.orphan_tokens.push(token);
                 continue;
             }
             self.tables.uninstall(base);
-            removed.touch(base);
-            removed.frames.push(frame);
+            pending.record_unmapped(base, frame);
         }
-        removed
+        pending
     }
 
     fn fail(&mut self, first: u64, last: u64, error: NativeError) -> Failed {
@@ -1348,13 +1636,10 @@ impl<Tables: UserTranslation> SpaceState<Tables> {
                 };
                 // SAFETY: both `shared.as_ptr()` and `new_frame` are valid 4 KiB
                 // direct-mapped user frames; `shared` is read-only in hardware
-                // and remains alive until dropped below.
+                // and remains alive until dropped below, and `new_frame` is
+                // freshly allocated and exclusively owned.
                 unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        shared.as_ptr().as_ptr(),
-                        new_frame.as_ptr(),
-                        PAGE as usize,
-                    );
+                    frame_io::copy_shared_to_exclusive(shared.as_ptr(), new_frame, PAGE as usize);
                 }
                 if flags.contains(PageFlags::EXECUTE) {
                     self.tables.sync_executable_frame(new_frame);
@@ -1365,7 +1650,9 @@ impl<Tables: UserTranslation> SpaceState<Tables> {
                 // translation and shoot down active slices before installing
                 // the private physical frame.
                 self.tables.uninstall(base);
-                space.invalidate_if_active(&self.tables, base, base + PAGE);
+                let mut pending = PendingShootdown::new();
+                pending.record_unmapped_alias(base);
+                let proof = pending.flush_tlb(space, &self.tables);
                 if let Err(error) = self.tables.install(base, new_phys, flags) {
                     let _ = self
                         .tables
@@ -1376,7 +1663,7 @@ impl<Tables: UserTranslation> SpaceState<Tables> {
                 }
                 self.pages
                     .insert_frame_ref(base, FrameRef::Unique(new_frame));
-                drop(shared);
+                FrameRef::Cow(shared).release(processor, proof);
                 Ok(())
             }
         }
@@ -1478,18 +1765,21 @@ unsafe impl<Tables: UserTranslation> UserSpace for NativeSpace<Tables> {
     }
 
     fn read(&self, address: VirtAddr, output: &mut [u8]) -> Result<(), NativeError> {
-        self.shared
-            .state
-            .lock()
+        let state = self.shared.state.lock();
+        let concurrent = self.active_slice_mask() != 0;
+        state
             .pages
-            .read(address.raw() as u64, output)
+            .read_with_access_mode(address.raw() as u64, output, PageFlags::READ, concurrent)
     }
 
     fn read_unrestricted(&self, address: VirtAddr, output: &mut [u8]) -> Result<(), NativeError> {
-        self.shared.state.lock().pages.read_with_access(
+        let state = self.shared.state.lock();
+        let concurrent = self.active_slice_mask() != 0;
+        state.pages.read_with_access_mode(
             address.raw() as u64,
             output,
             PageFlags::empty(),
+            concurrent,
         )
     }
 
@@ -1510,7 +1800,10 @@ unsafe impl<Tables: UserTranslation> UserSpace for NativeSpace<Tables> {
         }
         let (first, last) = state.pages.span(address, bytes.len() as u64)?;
         state.ensure_writable_range(self, first, last, true)?;
-        state.pages.write(address, bytes, PageFlags::WRITE)?;
+        let concurrent = self.active_slice_mask() != 0;
+        state
+            .pages
+            .write_with_mode(address, bytes, PageFlags::WRITE, concurrent)?;
         state.sync_executable_range(first, last);
         Ok(())
     }
@@ -1526,7 +1819,10 @@ unsafe impl<Tables: UserTranslation> UserSpace for NativeSpace<Tables> {
         }
         let (first, last) = state.pages.span(address, bytes.len() as u64)?;
         state.ensure_writable_range(self, first, last, false)?;
-        state.pages.write(address, bytes, PageFlags::empty())?;
+        let concurrent = self.active_slice_mask() != 0;
+        state
+            .pages
+            .write_with_mode(address, bytes, PageFlags::empty(), concurrent)?;
         state.sync_executable_range(first, last);
         Ok(())
     }
@@ -1542,11 +1838,12 @@ unsafe impl<Tables: UserTranslation> UserSpace for NativeSpace<Tables> {
             return Err(NativeError::NotMapped);
         }
         let (_, region) = state.pages.region_at(first).ok_or(NativeError::NotMapped)?;
-        if !region.flags.contains(PageFlags::READ) {
+        if region.kind == RegionKind::Device || !region.flags.contains(PageFlags::READ) {
             return Err(NativeError::NotMapped);
         }
         let frame = match state.pages.frames.get(&first) {
             Some(FrameRef::Swapped(_)) => return Err(NativeError::Swapped),
+            Some(FrameRef::Device { .. }) => return Err(NativeError::NotMapped),
             Some(frame_ref) => frame_ref.resident_ptr().ok_or(NativeError::NotMapped)?,
             None => match region.kind {
                 RegionKind::PrivateAnonymous => return Ok(0),
@@ -1557,11 +1854,9 @@ unsafe impl<Tables: UserTranslation> UserSpace for NativeSpace<Tables> {
             },
         };
         let offset = (address - first) as usize;
-        // SAFETY: `offset < PAGE`, so the offset stays within `first`'s 4 KiB frame.
-        let ptr = unsafe { frame.as_ptr().add(offset) }.cast::<AtomicU32>();
-        // SAFETY: `address` is 4-byte aligned and `frame` stays allocated while
-        // `state` is locked.
-        let word = unsafe { &*ptr };
+        // SAFETY: `frame` is a live, page-aligned 4 KiB RAM frame while `state`
+        // is locked and `offset` is 4-byte aligned within the page.
+        let word = unsafe { frame_io::atomic_u32(frame, offset) };
         Ok(u32::from_le(word.load(Ordering::SeqCst)))
     }
 
@@ -1576,11 +1871,12 @@ unsafe impl<Tables: UserTranslation> UserSpace for NativeSpace<Tables> {
             return Err(NativeError::NotMapped);
         }
         let (_, region) = state.pages.region_at(first).ok_or(NativeError::NotMapped)?;
-        if !region.flags.contains(PageFlags::WRITE) {
+        if region.kind == RegionKind::Device || !region.flags.contains(PageFlags::WRITE) {
             return Err(NativeError::NotMapped);
         }
         match state.pages.frames.get(&first) {
             Some(FrameRef::Swapped(_)) => return Err(NativeError::Swapped),
+            Some(FrameRef::Device { .. }) => return Err(NativeError::NotMapped),
             None => match region.kind {
                 RegionKind::PrivateAnonymous => state.commit(first, region.flags, region.kind)?,
                 RegionKind::PrivateFile | RegionKind::Shared => {
@@ -1596,11 +1892,9 @@ unsafe impl<Tables: UserTranslation> UserSpace for NativeSpace<Tables> {
             .and_then(|page| page.frame)
             .ok_or(NativeError::NotMapped)?;
         let offset = (address - first) as usize;
-        // SAFETY: `offset < PAGE`, so the offset stays within `first`'s 4 KiB frame.
-        let ptr = unsafe { frame.as_ptr().add(offset) }.cast::<AtomicU32>();
-        // SAFETY: `address` is 4-byte aligned and `frame` stays allocated while
-        // `state` is locked.
-        let word = unsafe { &*ptr };
+        // SAFETY: `frame` is a live, page-aligned 4 KiB RAM frame while `state`
+        // is locked and `offset` is 4-byte aligned within the page.
+        let word = unsafe { frame_io::atomic_u32(frame, offset) };
         word.store(value.to_le(), Ordering::SeqCst);
         if region.flags.contains(PageFlags::EXECUTE) {
             state.tables.sync_executable_frame(frame);
@@ -1624,11 +1918,14 @@ unsafe impl<Tables: UserTranslation> UserSpace for NativeSpace<Tables> {
             return Err(NativeError::NotMapped);
         }
         let (_, region) = state.pages.region_at(first).ok_or(NativeError::NotMapped)?;
-        if !region.flags.contains(PageFlags::READ | PageFlags::WRITE) {
+        if region.kind == RegionKind::Device
+            || !region.flags.contains(PageFlags::READ | PageFlags::WRITE)
+        {
             return Err(NativeError::NotMapped);
         }
         match state.pages.frames.get(&first) {
             Some(FrameRef::Swapped(_)) => return Err(NativeError::Swapped),
+            Some(FrameRef::Device { .. }) => return Err(NativeError::NotMapped),
             None => match region.kind {
                 RegionKind::PrivateAnonymous => state.commit(first, region.flags, region.kind)?,
                 RegionKind::PrivateFile | RegionKind::Shared => {
@@ -1644,11 +1941,9 @@ unsafe impl<Tables: UserTranslation> UserSpace for NativeSpace<Tables> {
             .and_then(|page| page.frame)
             .ok_or(NativeError::NotMapped)?;
         let offset = (address - first) as usize;
-        // SAFETY: `offset < PAGE`, so the offset stays within `first`'s 4 KiB frame.
-        let ptr = unsafe { frame.as_ptr().add(offset) }.cast::<AtomicU32>();
-        // SAFETY: `address` is 4-byte aligned and `frame` stays allocated while
-        // `state` is locked.
-        let word = unsafe { &*ptr };
+        // SAFETY: `frame` is a live, page-aligned 4 KiB RAM frame while `state`
+        // is locked and `offset` is 4-byte aligned within the page.
+        let word = unsafe { frame_io::atomic_u32(frame, offset) };
         let res = word
             .compare_exchange(
                 expected.to_le(),
@@ -1681,14 +1976,14 @@ unsafe impl<Tables: UserTranslation> UserSpace for NativeSpace<Tables> {
             return Err(NativeError::NotMapped);
         }
         let SpaceState { pages, tables } = &mut *state;
-        let mut narrowed = Removed::new();
+        let mut narrowed = PendingShootdown::new();
         pages.protect_range_with_sharing(
             first,
             last,
             flags,
-            |base, ptr, old_flags, is_cow, device_kind| {
+            |base, ptr, old_flags, effective_flags, is_cow, device_kind| {
                 let old_hw = hardware_flags(old_flags, is_cow);
-                let new_hw = hardware_flags(flags, is_cow);
+                let new_hw = hardware_flags(effective_flags, is_cow);
                 if old_hw != new_hw {
                     if let Some(kind) = device_kind {
                         tables.protect_device(base, new_hw, kind);
@@ -1702,7 +1997,7 @@ unsafe impl<Tables: UserTranslation> UserSpace for NativeSpace<Tables> {
                         tables.protect(base, new_hw);
                     }
                     if !new_hw.contains(old_hw) {
-                        narrowed.touch(base);
+                        narrowed.record_narrowed(base);
                     }
                 }
             },
@@ -1716,15 +2011,14 @@ unsafe impl<Tables: UserTranslation> UserSpace for NativeSpace<Tables> {
         let mut state = self.shared.state.lock();
         state.pages.span(first, last - first)?;
         let SpaceState { pages, tables } = &mut *state;
-        let mut removed = Removed::new();
+        let mut removed = PendingShootdown::new();
         for (base, frame) in pages.discard_range_refs(first, last) {
             if let FrameRef::Swapped(token) = frame {
                 pages.orphan_tokens.push(token);
                 continue;
             }
             tables.uninstall(base);
-            removed.touch(base);
-            removed.frames.push(frame);
+            removed.record_unmapped(base, frame);
         }
         self.complete(&state.tables, removed);
         Ok(())
@@ -1764,18 +2058,18 @@ unsafe impl<Tables: UserTranslation> UserSpace for NativeSpace<Tables> {
             if let Err(error) = state.tables.install(target, physical, hw) {
                 // Unwind the destination. Its moved translations alias frames
                 // the source still owns, so none are freed here.
-                let mut unwound = Removed::new();
+                let mut unwound = PendingShootdown::new();
                 for (base, _, _) in &committed[..index] {
                     let target = to_first + (base - from_first);
                     state.tables.uninstall(target);
-                    unwound.touch(target);
+                    unwound.record_unmapped_alias(target);
                 }
                 self.complete(&state.tables, unwound);
                 return Err(error);
             }
         }
         let SpaceState { pages, tables } = &mut *state;
-        let mut source = Removed::new();
+        let mut source = PendingShootdown::new();
         let moved_guards: Vec<u64> = pages.guards.range(from_first..from_last).copied().collect();
         for base in &moved_guards {
             pages.guards.remove(base);
@@ -1785,7 +2079,7 @@ unsafe impl<Tables: UserTranslation> UserSpace for NativeSpace<Tables> {
         for (base, frame) in moved {
             if !frame.is_swapped() {
                 tables.uninstall(base);
-                source.touch(base);
+                source.record_unmapped_alias(base);
             }
             pages.insert_frame_ref(to_first + (base - from_first), frame);
         }
@@ -1878,7 +2172,7 @@ unsafe impl<Tables: UserTranslation> UserSpace for NativeSpace<Tables> {
             start: state.pages.start,
             end: state.pages.end,
         };
-        let mut narrowed = Removed::new();
+        let mut narrowed = PendingShootdown::new();
         let SpaceState { pages, tables } = &mut *state;
         let keys: Vec<u64> = pages.frames.keys().copied().collect();
         for base in keys {
@@ -1916,7 +2210,7 @@ unsafe impl<Tables: UserTranslation> UserSpace for NativeSpace<Tables> {
             child_pages.insert_frame_ref(base, child_ref);
             if narrowed_parent && flags.contains(PageFlags::WRITE) {
                 tables.protect(base, hardware_flags(flags, true));
-                narrowed.touch(base);
+                narrowed.record_narrowed(base);
             }
         }
         // Shoot down every narrowed parent PTE before exposing the child space
@@ -1966,15 +2260,14 @@ unsafe impl<Tables: UserTranslation> UserSpace for NativeSpace<Tables> {
         }
         if guarded {
             let SpaceState { pages, tables } = &mut *state;
-            let mut removed = Removed::new();
+            let mut removed = PendingShootdown::new();
             for (base, frame) in pages.discard_range_refs(first, last) {
                 if let FrameRef::Swapped(token) = frame {
                     pages.orphan_tokens.push(token);
                     continue;
                 }
                 tables.uninstall(base);
-                removed.touch(base);
-                removed.frames.push(frame);
+                removed.record_unmapped(base, frame);
             }
             for base in (first..last).step_by(PAGE as usize) {
                 pages.guards.insert(base);
@@ -2091,7 +2384,9 @@ unsafe impl<Tables: UserTranslation> UserSpace for NativeSpace<Tables> {
             );
             let old_is_cow = old_ref.is_cow();
             state.tables.uninstall(base);
-            self.invalidate_if_active(&state.tables, base, base + PAGE);
+            let mut pending = PendingShootdown::new();
+            pending.record_unmapped_alias(base);
+            let proof = pending.flush_tlb(self, &state.tables);
             if let Err(error) = state.tables.install(base, new_phys, flags) {
                 let _ = state
                     .tables
@@ -2102,7 +2397,7 @@ unsafe impl<Tables: UserTranslation> UserSpace for NativeSpace<Tables> {
             state
                 .pages
                 .insert_frame_ref(base, FrameRef::SharedWritable(frame));
-            old_ref.release(helios_hal::cpu::current_processor());
+            old_ref.release(helios_hal::cpu::current_processor(), proof);
         } else {
             state.tables.install(base, new_phys, flags)?;
             state
@@ -2149,6 +2444,9 @@ unsafe impl<Tables: UserTranslation> UserSpace for NativeSpace<Tables> {
             return Err(NativeError::NotMapped);
         }
         let (_, region) = state.pages.region_at(base).ok_or(NativeError::NotMapped)?;
+        if region.kind == RegionKind::Device {
+            return Err(NativeError::Overlap);
+        }
         if state.pages.frames.contains_key(&base) {
             return Err(NativeError::Overlap);
         }
@@ -2176,6 +2474,11 @@ unsafe impl<Tables: UserTranslation> UserSpace for NativeSpace<Tables> {
         let region = mapping.region();
         if !offset.is_multiple_of(PAGE)
             || !region.is_frame_aligned()
+            || region
+                .physical
+                .start
+                .checked_add(region.physical.bytes)
+                .is_none()
             || offset
                 .checked_add(len)
                 .is_none_or(|end| end > region.physical.bytes)
@@ -2192,6 +2495,7 @@ unsafe impl<Tables: UserTranslation> UserSpace for NativeSpace<Tables> {
         let hw_flags = flags - PageFlags::EXECUTE;
         for (page_index, base) in (first..last).step_by(PAGE as usize).enumerate() {
             let delta = offset + (page_index as u64) * PAGE;
+            let delta_usize = usize::try_from(delta).map_err(|_| NativeError::Address)?;
             let physical = region.physical.start + delta;
             if let Err(error) = state.tables.install_device(base, physical, hw_flags, kind) {
                 let failed = state.fail(first, base, error);
@@ -2201,7 +2505,7 @@ unsafe impl<Tables: UserTranslation> UserSpace for NativeSpace<Tables> {
             let alias = alias_base.map(|ptr| {
                 // SAFETY: `SharedDeviceMapping::new` guarantees `[ptr, ptr +
                 // region.physical.bytes)` is valid and `delta + PAGE <= region.physical.bytes`.
-                unsafe { ptr.add(delta as usize) }
+                unsafe { ptr.add(delta_usize) }
             });
             state
                 .pages
@@ -2234,6 +2538,11 @@ unsafe impl<Tables: UserTranslation> UserSpace for NativeSpace<Tables> {
         let region = mapping.region();
         if !offset.is_multiple_of(PAGE)
             || !region.is_frame_aligned()
+            || region
+                .physical
+                .start
+                .checked_add(region.physical.bytes)
+                .is_none()
             || offset
                 .checked_add(len)
                 .is_none_or(|end| end > region.physical.bytes)
@@ -2251,6 +2560,7 @@ unsafe impl<Tables: UserTranslation> UserSpace for NativeSpace<Tables> {
         let hw_flags = flags - PageFlags::EXECUTE;
         for (page_index, base) in (first..last).step_by(PAGE as usize).enumerate() {
             let delta = offset + (page_index as u64) * PAGE;
+            let delta_usize = usize::try_from(delta).map_err(|_| NativeError::Address)?;
             let physical = region.physical.start + delta;
             if let Err(error) = state.tables.install_device(base, physical, hw_flags, kind) {
                 let failed = state.fail(first, base, error);
@@ -2260,7 +2570,7 @@ unsafe impl<Tables: UserTranslation> UserSpace for NativeSpace<Tables> {
             let alias = alias_base.map(|ptr| {
                 // SAFETY: `SharedDeviceMapping::new` guarantees `[ptr, ptr +
                 // region.physical.bytes)` is valid and `delta + PAGE <= region.physical.bytes`.
-                unsafe { ptr.add(delta as usize) }
+                unsafe { ptr.add(delta_usize) }
             });
             state
                 .pages
@@ -2442,14 +2752,16 @@ unsafe impl<Tables: UserTranslation> UserSpace for NativeSpace<Tables> {
         // Unmap the hardware translation and complete any TLB shootdown before
         // copying the bytes and returning the frame to the user memory pool.
         state.tables.uninstall(base);
-        self.invalidate_if_active(&state.tables, base, base + PAGE);
+        let mut pending = PendingShootdown::new();
+        pending.record_unmapped_alias(base);
+        let proof = pending.flush_tlb(self, &state.tables);
         // SAFETY: `frame` is an exclusively owned 4 KiB direct-mapped user
         // frame whose PTE was unmapped and shot down above; `out` is exactly
         // one page long and disjoint from the user pool.
         unsafe {
-            core::ptr::copy_nonoverlapping(frame.as_ptr(), out.as_mut_ptr(), PhysFrame::SIZE);
+            frame_io::copy_exclusive_to_slice(frame, 0, out);
         }
-        deallocate_user_frame_on(helios_hal::cpu::current_processor(), frame);
+        FrameRef::Unique(frame).release(helios_hal::cpu::current_processor(), proof);
         Ok(())
     }
 
@@ -2469,7 +2781,7 @@ unsafe impl<Tables: UserTranslation> UserSpace for NativeSpace<Tables> {
         // SAFETY: `frame` is a newly allocated, exclusively owned 4 KiB user
         // frame and `bytes` is exactly one page long.
         unsafe {
-            core::ptr::copy_nonoverlapping(bytes.as_ptr(), frame.as_ptr(), PhysFrame::SIZE);
+            frame_io::copy_exclusive_from_slice(frame, 0, bytes);
         }
         let flags = region.flags;
         if flags.contains(PageFlags::EXECUTE) {
@@ -2525,14 +2837,15 @@ unsafe impl<Tables: UserTranslation> UserSpace for NativeSpace<Tables> {
 
 impl<Tables> Drop for NativeSpace<Tables> {
     fn drop(&mut self) {
-        // No slice outlives the borrow of this space, and every slice's exit
-        // left no translation of it usable on its processor.
+        // No slice outlives the borrow of this space (`&mut self`), and every
+        // slice's exit left no translation of it usable on its processor.
+        let proof = ShootdownProof(());
         let processor = helios_hal::cpu::current_processor();
         let pages = &mut self.shared.state.get_mut().pages;
         for frame in pages.drain_frame_refs() {
             match frame {
                 FrameRef::Swapped(token) => pages.orphan_tokens.push(token),
-                resident => resident.release(processor),
+                resident => resident.release(processor, proof),
             }
         }
     }
@@ -2653,7 +2966,10 @@ impl NativePages {
         if length == 0 || address < self.start || end > self.end {
             return Err(NativeError::Address);
         }
-        Ok((address & !(PAGE - 1), end.next_multiple_of(PAGE)))
+        let aligned_end = end
+            .checked_next_multiple_of(PAGE)
+            .ok_or(NativeError::Address)?;
+        Ok((address & !(PAGE - 1), aligned_end))
     }
 
     fn region_at(&self, base: u64) -> Option<(u64, MappedRegion)> {
@@ -2901,7 +3217,7 @@ impl NativePages {
         flags: PageFlags,
         mut on_committed: impl FnMut(u64, PageFlags),
     ) {
-        self.protect_range_with_sharing(first, last, flags, |base, _, old_flags, _, _| {
+        self.protect_range_with_sharing(first, last, flags, |base, _, old_flags, _, _, _| {
             on_committed(base, old_flags);
         });
     }
@@ -2911,7 +3227,14 @@ impl NativePages {
         first: u64,
         last: u64,
         flags: PageFlags,
-        mut on_committed: impl FnMut(u64, Option<NonNull<u8>>, PageFlags, bool, Option<MemoryKind>),
+        mut on_committed: impl FnMut(
+            u64,
+            Option<NonNull<u8>>,
+            PageFlags,
+            PageFlags,
+            bool,
+            Option<MemoryKind>,
+        ),
     ) {
         if first >= last {
             return;
@@ -2924,13 +3247,19 @@ impl NativePages {
             .map(|(&start, &region)| (start, region))
             .collect();
         for (start, region) in &keys {
-            if region.flags != flags {
+            let effective_flags = if region.kind == RegionKind::Device {
+                flags - PageFlags::EXECUTE
+            } else {
+                flags
+            };
+            if region.flags != effective_flags {
                 for (&base, frame) in self.frames.range(*start..region.end) {
                     if !frame.is_swapped() {
                         on_committed(
                             base,
                             frame.resident_ptr(),
                             region.flags,
+                            effective_flags,
                             frame.is_cow(),
                             frame.device_kind(),
                         );
@@ -3182,19 +3511,88 @@ impl NativePages {
         output: &mut [u8],
         access: PageFlags,
     ) -> Result<(), NativeError> {
+        self.read_with_access_mode(address, output, access, false)
+    }
+
+    fn read_with_access_mode(
+        &self,
+        address: u64,
+        output: &mut [u8],
+        access: PageFlags,
+        concurrent_slices: bool,
+    ) -> Result<(), NativeError> {
         let length = output.len();
-        self.runs(address, length, access, |run, bytes, offset| {
-            let target = &mut output[offset..offset + bytes];
-            match run {
-                Some(run) => {
-                    // SAFETY: the run lies inside frames this index owns, which
-                    // stay allocated while the owner's lock is held.
-                    let src = unsafe { core::slice::from_raw_parts(run.as_ptr(), bytes) };
-                    target.copy_from_slice(src);
-                }
-                None => target.fill(0),
+        self.check(address, length, access)?;
+        if length == 0 {
+            return Ok(());
+        }
+        let (first, last) = self.span(address, length as u64)?;
+        if self.first_swapped_in_span(first, last).is_some() {
+            return Err(NativeError::Swapped);
+        }
+        if self.first_uncommitted_backing_in(first, last).is_some() {
+            return Err(NativeError::BackingFault);
+        }
+        if self
+            .frames
+            .range(first..last)
+            .any(|(_, frame)| frame.is_device() && frame.resident_ptr().is_none())
+        {
+            return Err(NativeError::NotMapped);
+        }
+        let end_addr = address + length as u64;
+        let mut cursor = first;
+        let mut done = 0usize;
+        for (&base, frame) in self.frames.range(first..last) {
+            if cursor < base {
+                let gap = (base.min(end_addr) - cursor.max(address)) as usize;
+                output[done..done + gap].fill(0);
+                done += gap;
             }
-        })
+            let skip = address.saturating_sub(base) as usize;
+            let take = ((base + PAGE).min(end_addr) - base.max(address)) as usize;
+            let target = &mut output[done..done + take];
+            match frame {
+                FrameRef::Unique(ptr) => {
+                    if concurrent_slices {
+                        // SAFETY: `ptr` is a live 4 KiB frame under the space lock;
+                        // atomic reads avoid data races with active user slices.
+                        unsafe { frame_io::read_atomic(*ptr, skip, target) };
+                    } else {
+                        // SAFETY: `ptr` is a live, private 4 KiB frame and no user
+                        // slice is running on this space while the lock is held.
+                        unsafe { frame_io::copy_exclusive_to_slice(*ptr, skip, target) };
+                    }
+                }
+                FrameRef::Cow(shared) => {
+                    // SAFETY: CoW frames are mapped read-only in every space, so no
+                    // user slice can mutate them while the lock is held.
+                    unsafe { frame_io::copy_exclusive_to_slice(shared.as_ptr(), skip, target) };
+                }
+                FrameRef::SharedWritable(shared) => {
+                    // SAFETY: `shared` may be mapped writable in other spaces;
+                    // atomic reads avoid aliasing UB and data races.
+                    unsafe { frame_io::read_atomic(shared.as_ptr(), skip, target) };
+                }
+                FrameRef::Device {
+                    alias: Some(ptr), ..
+                } => {
+                    // SAFETY: `ptr` is a live 4 KiB device kernel alias; volatile
+                    // reads prevent compiler tearing or elision on MMIO/apertures.
+                    unsafe { frame_io::read_volatile(*ptr, skip, target) };
+                }
+                FrameRef::Device { alias: None, .. } | FrameRef::Swapped(_) => {
+                    unreachable!("pre-checked no swapped or unaliased device frames in span");
+                }
+            }
+            done += take;
+            cursor = base + PAGE;
+        }
+        if cursor < last {
+            let tail = (last.min(end_addr) - cursor.max(address)) as usize;
+            output[done..done + tail].fill(0);
+        }
+        Ok(())
     }
 
     /// Copies `bytes` to `address`, every page of which must be writable
@@ -3206,13 +3604,85 @@ impl NativePages {
         bytes: &[u8],
         access: PageFlags,
     ) -> Result<(), NativeError> {
-        self.runs(address, bytes.len(), access, |run, length, offset| {
-            let run = run.expect("a write commits every discarded page first");
-            // SAFETY: `self` is borrowed mutably and the run lies inside frames
-            // this index owns exclusively for the call.
-            let target = unsafe { core::slice::from_raw_parts_mut(run.as_ptr(), length) };
-            target.copy_from_slice(&bytes[offset..offset + length]);
-        })
+        self.write_with_mode(address, bytes, access, false)
+    }
+
+    fn write_with_mode(
+        &mut self,
+        address: u64,
+        bytes: &[u8],
+        access: PageFlags,
+        concurrent_slices: bool,
+    ) -> Result<(), NativeError> {
+        let length = bytes.len();
+        self.check(address, length, access)?;
+        if length == 0 {
+            return Ok(());
+        }
+        let (first, last) = self.span(address, length as u64)?;
+        if self.first_swapped_in_span(first, last).is_some() {
+            return Err(NativeError::Swapped);
+        }
+        if self.first_uncommitted_backing_in(first, last).is_some() {
+            return Err(NativeError::BackingFault);
+        }
+        if self
+            .frames
+            .range(first..last)
+            .any(|(_, frame)| frame.is_device() && frame.resident_ptr().is_none())
+        {
+            return Err(NativeError::NotMapped);
+        }
+        let end_addr = address + length as u64;
+        let mut cursor = first;
+        let mut done = 0usize;
+        for (&base, frame) in self.frames.range(first..last) {
+            assert!(
+                cursor >= base,
+                "a write commits every discarded page first (gap at {cursor:#x}..{base:#x})"
+            );
+            let skip = address.saturating_sub(base) as usize;
+            let take = ((base + PAGE).min(end_addr) - base.max(address)) as usize;
+            let src = &bytes[done..done + take];
+            match frame {
+                FrameRef::Unique(ptr) => {
+                    if concurrent_slices {
+                        // SAFETY: `ptr` is a live 4 KiB frame under the space lock;
+                        // atomic stores avoid data races with active user slices.
+                        unsafe { frame_io::write_atomic(*ptr, skip, src) };
+                    } else {
+                        // SAFETY: `ptr` is a live, private 4 KiB frame and no user
+                        // slice is running on this space while the lock is held.
+                        unsafe { frame_io::copy_exclusive_from_slice(*ptr, skip, src) };
+                    }
+                }
+                FrameRef::SharedWritable(shared) => {
+                    // SAFETY: `shared` may be mapped in other spaces; atomic
+                    // stores avoid `&mut [u8]` aliasing UB and data races.
+                    unsafe { frame_io::write_atomic(shared.as_ptr(), skip, src) };
+                }
+                FrameRef::Device {
+                    alias: Some(ptr), ..
+                } => {
+                    // SAFETY: `ptr` is a live 4 KiB device kernel alias; volatile
+                    // writes prevent compiler tearing or elision on MMIO/apertures.
+                    unsafe { frame_io::write_volatile(*ptr, skip, src) };
+                }
+                FrameRef::Cow(_) => {
+                    panic!("a write breaks copy-on-write on every private page first");
+                }
+                FrameRef::Device { alias: None, .. } | FrameRef::Swapped(_) => {
+                    unreachable!("pre-checked no swapped or unaliased device frames in span");
+                }
+            }
+            done += take;
+            cursor = base + PAGE;
+        }
+        assert!(
+            cursor >= last,
+            "a write commits every discarded page first (tail gap at {cursor:#x}..{last:#x})"
+        );
+        Ok(())
     }
 }
 
@@ -4614,5 +5084,179 @@ mod tests {
         barrier.join(ProcessorId::new(0));
         barrier.join(ProcessorId::new(1));
         barrier.synchronize(1 << 1, ProcessorId::new(0), false, |_| {});
+    }
+
+    #[test]
+    #[should_panic(expected = "PendingShootdown dropped without completing TLB shootdown")]
+    fn pending_shootdown_panics_if_dropped_without_completing() {
+        let mut pending = PendingShootdown::new();
+        pending.record_narrowed(0x10000);
+        drop(pending);
+    }
+
+    #[test]
+    fn span_near_u64_max_returns_address_error_instead_of_overflow_panicking() {
+        let pages = NativePages::new(PAGE, u64::MAX);
+        assert_eq!(pages.span(u64::MAX - 10, 8), Err(NativeError::Address));
+        assert_eq!(pages.span(u64::MAX - 4, 8), Err(NativeError::Address));
+    }
+
+    #[test]
+    fn distinct_frame_allocations_read_and_write_cleanly_under_strict_provenance() {
+        #[repr(C, align(4096))]
+        struct SingleFrame([u8; PAGE as usize]);
+
+        let mut frame_a = Box::new(SingleFrame([0; PAGE as usize]));
+        let mut frame_b = Box::new(SingleFrame([0; PAGE as usize]));
+        let ptr_a = NonNull::new(frame_a.0.as_mut_ptr()).unwrap();
+        let ptr_b = NonNull::new(frame_b.0.as_mut_ptr()).unwrap();
+
+        let mut pages = NativePages::new(PAGE, 1 << 40);
+        let rw = PageFlags::READ | PageFlags::WRITE;
+        pages.insert(0x10000, page(ptr_a, rw));
+        pages.insert(0x11000, page(ptr_b, rw));
+
+        let payload: Vec<u8> = (0..(2 * PAGE as usize)).map(|i| (i % 251) as u8).collect();
+        pages.write(0x10000, &payload, PageFlags::WRITE).unwrap();
+        let mut read_back = vec![0u8; payload.len()];
+        pages.read(0x10000, &mut read_back).unwrap();
+        assert_eq!(read_back, payload);
+
+        // Also exercise concurrent-slice atomic mode over distinct allocations.
+        let mut atomic_back = vec![0u8; payload.len()];
+        pages
+            .read_with_access_mode(0x10000, &mut atomic_back, PageFlags::READ, true)
+            .unwrap();
+        assert_eq!(atomic_back, payload);
+        pages
+            .write_with_mode(0x10000, &payload, PageFlags::WRITE, true)
+            .unwrap();
+    }
+
+    #[test]
+    fn device_protect_never_grants_execute_in_hardware_and_atomics_refuse_device_mappings() {
+        use helios_hal::device::{DeviceRegion, DeviceRegionAttributes};
+        use helios_hal::iommu::PhysicalRange;
+
+        #[derive(Default)]
+        struct ProtectSpy {
+            protected_device: Mutex<Vec<(u64, PageFlags, MemoryKind)>>,
+        }
+
+        // SAFETY: host unit test stub tracking `protect_device` arguments.
+        unsafe impl UserTranslation for Arc<ProtectSpy> {
+            fn install(&mut self, _: u64, _: u64, _: PageFlags) -> Result<(), NativeError> {
+                Ok(())
+            }
+            fn install_device(
+                &mut self,
+                _: u64,
+                _: u64,
+                _: PageFlags,
+                _: MemoryKind,
+            ) -> Result<(), NativeError> {
+                Ok(())
+            }
+            fn uninstall(&mut self, _: u64) {}
+            fn protect(&mut self, _: u64, _: PageFlags) {}
+            fn protect_device(&mut self, base: u64, flags: PageFlags, kind: MemoryKind) {
+                self.protected_device.lock().push((base, flags, kind));
+            }
+            fn invalidate(&self, _: u64, _: u64) {}
+            fn physical(&self, frame: NonNull<u8>) -> u64 {
+                frame.as_ptr() as u64
+            }
+            fn new_empty(&self) -> Result<Self, NativeError> {
+                Ok(Arc::new(ProtectSpy::default()))
+            }
+        }
+
+        #[repr(C, align(4096))]
+        struct DeviceBuf([u8; PAGE as usize]);
+
+        let mut backing = Box::new(DeviceBuf([0x5a; PAGE as usize]));
+        let alias = NonNull::new(backing.0.as_mut_ptr()).unwrap();
+        fn noop_drop(_: NonNull<()>) {}
+        let region = DeviceRegion {
+            physical: PhysicalRange {
+                start: 0x9000_0000,
+                bytes: PAGE,
+            },
+            attributes: DeviceRegionAttributes::REGISTERS,
+        };
+        // SAFETY: `backing` stays alive for the lifetime of `space` in this test.
+        let mapping = Arc::new(unsafe {
+            SharedDeviceMapping::new(region, Some(alias), NonNull::dangling(), noop_drop)
+        });
+        let spy = Arc::new(ProtectSpy::default());
+        let space = NativeSpace::with_processor_count(Arc::clone(&spy), PAGE, 1 << 40, 2);
+
+        let range = VirtRange::new(VirtAddr::new(0x20000), PAGE as usize);
+        space
+            .map_device_at(
+                range,
+                PageFlags::READ | PageFlags::WRITE | PageFlags::EXECUTE,
+                Arc::clone(&mapping),
+                0,
+            )
+            .expect("device map succeeds");
+
+        // Protecting with EXECUTE must NOT pass EXECUTE to `tables.protect_device`.
+        space
+            .protect(range, PageFlags::READ | PageFlags::EXECUTE)
+            .expect("device protect succeeds");
+        let calls = spy.protected_device.lock();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0], (0x20000, PageFlags::READ, MemoryKind::Device));
+        drop(calls);
+
+        // Re-protecting with READ | EXECUTE when already READ is a no-op (no spurious PTE write).
+        space
+            .protect(range, PageFlags::READ | PageFlags::EXECUTE)
+            .expect("idempotent device protect succeeds");
+        assert_eq!(spy.protected_device.lock().len(), 1);
+
+        // Futex atomic operations must refuse device mappings even when a kernel alias exists.
+        assert_eq!(
+            space.atomic_load_u32(VirtAddr::new(0x20000)),
+            Err(NativeError::NotMapped)
+        );
+        space
+            .protect(range, PageFlags::READ | PageFlags::WRITE)
+            .expect("device rw protect succeeds");
+        assert_eq!(
+            space.atomic_store_u32(VirtAddr::new(0x20000), 1),
+            Err(NativeError::NotMapped)
+        );
+        assert_eq!(
+            space.atomic_compare_exchange_u32(VirtAddr::new(0x20000), 0, 1),
+            Err(NativeError::NotMapped)
+        );
+
+        // `install_private_frame` must refuse `RegionKind::Device` regions.
+        let dev_region_range = VirtRange::new(VirtAddr::new(0x30000), PAGE as usize);
+        space
+            .map_region(
+                dev_region_range,
+                PageFlags::READ | PageFlags::WRITE,
+                RegionKind::Device,
+            )
+            .expect("map_region device");
+        fn noop_dealloc(_: NonNull<u8>) {}
+        let mut dummy_page = Box::new(DeviceBuf([0; PAGE as usize]));
+        // SAFETY: `dummy_page` lives across the refused call and is not freed by `noop_dealloc`.
+        let frame = unsafe {
+            SharedFrame::new(
+                NonNull::new(dummy_page.0.as_mut_ptr()).unwrap(),
+                noop_dealloc,
+            )
+        };
+        assert_eq!(
+            space.install_private_frame(VirtAddr::new(0x30000), frame),
+            Err(NativeError::Overlap)
+        );
+
+        drop(space);
+        drop(mapping);
     }
 }

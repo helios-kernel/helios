@@ -1540,17 +1540,21 @@ where
     cpu.shutdown()
 }
 
-struct ProfiledSystemComponentFuture<CpuImpl, Net, StorageImpl, VsockImpl, Fut>
-where
-    CpuImpl: Cpu + Clone,
-    Net: ComponentHostNetwork,
-    StorageImpl: crate::Storage,
-    VsockImpl: crate::ComponentVsockService,
-{
-    inner: Fut,
-    cpu: CpuImpl,
-    debug_state: HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
-    stack: String,
+pin_project_lite::pin_project! {
+    struct ProfiledSystemComponentFuture<CpuImpl, Net, StorageImpl, VsockImpl, Fut>
+    where
+        CpuImpl: Cpu,
+        CpuImpl: Clone,
+        Net: ComponentHostNetwork,
+        StorageImpl: crate::Storage,
+        VsockImpl: crate::ComponentVsockService,
+    {
+        #[pin]
+        inner: Fut,
+        cpu: CpuImpl,
+        debug_state: HostRuntimeState<CpuImpl, Net, StorageImpl, VsockImpl>,
+        stack: String,
+    }
 }
 
 impl<CpuImpl, Net, StorageImpl, VsockImpl, Fut>
@@ -1588,15 +1592,13 @@ where
     type Output = Fut::Output;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        // SAFETY: `inner` is pinned in place with `Self`; this projection never moves it.
-        let this = unsafe { self.get_unchecked_mut() };
+        let this = self.project();
         let started = this.cpu.now().ticks();
-        // SAFETY: `inner` has not been moved after `Self` was pinned.
-        let result = unsafe { Pin::new_unchecked(&mut this.inner) }.poll(cx);
+        let result = this.inner.poll(cx);
         if this.debug_state.profiling_enabled() {
             this.debug_state.record_profile_stack_str(
                 ProfileScope::Kernel,
-                &this.stack,
+                this.stack,
                 this.cpu.now().ticks().saturating_sub(started),
             );
         }
@@ -5937,10 +5939,7 @@ mod tests {
     #[test]
     fn preview1_fixed_memory_reads_copy_into_caller_buffer() {
         let guest = [1_u8, 2, 3, 4, 5, 6];
-        let memory = Preview1Memory {
-            base: guest.as_ptr() as usize,
-            len: guest.len(),
-        };
+        let memory = Preview1Memory::from_test_slice(&guest);
         let mut bytes = [0_u8; 4];
 
         preview1_read_memory_into(memory, GuestAddress::wasm32(1), &mut bytes)
@@ -5962,10 +5961,7 @@ mod tests {
     #[test]
     fn guest_field_offsets_near_the_top_of_guest_space_fault_for_every_family() {
         let mut guest = [0xAA_u8; 64];
-        let memory = Preview1Memory {
-            base: guest.as_mut_ptr() as usize,
-            len: guest.len(),
-        };
+        let memory = Preview1Memory::exclusive_mut(&mut guest);
         let base = GuestAddress::wasm32(u32::MAX - 2);
         // preview1 fd_prestat_get (+4), poll_oneoff event (+8..), filestat (+8..56)
         // and iovec (+4), WASIX epoll event, proc spawn handles, tty state and
@@ -6002,10 +5998,7 @@ mod tests {
     #[test]
     fn guest_iovec_array_beyond_guest_space_faults() {
         let guest = [0_u8; 16];
-        let memory = Preview1AsyncMemory::new(Preview1Memory {
-            base: guest.as_ptr() as usize,
-            len: guest.len(),
-        });
+        let memory = Preview1AsyncMemory::new(Preview1Memory::from_test_slice(&guest));
         let layout = Preview1IovLayout {
             iovs: SmallVec::from_slice(&[(u32::MAX - 2, 4)]),
             byte_len: 4,

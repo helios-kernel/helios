@@ -252,9 +252,11 @@ unsafe impl WriteBuffer<u8> for BytesStreamBuffer {
     fn take(&mut self, count: usize, fun: &mut dyn FnMut(&[MaybeUninit<u8>])) {
         assert!(count <= self.remaining().len());
         let slice = &self.remaining()[..count];
-        // SAFETY: `u8` has no invalid bit patterns and the input slice is
-        // fully initialized for every byte Wasmtime is allowed to take.
-        let uninit = unsafe { core::mem::transmute::<&[u8], &[MaybeUninit<u8>]>(slice) };
+        // SAFETY: `MaybeUninit<u8>` is `#[repr(transparent)]` over `u8`, `u8`
+        // has no invalid bit patterns, and `slice` is fully initialized.
+        let uninit = unsafe {
+            core::slice::from_raw_parts(slice.as_ptr().cast::<MaybeUninit<u8>>(), slice.len())
+        };
         fun(uninit);
         self.skip(count);
     }
