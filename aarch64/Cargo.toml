@@ -22,6 +22,7 @@ arm-sysregs = { version = "0.5.2", default-features = false, features = ["el1"] 
 critical-section = { version = "1.2.0", features = ["restore-state-usize"] }
 crossbeam-utils = { workspace = true, optional = true }
 fdt = { version = "0.1.5", default-features = false }
+helios-aarch64-vmm.workspace = true
 helios-artifact.workspace = true
 helios-firmware = { workspace = true, features = ["acpi", "devicetree"] }
 helios-hal.workspace = true

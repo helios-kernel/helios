@@ -49,6 +49,8 @@
     "rust-cache": true,
     "rust-cache-workspaces": "helios\nhelios/ops-py",
     "surfaces": [
+      "aarch64_vmm",
+      "riscv_vmm",
       "x86_vmm",
       "kernel",
       "unix",
@@ -136,6 +138,8 @@
     "helios-cli": ["x64"],
     "rust-cache": true,
     "surfaces": [
+      "aarch64_vmm",
+      "riscv_vmm",
       "x86_vmm",
       "kernel",
       "unix",
@@ -154,6 +158,16 @@
     "command": "just miri-sync",
     "rust-cache": true,
     "surfaces": ["sync"]
+  },
+  "miri-aarch64-vmm": {
+    "command": "just miri-aarch64-vmm",
+    "rust-cache": true,
+    "surfaces": ["aarch64_vmm"]
+  },
+  "miri-riscv-vmm": {
+    "command": "just miri-riscv-vmm",
+    "rust-cache": true,
+    "surfaces": ["riscv_vmm"]
   },
   "miri-paged-bytes": {
     "command": "just miri-paged-bytes",
