@@ -16,6 +16,8 @@
 //!   exporting `helios:system/audio-driver` so `helios:system/audio` serves
 //!   programs like `audio-test` transparently.
 
+#![forbid(unsafe_code)]
+
 mod protocol;
 
 use std::cell::RefCell;

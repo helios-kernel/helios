@@ -101,6 +101,7 @@ jobs:
               - '!aarch64/**'
               - '!riscv/**'
               - '!x86/**'
+              - '!x86-vmm/**'
               - '!kernel/**'
               - '!dma/**'
               - '!virtio/**'
@@ -110,6 +111,7 @@ jobs:
               - '!unix/**'
               - '!sync/**'
               - '!paged-bytes/**'
+              - '!timer-wheel/**'
               - '!btrfs/**'
               - '!venus/**'
               - '!hosted/**'
@@ -140,6 +142,11 @@ jobs:
             x86:
               - '!**/*.md'
               - 'x86/**'
+              - 'x86-vmm/**'
+            # `helios-x86-vmm` page-table, EPT, MMIO decoder, and shootdown crates.
+            x86_vmm:
+              - '!**/*.md'
+              - 'x86-vmm/**'
             # The kernel and the libraries only it builds on, the closure
             # of `helios-kernel` less `hal/`, `artifact/` and
             # `compiler-abi/`, which every lane reads and `shared` keeps.
@@ -150,6 +157,7 @@ jobs:
               - 'paged-bytes/**'
               - 'virtio/**'
               - 'netstack/**'
+              - 'timer-wheel/**'
               - 'chunked-slab/**'
             # The Linux process host and the libraries beneath it.
             unix:
@@ -172,10 +180,21 @@ jobs:
               - '!**/*.md'
               - 'paged-bytes/**'
               - 'hal/src/pmm.rs'
+            # `helios-timer-wheel` hierarchical timing wheel crate.
+            timer_wheel:
+              - '!**/*.md'
+              - 'timer-wheel/**'
             # `helios-chunked-slab`: Miri-checked fixed-capacity slab storage.
             chunked_slab:
               - '!**/*.md'
               - 'chunked-slab/**'
+            # `helios-virtio`, `helios-tpm`, `i6300esb`, and the MMIO window contract.
+            virtio:
+              - '!**/*.md'
+              - 'virtio/**'
+              - 'tpm/**'
+              - 'i6300esb/**'
+              - 'hal/src/mmio.rs'
             # The Btrfs library the kernel mounts; `btrfs` below is the
             # surface of its own test lanes.
             btrfs_src:

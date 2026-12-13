@@ -20,6 +20,8 @@
 //! `compositor:terminal … origin=x,y`, so nothing here has to know how
 //! the desktop lays itself out.
 
+#![forbid(unsafe_code)]
+
 use std::fs::File;
 use std::io::BufReader;
 use std::path::PathBuf;

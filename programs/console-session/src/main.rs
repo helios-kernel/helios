@@ -23,6 +23,8 @@
 //!    Displays instructions on VT2 explaining how to enroll a Touch ID or FIDO2
 //!    operator account with `helios account create`.
 
+#![forbid(unsafe_code)]
+
 mod grants;
 mod line;
 

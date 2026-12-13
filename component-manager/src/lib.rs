@@ -9,6 +9,8 @@
 //! compiles in bounded runtime dynamic subtree mounting under parent realms
 //! that explicitly opt in (`dynamic_mount = true`).
 
+#![forbid(unsafe_code)]
+
 pub mod authority;
 #[cfg(feature = "dynamic-components")]
 pub mod dynamic;

@@ -52,10 +52,13 @@ const EPT_LARGE_PAGE: u64 = 1 << 7;
 ///
 /// Implementations must guarantee:
 /// - `alloc_table` returns the physical address of a freshly allocated,
-///   4 KiB-aligned, zero-initialized 4 KiB frame that nothing else aliases;
-/// - `table_ptr` returns a valid, properly aligned pointer to the 512
-///   `AtomicU64` entries of any table previously returned by `alloc_table` for
-///   as long as it has not been passed to `free_table`;
+///   4 KiB-aligned, zero-initialized 4 KiB frame whose physical address fits
+///   in bits `[51:12]` (`phys & !EPT_ADDR_MASK == 0`) and that nothing else
+///   aliases;
+/// - `table_ptr` returns a non-null, valid, properly aligned pointer with
+///   provenance covering all 512 `AtomicU64` entries of any table previously
+///   returned by `alloc_table` for as long as it has not been passed to
+///   `free_table`, and no concurrent non-atomic `&mut` reference aliases it;
 /// - `free_table` releases a frame previously returned by `alloc_table`.
 pub unsafe trait EptMemory: Send + Sync {
     /// Allocate a zeroed 4 KiB-aligned EPT page table and return its physical
@@ -92,6 +95,10 @@ impl<M: EptMemory> EptTables<M> {
     pub fn new(memory: M, address_bits: u8, execute_only: bool) -> Result<Self, HvError> {
         let clamped_bits = address_bits.min(48);
         let root_phys = memory.alloc_table()?;
+        assert!(
+            root_phys & !EPT_ADDR_MASK == 0,
+            "EptMemory::alloc_table returned misaligned or >52-bit root table {root_phys:#x}"
+        );
         Ok(Self {
             memory,
             root_phys,
@@ -277,9 +284,14 @@ impl<M: EptMemory> EptTables<M> {
 
     fn table(&self, phys: u64) -> &[AtomicU64; EPT_ENTRIES] {
         let ptr = self.memory.table_ptr(phys);
+        assert!(
+            !ptr.is_null() && ptr.is_aligned(),
+            "EptMemory::table_ptr({phys:#x}) returned a null or misaligned table pointer"
+        );
         // SAFETY: `phys` is an EPT table owned by `self` (either `root_phys` or
-        // an intermediate table installed under `&mut self`), valid for the
-        // lifetime of `self`.
+        // an intermediate table installed under `&mut self`); `ptr` is verified
+        // non-null and aligned above, and `EptMemory` guarantees provenance and
+        // validity for all 512 `AtomicU64` entries for the lifetime of `&self`.
         unsafe { &*ptr }
     }
 
@@ -303,9 +315,17 @@ impl<M: EptMemory> EptTables<M> {
             let index = ((gpa >> shift) & 0x1ff) as usize;
             let current = self.table(table_phys)[index].load(Ordering::Acquire);
             if current & EPT_RWX_MASK != 0 {
+                assert!(
+                    current & EPT_LARGE_PAGE == 0,
+                    "EPT walk encountered unexpected large-page entry ({current:#x}) at GPA {gpa:#x}"
+                );
                 table_phys = current & EPT_ADDR_MASK;
             } else {
                 let next_phys = self.memory.alloc_table()?;
+                assert!(
+                    next_phys & !EPT_ADDR_MASK == 0,
+                    "EptMemory::alloc_table returned misaligned or >52-bit table {next_phys:#x}"
+                );
                 let non_leaf = (next_phys & EPT_ADDR_MASK) | EPT_RWX_MASK;
                 self.table(table_phys)[index].store(non_leaf, Ordering::Release);
                 table_phys = next_phys;
@@ -343,13 +363,30 @@ impl<M: EptMemory> Drop for EptTables<M> {
 mod tests {
     use super::*;
     use alloc::alloc::{Layout, alloc_zeroed, dealloc};
-    use core::sync::atomic::AtomicUsize;
+    use alloc::collections::BTreeMap;
+    use core::ptr::NonNull;
+    use core::sync::atomic::{AtomicU64, AtomicUsize};
+    use spin::Mutex;
 
     struct HostEptMemory {
         live: AtomicUsize,
         fail_after: Option<usize>,
         allocs: AtomicUsize,
+        next_phys: AtomicU64,
+        /// Maps synthetic 4 KiB-aligned physical addresses to their original
+        /// host allocations so `table_ptr` and `free_table` preserve strict
+        /// pointer provenance under Miri (`-Zmiri-strict-provenance`).
+        tables: Mutex<BTreeMap<u64, NonNull<u8>>>,
     }
+
+    // SAFETY: each `NonNull<u8>` points to an exclusive heap allocation owned
+    // by `HostEptMemory` behind `Mutex<BTreeMap<..>>` and only freed once its
+    // `EptTables` drops.
+    unsafe impl Send for HostEptMemory {}
+    // SAFETY: concurrent accesses serialize on `self.tables` and only expose
+    // `&[AtomicU64; EPT_ENTRIES]` while the owning `EptTables` keeps the table
+    // live.
+    unsafe impl Sync for HostEptMemory {}
 
     impl HostEptMemory {
         fn new() -> Self {
@@ -357,6 +394,8 @@ mod tests {
                 live: AtomicUsize::new(0),
                 fail_after: None,
                 allocs: AtomicUsize::new(0),
+                next_phys: AtomicU64::new(0x0010_0000),
+                tables: Mutex::new(BTreeMap::new()),
             }
         }
 
@@ -365,12 +404,16 @@ mod tests {
                 live: AtomicUsize::new(0),
                 fail_after: Some(limit),
                 allocs: AtomicUsize::new(0),
+                next_phys: AtomicU64::new(0x0010_0000),
+                tables: Mutex::new(BTreeMap::new()),
             }
         }
     }
 
-    // SAFETY: allocates 4 KiB-aligned zeroed frames from the host allocator and
-    // returns their raw pointer address as `u64`, freeing them in `free_table`.
+    // SAFETY: allocates 4 KiB-aligned zeroed frames from the host allocator,
+    // assigns each a unique synthetic 4 KiB-aligned 52-bit physical address,
+    // returns the original allocation's provenance from `table_ptr`, and frees
+    // it in `free_table`.
     unsafe impl EptMemory for &HostEptMemory {
         fn alloc_table(&self) -> Result<u64, HvError> {
             let count = self.allocs.fetch_add(1, Ordering::Relaxed);
@@ -379,26 +422,44 @@ mod tests {
             }
             let layout = Layout::from_size_align(PhysFrame::SIZE, PhysFrame::SIZE).unwrap();
             // SAFETY: layout has non-zero size 4096 and alignment 4096.
-            let ptr = unsafe { alloc_zeroed(layout) };
-            if ptr.is_null() {
+            let Some(ptr) = NonNull::new(unsafe { alloc_zeroed(layout) }) else {
                 return Err(HvError::OutOfMemory);
-            }
+            };
+            let phys = self
+                .next_phys
+                .fetch_add(PhysFrame::SIZE as u64, Ordering::Relaxed);
+            self.tables.lock().insert(phys, ptr);
             self.live.fetch_add(1, Ordering::Relaxed);
-            Ok(ptr as usize as u64)
+            Ok(phys)
         }
 
         unsafe fn free_table(&self, phys: u64) {
             let layout = Layout::from_size_align(PhysFrame::SIZE, PhysFrame::SIZE).unwrap();
+            let ptr = self
+                .tables
+                .lock()
+                .remove(&phys)
+                .expect("free_table called for unknown or already-freed EPT table");
             self.live.fetch_sub(1, Ordering::Relaxed);
-            // SAFETY: `phys` was allocated with `layout` in `alloc_table` and
-            // is no longer referenced.
+            // SAFETY: `ptr` was allocated with `layout` in `alloc_table`,
+            // removed once from `self.tables`, and by caller precondition is no
+            // longer referenced.
             unsafe {
-                dealloc(phys as usize as *mut u8, layout);
+                dealloc(ptr.as_ptr(), layout);
             }
         }
 
         fn table_ptr(&self, phys: u64) -> *mut [AtomicU64; EPT_ENTRIES] {
-            phys as usize as *mut [AtomicU64; EPT_ENTRIES]
+            let ptr = *self
+                .tables
+                .lock()
+                .get(&phys)
+                .expect("table_ptr called for unknown EPT table");
+            #[expect(
+                clippy::cast_ptr_alignment,
+                reason = "alloc_table allocates with 4 KiB alignment >= align_of::<AtomicU64>()"
+            )]
+            ptr.as_ptr().cast::<[AtomicU64; EPT_ENTRIES]>()
         }
     }
 

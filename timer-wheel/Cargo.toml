@@ -1,0 +1,15 @@
+[package]
+name = "helios-timer-wheel"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[dependencies]
+atomic-waker = { version = "1.1.2", default-features = false }
+spin = { version = "0.12.3", default-features = false, features = ["mutex", "spin_mutex"] }
+
+[target.'cfg(loom)'.dependencies]
+loom = { version = "0.7.3", features = ["futures"] }
+
+[lints]
+workspace = true

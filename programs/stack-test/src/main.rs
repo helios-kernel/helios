@@ -16,6 +16,8 @@
 //!   verifying the large-frame prologue check traps cleanly before touching
 //!   uncommitted pages or the guard.
 
+#![forbid(unsafe_code)]
+
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 

@@ -8,6 +8,8 @@
 //! Linux counterpart (`tools/bench/native/sched-tasks.c`) does the same
 //! with `tasks` threads calling `sched_yield`.
 
+#![forbid(unsafe_code)]
+
 use std::env;
 use std::num::ParseIntError;
 use std::time::Instant;

@@ -1294,7 +1294,8 @@ fn map_info_response(map_info: u32) -> Vec<u8> {
 /// their own device address and the descriptor the driver publishes
 /// reads them back exactly as a real device would read a guest's pages.
 fn command_buffer(bytes: &[u8]) -> PhysicalRange {
-    PhysicalRange::new(bytes.as_ptr() as u64, bytes.len() as u64)
+    crate::testing::register_transient_dma(bytes.as_ptr().cast_mut(), bytes.len(), false);
+    PhysicalRange::new(bytes.as_ptr().addr() as u64, bytes.len() as u64)
 }
 
 fn long_word_at(request: &[u8], offset: usize) -> u64 {

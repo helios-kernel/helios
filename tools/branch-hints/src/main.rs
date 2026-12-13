@@ -2,6 +2,8 @@
 //! loop, one subcommand each. `docs/pgo.md` section (b) describes how they
 //! fit together and where the profiles come from.
 
+#![forbid(unsafe_code)]
+
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 

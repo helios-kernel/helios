@@ -3,6 +3,8 @@
 //!
 //! Zero `block_on` and zero `anyhow` appear in production paths.
 
+#![forbid(unsafe_code)]
+
 pub mod cache;
 pub mod completer;
 pub mod env;

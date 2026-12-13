@@ -9,5 +9,8 @@ critical-section = "1.2.0"
 helios-hal.workspace = true
 pci_types = "0.10.1"
 
+[dev-dependencies]
+critical-section = { version = "1.2.0", features = ["std"] }
+
 [lints]
 workspace = true

@@ -253,6 +253,7 @@ test-libraries-core:
         -p helios-compiler-abi \
         -p helios-bench-metrics \
         -p helios-paged-bytes \
+        -p helios-timer-wheel \
         -p i6300esb \
         -p helios-api-macro \
         --features helios-btrfs/write,helios-venus/driver,helios-wit-rpc/inspector-rpc
@@ -275,6 +276,26 @@ miri-sync:
         cargo miri test -p helios-sync --features runtime
     MIRIFLAGS="-Zmiri-tree-borrows -Zmiri-strict-provenance -Zmiri-preemption-rate=0.1" \
         cargo miri test -p helios-sync --features runtime
+
+# Run `helios-x86-vmm` tests under Miri with both Stacked Borrows and Tree Borrows,
+# strict pointer provenance, and aggressive thread preemption.
+miri-x86-vmm:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if ! rustup component list --installed | grep -q '^miri'; then
+        rustup component add miri
+    fi
+    host_triple="$(rustc -vV | sed -n 's/^host: //p')"
+    out_dir="{{ repo_root }}/target/kernel-prebuild/${host_triple}/{{ default_profile }}"
+    just kernel-keys "${out_dir}"
+    export HELIOS_KERNEL_ROOT_PUBLIC_KEY="${out_dir}/helios-root-public.key"
+    runner_env="CARGO_TARGET_$(tr '[:lower:]-' '[:upper:]_' <<< "${host_triple}")_RUNNER"
+    cargo_miri="$(rustup which cargo-miri)"
+    export "${runner_env}=${cargo_miri} runner"
+    MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-preemption-rate=0.1" \
+        cargo miri test -p helios-x86-vmm
+    MIRIFLAGS="-Zmiri-tree-borrows -Zmiri-strict-provenance -Zmiri-preemption-rate=0.1" \
+        cargo miri test -p helios-x86-vmm
 
 # Run `helios-paged-bytes` tests under Miri with both Stacked Borrows and Tree
 # Borrows and strict pointer provenance.
@@ -310,6 +331,31 @@ miri-chunked-slab:
     MIRIFLAGS="-Zmiri-tree-borrows -Zmiri-strict-provenance" \
         cargo miri test -p helios-chunked-slab
 
+# Run `helios-hal` MMIO, `helios-tpm` (lib), `i6300esb`, and every
+# `unsafe`-exercising module of `helios-virtio` under Miri with both Stacked
+# Borrows and Tree Borrows and strict pointer provenance.
+miri-virtio:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if ! rustup component list --installed | grep -q '^miri'; then
+        rustup component add miri
+    fi
+    host_triple="$(rustc -vV | sed -n 's/^host: //p')"
+    runner_env="CARGO_TARGET_$(tr '[:lower:]-' '[:upper:]_' <<< "${host_triple}")_RUNNER"
+    cargo_miri="$(rustup which cargo-miri)"
+    export "${runner_env}=${cargo_miri} runner"
+    for flags in \
+        "-Zmiri-strict-provenance" \
+        "-Zmiri-tree-borrows -Zmiri-strict-provenance"
+    do
+        MIRIFLAGS="${flags}" cargo miri test -p helios-hal -- mmio::tests
+        MIRIFLAGS="${flags}" cargo miri test -p helios-tpm --lib
+        MIRIFLAGS="${flags}" cargo miri test -p i6300esb
+        MIRIFLAGS="${flags}" cargo miri test -p helios-virtio --lib -- \
+            queue:: bus:: pci:: transport:: discovery::tests::mmio_ \
+            block:: net:: console:: inflight::
+    done
+
 # Run `helios-sync` weak-memory-order model checks under Loom.
 loom-sync:
     #!/usr/bin/env bash
@@ -338,6 +384,29 @@ loom-dma:
     #!/usr/bin/env bash
     set -euo pipefail
     RUSTFLAGS="--cfg loom" cargo nextest run -p helios-dma --test loom
+
+# Run `helios-timer-wheel` tests under Miri with both Stacked Borrows and Tree
+# Borrows, strict pointer provenance, and aggressive thread preemption.
+miri-timer-wheel:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if ! rustup component list --installed | grep -q '^miri'; then
+        rustup component add miri
+    fi
+    host_triple="$(rustc -vV | sed -n 's/^host: //p')"
+    runner_env="CARGO_TARGET_$(tr '[:lower:]-' '[:upper:]_' <<< "${host_triple}")_RUNNER"
+    cargo_miri="$(rustup which cargo-miri)"
+    export "${runner_env}=${cargo_miri} runner"
+    MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-preemption-rate=0.1" \
+        cargo miri test -p helios-timer-wheel
+    MIRIFLAGS="-Zmiri-tree-borrows -Zmiri-strict-provenance -Zmiri-preemption-rate=0.1" \
+        cargo miri test -p helios-timer-wheel
+
+# Run `helios-timer-wheel` weak-memory-order model checks under Loom.
+loom-timer-wheel:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    RUSTFLAGS="--cfg loom" cargo nextest run -p helios-timer-wheel --test loom
 
 # Run `helios-sync` unit, state-machine, and multi-thread stress tests under
 # ThreadSanitizer with an instrumented `std`.
@@ -377,7 +446,7 @@ test-libraries-user:
         helios-ops helios-inspector-shell helios-inspector helios-nu \
         helios-profdata helios-cli helios-compiler-support helios-compiler-host \
         helios-compiler-plugin helios-branch-hints \
-        helios-sync helios-dma helios-unix helios-linux helios-workspace-root \
+        helios-sync helios-timer-wheel helios-dma helios-unix helios-linux helios-workspace-root \
         helios-firmware helios-tpm helios-inspector-protocol helios-wit-rpc \
         helios-wit-rpc-macro helios-btrfs helios-component-manager \
         helios-venus helios-venus-gen helios-oci helios-acpi \

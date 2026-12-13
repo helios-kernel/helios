@@ -361,11 +361,7 @@ pub(super) fn fill_random(
     ptr: GuestAddress,
     len: u32,
 ) -> i32 {
-    let data = memory.data();
-    let view = Preview1Memory {
-        base: data.as_ptr().cast::<u8>() as usize,
-        len: data.len(),
-    };
+    let view = Preview1Memory::of_shared(memory);
     p1_fill_random(view, ptr, len, |chunk| {
         entropy.lock().fill_secure(root, chunk);
     })

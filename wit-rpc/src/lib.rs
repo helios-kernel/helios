@@ -5,6 +5,8 @@
 //! Compiles identically on host (`std`) and `wasm32-wasip3` guest targets
 //! over any `futures_io::AsyncRead + futures_io::AsyncWrite` byte stream.
 
+#![forbid(unsafe_code)]
+
 mod codec;
 mod endpoint;
 mod error;

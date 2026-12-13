@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 /// The guest vsock port `inspector-host` listens on for inspector RPC.
 ///
 /// Both ends need the same number and neither can discover it: the guest

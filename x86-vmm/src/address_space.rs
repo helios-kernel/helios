@@ -51,8 +51,18 @@ pub const USER_VA_BASE: usize = 0x0000_2000_0000_0000;
 /// concurrently.
 pub const USER_VA_END: usize = 0x0000_4000_0000_0000;
 const PAGE: usize = PhysFrame::SIZE;
+/// Number of 64-bit entries in one 4 KiB x86-64 paging structure.
+const PAGE_TABLE_ENTRIES: usize = 512;
+/// Atomic view of one 4 KiB x86-64 page table.
+///
+/// Accessing every table through `&AtomicPageTable` (whose `AtomicU64`
+/// elements provide interior mutability via `UnsafeCell`) avoids forming
+/// `&PageTable` or `&mut PageTable` over live hardware-mutated tables,
+/// satisfies both Stacked Borrows and Tree Borrows under concurrent walks,
+/// and eliminates raw pointer arithmetic across table slots.
+type AtomicPageTable = [AtomicU64; PAGE_TABLE_ENTRIES];
 /// Bytes one level-1 table maps: 512 four-kilobyte pages.
-const LEAF_TABLE_SPAN: usize = PAGE * 512;
+const LEAF_TABLE_SPAN: usize = PAGE * PAGE_TABLE_ENTRIES;
 /// Physical-address field of a 4-level x86-64 page-table entry (bits 12..52;
 /// Intel SDM Vol. 3A, Tables 4-15, 4-17, and 4-18).
 const ENTRY_ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
@@ -103,8 +113,9 @@ const PROTECT_PRESERVED_MASK: u64 = ENTRY_ADDR_MASK
     | PageTableFlags::DIRTY.bits();
 
 const _: () = {
-    assert!(size_of::<PageTable>() == 512 * size_of::<u64>());
-    assert!(align_of::<PageTable>() >= align_of::<AtomicU64>());
+    assert!(size_of::<PageTable>() == PAGE_TABLE_ENTRIES * size_of::<AtomicU64>());
+    assert!(size_of::<AtomicPageTable>() == PAGE);
+    assert!(align_of::<PageTable>() >= align_of::<AtomicPageTable>());
     assert!(SWAP_MARKER & PageTableFlags::PRESENT.bits() == 0);
     assert!(SWAP_MARKER & PageTableFlags::ACCESSED.bits() == 0);
     assert!(SWAP_MARKER & PageTableFlags::DIRTY.bits() == 0);
@@ -127,6 +138,29 @@ const _: () = {
     assert!(DEMAND_ZERO_BIT & COW_BIT == 0);
     assert!(DEMAND_ZERO_BIT & ENTRY_ADDR_MASK == 0);
 };
+
+const fn is_valid_frame_phys(phys: usize) -> bool {
+    phys.is_multiple_of(PAGE) && (phys as u64) & !ENTRY_ADDR_MASK == 0
+}
+
+fn validate_physical_range(
+    physical: PhysicalRange,
+    expected_bytes: usize,
+) -> Result<usize, AddressSpaceError> {
+    let bytes = usize::try_from(physical.bytes).map_err(|_| AddressSpaceError::Misaligned)?;
+    if bytes != expected_bytes || bytes == 0 || !bytes.is_multiple_of(PAGE) {
+        return Err(AddressSpaceError::Misaligned);
+    }
+    let start = usize::try_from(physical.start).map_err(|_| AddressSpaceError::Misaligned)?;
+    let end = start
+        .checked_add(bytes)
+        .ok_or(AddressSpaceError::Misaligned)?;
+    let last_page = end - PAGE;
+    if !is_valid_frame_phys(start) || !is_valid_frame_phys(last_page) {
+        return Err(AddressSpaceError::Misaligned);
+    }
+    Ok(start)
+}
 
 const fn demand_zero_leaf(flags: PageTableFlags) -> u64 {
     DEMAND_ZERO_BIT | (flags.bits() & !PageTableFlags::PRESENT.bits())
@@ -219,8 +253,8 @@ pub struct X86UserAddressSpace<M> {
 }
 
 #[derive(Clone, Copy)]
-struct RelocationPage {
-    leaf: *mut AtomicU64,
+struct RelocationPage<'a> {
+    leaf: &'a AtomicU64,
     virt: usize,
     old_phys: usize,
     old_flags: u64,
@@ -253,12 +287,10 @@ impl<M: Machine> X86UserAddressSpace<M> {
         if !(USER_VA_BASE..USER_VA_END).contains(&virt) {
             return WriteFaultAction::Unhandled;
         }
-        let Some(entry_ptr) = self.leaf_entry(virt) else {
+        let Some(entry) = self.leaf_entry(virt) else {
             return WriteFaultAction::Unhandled;
         };
-        // SAFETY: `leaf_entry` walked live tables that are never freed while
-        // the address space lives to an aligned 8-byte leaf slot.
-        let raw = unsafe { &*entry_ptr }.load(Ordering::Acquire);
+        let raw = entry.load(Ordering::Acquire);
         if raw & PageTableFlags::PRESENT.bits() == 0 {
             return WriteFaultAction::Unhandled;
         }
@@ -283,12 +315,10 @@ impl<M: Machine> X86UserAddressSpace<M> {
         if !(USER_VA_BASE..USER_VA_END).contains(&virt) {
             return false;
         }
-        let Some(entry_ptr) = self.leaf_entry(virt) else {
+        let Some(entry) = self.leaf_entry(virt) else {
             return false;
         };
-        // SAFETY: `leaf_entry` walked live tables that are never freed while
-        // the address space lives to an aligned 8-byte leaf slot.
-        unsafe { &*entry_ptr }.load(Ordering::Acquire) & PageTableFlags::PRESENT.bits() != 0
+        entry.load(Ordering::Acquire) & PageTableFlags::PRESENT.bits() != 0
     }
 
     /// Flushes this processor's local TLB entry for the page containing `addr`.
@@ -303,7 +333,7 @@ impl<M: Machine> X86UserAddressSpace<M> {
     /// machine's physical-memory window, so the alias is that window's
     /// pointer for the frame.
     pub fn kernel_alias(&self, frame: PhysFrame) -> VirtAddr {
-        VirtAddr::new(self.machine.frame_pointer(frame.phys_addr()) as usize)
+        VirtAddr::new(self.machine.frame_pointer(frame.phys_addr()).addr())
     }
 
     fn assert_smp_safe(&self) {
@@ -340,15 +370,80 @@ impl<M: Machine> X86UserAddressSpace<M> {
     }
 
     /// The level-4 table of the address space this processor is running
-    /// in, as a raw pointer through the machine's window.
-    fn level_4_table(&self) -> *mut PageTable {
-        self.table_at(self.machine.root_table().start_address().as_u64() as usize)
+    /// in, viewed as 512 atomic entries through the machine's window.
+    fn level_4_table(&self) -> &AtomicPageTable {
+        let root_phys = self.machine.root_table().start_address().as_u64() as usize;
+        // SAFETY: `Machine::root_table` guarantees a live, 4 KiB-aligned
+        // level-4 table that stays valid for the lifetime of `self`.
+        unsafe { self.table_at(root_phys) }
     }
 
-    /// The table at physical address `phys`, through the machine's
-    /// window.
-    fn table_at(&self, phys: usize) -> *mut PageTable {
-        self.machine.frame_pointer(phys).cast()
+    /// Views the 4 KiB page table at physical address `phys` as 512
+    /// [`AtomicU64`] entries through the machine's window.
+    ///
+    /// # Safety
+    ///
+    /// `phys` must be the 4 KiB-aligned physical address of a live page table
+    /// owned by `self.machine` (either `root_table` or a table returned by
+    /// `allocate_table`) that will not be reclaimed while `&self` is borrowed.
+    unsafe fn table_at(&self, phys: usize) -> &AtomicPageTable {
+        debug_assert!(
+            is_valid_frame_phys(phys),
+            "x86 page-table physical address {phys:#x} is misaligned or exceeds 52 bits"
+        );
+        let raw = self.machine.frame_pointer(phys);
+        assert!(
+            !raw.is_null() && raw.addr().is_multiple_of(align_of::<AtomicPageTable>()),
+            "Machine::frame_pointer({phys:#x}) returned a null or misaligned table pointer"
+        );
+        #[expect(
+            clippy::cast_ptr_alignment,
+            reason = "alignment is asserted above and guaranteed by Machine for page-aligned phys"
+        )]
+        let table = raw.cast::<AtomicPageTable>();
+        // SAFETY: By caller precondition and `Machine`'s safety contract,
+        // `table` is non-null, aligned to `align_of::<AtomicPageTable>()`
+        // (verified above), has provenance covering all 4096 bytes of
+        // initialized `AtomicU64` entries, and remains live and atomically
+        // accessed for at least the lifetime of `&self`.
+        unsafe { &*table }
+    }
+
+    /// Copies one 4 KiB frame's contents from `src_phys` to `dst_phys`.
+    ///
+    /// # Safety
+    ///
+    /// `src_phys` and `dst_phys` must be distinct, live, 4 KiB-aligned frames
+    /// reachable through `self.machine.frame_pointer`, with `dst_phys`
+    /// exclusively owned by the caller and no concurrent writer modifying
+    /// `src_phys`.
+    unsafe fn copy_frame(&self, src_phys: usize, dst_phys: usize) {
+        debug_assert_ne!(src_phys, dst_phys, "frame copy requires distinct frames");
+        let src = self.machine.frame_pointer(src_phys).cast_const();
+        let dst = self.machine.frame_pointer(dst_phys);
+        // SAFETY: By caller precondition and `Machine`'s safety contract,
+        // `src` is valid for reading `PAGE` bytes, `dst` is valid for writing
+        // `PAGE` bytes, and the two frames do not overlap.
+        unsafe {
+            ptr::copy_nonoverlapping(src, dst, PAGE);
+        }
+    }
+
+    /// Copies `PAGE` bytes from `src` into the freshly allocated frame at
+    /// `dst_phys`.
+    ///
+    /// # Safety
+    ///
+    /// `dst_phys` must be a live, exclusively owned 4 KiB-aligned frame
+    /// reachable through `self.machine.frame_pointer` and disjoint from `src`.
+    unsafe fn write_frame_bytes(&self, src: &[u8; PAGE], dst_phys: usize) {
+        let dst = self.machine.frame_pointer(dst_phys);
+        // SAFETY: By caller precondition and `Machine`'s safety contract,
+        // `src` is valid for reading `PAGE` bytes, `dst` is valid for writing
+        // `PAGE` bytes, and the two ranges do not overlap.
+        unsafe {
+            ptr::copy_nonoverlapping(src.as_ptr(), dst, PAGE);
+        }
     }
 
     /// The table `table[index]` points at, building it when the entry
@@ -360,25 +455,23 @@ impl<M: Machine> X86UserAddressSpace<M> {
     /// permission that matters is the leaf's, and clearing execute on a
     /// parent would take it away from every mapping below it, compiled
     /// code included.
-    fn ensure_table(
-        &self,
-        table: *mut PageTable,
+    fn ensure_table<'a>(
+        &'a self,
+        table: &'a AtomicPageTable,
         index: PageTableIndex,
-    ) -> Result<*mut PageTable, AddressSpaceError> {
-        let slot = usize::from(index);
-        // SAFETY: `table` is a live 4 KiB-aligned page table of 512 8-byte
-        // entries reached through the machine's window, and `PageTableIndex`
-        // is guaranteed `< 512`.
-        let entry_ptr = unsafe { table.cast::<AtomicU64>().add(slot) };
-        // SAFETY: `entry_ptr` points to a live, 8-byte-aligned page-table
-        // entry that is never freed while the address space lives.
-        let entry = unsafe { &*entry_ptr };
+    ) -> Result<&'a AtomicPageTable, AddressSpaceError> {
+        let entry = &table[usize::from(index)];
         let mut raw = entry.load(Ordering::Acquire);
         if raw == 0 {
             let frame = self
                 .machine
                 .allocate_table()
                 .ok_or(AddressSpaceError::PageTableExhausted)?;
+            let table_phys = frame.start_address().as_u64() as usize;
+            assert!(
+                is_valid_frame_phys(table_phys),
+                "Machine::allocate_table returned misaligned or >52-bit frame {table_phys:#x}"
+            );
             raw = frame.start_address().as_u64()
                 | (PageTableFlags::PRESENT | PageTableFlags::WRITABLE).bits();
             // Publish the freshly zeroed child table before any lock-free
@@ -386,20 +479,29 @@ impl<M: Machine> X86UserAddressSpace<M> {
             entry.store(raw, Ordering::Release);
         }
         assert!(
+            raw & PageTableFlags::PRESENT.bits() != 0,
+            "x86 user-VA walk hit a non-zero non-present intermediate entry ({raw:#x})"
+        );
+        assert!(
             !PageTableFlags::from_bits_truncate(raw).contains(PageTableFlags::HUGE_PAGE),
             "x86 user-VA walk hit a huge page where a table was expected"
         );
-        Ok(self.table_at((raw & ENTRY_ADDR_MASK) as usize))
+        let child_phys = (raw & ENTRY_ADDR_MASK) as usize;
+        // SAFETY: `child_phys` came from a live, present, non-huge
+        // intermediate entry installed by `ensure_table` (or already present
+        // in the user window), and intermediate tables are never reclaimed
+        // while `self` lives.
+        Ok(unsafe { self.table_at(child_phys) })
     }
 
     /// Builds any missing intermediate tables for the 2 MiB block containing
-    /// `virt`, walking from `p4`, and returns the level-1 table pointer.
+    /// `virt`, walking from `p4`, and returns the level-1 table reference.
     /// Caller holds `state`.
-    fn ensure_leaf_table_from_root(
-        &self,
-        p4: *mut PageTable,
+    fn ensure_leaf_table_from_root<'a>(
+        &'a self,
+        p4: &'a AtomicPageTable,
         virt: usize,
-    ) -> Result<*mut PageTable, AddressSpaceError> {
+    ) -> Result<&'a AtomicPageTable, AddressSpaceError> {
         let page = Page::<Size4KiB>::containing_address(X86VirtAddr::new(virt as u64));
         let p3 = self.ensure_table(p4, page.p4_index())?;
         let p2 = self.ensure_table(p3, page.p3_index())?;
@@ -411,28 +513,30 @@ impl<M: Machine> X86UserAddressSpace<M> {
     ///
     /// Lock-free by construction: no table below the user window is ever
     /// freed while the address space lives, intermediate entries are
-    /// published with `Release` stores, and raw `*mut AtomicU64` pointers
-    /// avoid forming `&mut PageTable` over sibling slots.
-    fn leaf_table_from_root(&self, p4: *mut PageTable, virt: usize) -> Option<*mut PageTable> {
+    /// published with `Release` stores, and `&AtomicPageTable` avoids
+    /// forming `&mut PageTable` over sibling slots.
+    fn leaf_table_from_root<'a>(
+        &'a self,
+        p4: &'a AtomicPageTable,
+        virt: usize,
+    ) -> Option<&'a AtomicPageTable> {
         let page = Page::<Size4KiB>::containing_address(X86VirtAddr::new(virt as u64));
         let mut table = p4;
         for index in [page.p4_index(), page.p3_index(), page.p2_index()] {
-            let slot = usize::from(index);
-            // SAFETY: `table` is a live 4 KiB-aligned page table of 512 8-byte
-            // entries in the machine's window, and `slot < 512`.
-            let entry_ptr = unsafe { table.cast::<AtomicU64>().add(slot) };
-            // SAFETY: `entry_ptr` points to a live, 8-byte-aligned entry that
-            // is never freed while the address space lives; `Acquire` pairs
-            // with `ensure_table`'s `Release` store.
-            let raw = unsafe { &*entry_ptr }.load(Ordering::Acquire);
-            if raw == 0 {
+            // `Acquire` pairs with `ensure_table`'s `Release` store.
+            let raw = table[usize::from(index)].load(Ordering::Acquire);
+            if raw & PageTableFlags::PRESENT.bits() == 0 {
                 return None;
             }
             assert!(
                 !PageTableFlags::from_bits_truncate(raw).contains(PageTableFlags::HUGE_PAGE),
                 "x86 user VA {virt:#x} resolves through a huge page"
             );
-            table = self.table_at((raw & ENTRY_ADDR_MASK) as usize);
+            let child_phys = (raw & ENTRY_ADDR_MASK) as usize;
+            // SAFETY: `child_phys` came from a present, non-huge intermediate
+            // entry published with `Release` by `ensure_table`, and tables are
+            // never reclaimed while `self` lives.
+            table = unsafe { self.table_at(child_phys) };
         }
         Some(table)
     }
@@ -441,15 +545,10 @@ impl<M: Machine> X86UserAddressSpace<M> {
     /// level that was never built.
     ///
     /// Lock-free by construction: see [`Self::leaf_table_from_root`].
-    fn leaf_entry(&self, virt: usize) -> Option<*mut AtomicU64> {
+    fn leaf_entry(&self, virt: usize) -> Option<&AtomicU64> {
         let table = self.leaf_table_from_root(self.level_4_table(), virt)?;
         let page = Page::<Size4KiB>::containing_address(X86VirtAddr::new(virt as u64));
-        let leaf_slot = usize::from(page.p1_index());
-        // SAFETY: `table` is the live level-1 page table of 512 entries for
-        // this address and `leaf_slot < 512`; computing the element pointer
-        // directly avoids forming `&mut PageTable` over sibling slots.
-        let leaf = unsafe { table.cast::<AtomicU64>().add(leaf_slot) };
-        Some(leaf)
+        Some(&table[usize::from(page.p1_index())])
     }
 
     /// Visits every leaf slot in `virt` whose level-1 table exists, walking
@@ -471,14 +570,7 @@ impl<M: Machine> X86UserAddressSpace<M> {
                 let page_count = (block_end - cursor) / PAGE;
                 for offset in 0..page_count {
                     let slot = first_slot + offset;
-                    // SAFETY: `leaf_table` is a live 4 KiB-aligned level-1 page
-                    // table of 512 8-byte entries, and `slot < 512` because
-                    // `block_end <= block_start + LEAF_TABLE_SPAN`.
-                    let entry_ptr = unsafe { leaf_table.cast::<AtomicU64>().add(slot) };
-                    // SAFETY: `entry_ptr` points to a live, 8-byte-aligned leaf
-                    // slot that is never freed while the address space lives.
-                    let entry = unsafe { &*entry_ptr };
-                    visit(cursor + offset * PAGE, entry);
+                    visit(cursor + offset * PAGE, &leaf_table[slot]);
                 }
             }
             cursor = block_end;
@@ -519,14 +611,7 @@ impl<M: Machine> X86UserAddressSpace<M> {
             let first_slot = (cursor - block_start) / PAGE;
             let page_count = (block_end - cursor) / PAGE;
             for offset in 0..page_count {
-                let slot = first_slot + offset;
-                // SAFETY: `leaf_table` is a live 4 KiB-aligned level-1 page
-                // table of 512 8-byte entries and `slot < 512` because
-                // `block_end <= block_start + LEAF_TABLE_SPAN`.
-                let leaf_ptr = unsafe { leaf_table.cast::<AtomicU64>().add(slot) };
-                // SAFETY: `leaf_ptr` points to a live aligned leaf slot owned
-                // under `state`.
-                let leaf = unsafe { &*leaf_ptr };
+                let leaf = &leaf_table[first_slot + offset];
                 if leaf.load(Ordering::Acquire) != 0 {
                     self.rollback_partial_commit(start, mapped_pages);
                     return Err(AddressSpaceError::Overlap);
@@ -538,13 +623,12 @@ impl<M: Machine> X86UserAddressSpace<M> {
                         return Err(error);
                     }
                 };
-                let phys_u64 = phys as u64;
-                if !phys.is_multiple_of(PAGE) || phys_u64 & !ENTRY_ADDR_MASK != 0 {
+                if !is_valid_frame_phys(phys) {
                     self.machine.free_frame(phys);
                     self.rollback_partial_commit(start, mapped_pages);
                     return Err(AddressSpaceError::Misaligned);
                 }
-                leaf.store(phys_u64 | flag_bits, Ordering::Release);
+                leaf.store((phys as u64) | flag_bits, Ordering::Release);
                 mapped_pages += 1;
             }
             cursor = block_end;
@@ -584,13 +668,7 @@ impl<M: Machine> X86UserAddressSpace<M> {
             let first_slot = (cursor - block_start) / PAGE;
             let page_count = (block_end - cursor) / PAGE;
             for offset in 0..page_count {
-                let slot = first_slot + offset;
-                // SAFETY: `leaf_table` is a live 4 KiB-aligned level-1 table
-                // of 512 8-byte entries and `slot < 512`.
-                let leaf_ptr = unsafe { leaf_table.cast::<AtomicU64>().add(slot) };
-                // SAFETY: `leaf_ptr` points to a live aligned leaf slot owned
-                // under `state`.
-                let leaf = unsafe { &*leaf_ptr };
+                let leaf = &leaf_table[first_slot + offset];
                 if leaf.load(Ordering::Acquire) != 0 {
                     self.rollback_partial_demand_zero(start, marked_pages);
                     return Err(AddressSpaceError::Overlap);
@@ -643,12 +721,9 @@ impl<M: Machine> X86UserAddressSpace<M> {
         if !(USER_VA_BASE..USER_VA_END).contains(&page_va.raw()) {
             return Ok(false);
         }
-        let Some(leaf_ptr) = self.leaf_entry(page_va.raw()) else {
+        let Some(entry) = self.leaf_entry(page_va.raw()) else {
             return Ok(false);
         };
-        // SAFETY: `leaf_entry` walked live page tables that are never freed
-        // while the address space lives to an aligned 8-byte leaf slot.
-        let entry = unsafe { &*leaf_ptr };
         let mut raw = entry.load(Ordering::Acquire);
         if !is_demand_zero_leaf(raw) {
             return Ok(false);
@@ -660,11 +735,11 @@ impl<M: Machine> X86UserAddressSpace<M> {
         }
 
         let phys = self.machine.allocate_frame()?;
-        let phys_u64 = phys as u64;
-        if !phys.is_multiple_of(PAGE) || phys_u64 & !ENTRY_ADDR_MASK != 0 {
+        if !is_valid_frame_phys(phys) {
             self.machine.free_frame(phys);
             return Err(AddressSpaceError::Misaligned);
         }
+        let phys_u64 = phys as u64;
 
         loop {
             let dirty_bit = if is_write {
@@ -794,13 +869,10 @@ impl<M: Machine> X86UserAddressSpace<M> {
         let mut old_demand_zero = Vec::new();
         'pages: for offset in (0..virt.byte_len).step_by(PAGE) {
             let virt_addr = virt.start.raw() + offset;
-            let Some(leaf_ptr) = self.leaf_entry(virt_addr) else {
+            let Some(leaf) = self.leaf_entry(virt_addr) else {
                 self.rollback_partial_protect(&old_perms, &old_demand_zero);
                 return Err(AddressSpaceError::NotCommitted);
             };
-            // SAFETY: the pointer came from a completed walk of live tables,
-            // and the caller holds `state`.
-            let leaf = unsafe { &*leaf_ptr };
             let mut raw = leaf.load(Ordering::Acquire);
             let previous_perms = loop {
                 if raw & PageTableFlags::PRESENT.bits() == 0 {
@@ -815,7 +887,7 @@ impl<M: Machine> X86UserAddressSpace<M> {
                             Ordering::Acquire,
                         ) {
                             Ok(_) => {
-                                old_demand_zero.push((virt_addr, leaf_ptr, raw));
+                                old_demand_zero.push((virt_addr, leaf, raw));
                                 continue 'pages;
                             }
                             Err(observed) => {
@@ -846,7 +918,7 @@ impl<M: Machine> X86UserAddressSpace<M> {
             };
             self.machine
                 .invalidate_local(VirtRange::new(VirtAddr::new(virt_addr), PAGE));
-            old_perms.push((virt_addr, leaf_ptr, previous_perms));
+            old_perms.push((virt_addr, leaf, previous_perms));
         }
         Ok(match (old_perms.first(), old_perms.last()) {
             (Some(&(first, _, _)), Some(&(last, _, _))) => {
@@ -866,14 +938,12 @@ impl<M: Machine> X86UserAddressSpace<M> {
     /// stale wider one is a permission the caller withdrew.
     fn rollback_partial_protect(
         &self,
-        old_perms: &[(usize, *mut AtomicU64, u64)],
-        old_demand_zero: &[(usize, *mut AtomicU64, u64)],
+        old_perms: &[(usize, &AtomicU64, u64)],
+        old_demand_zero: &[(usize, &AtomicU64, u64)],
     ) {
         let mut shootdown_first: Option<usize> = None;
         let mut shootdown_last = 0usize;
-        for &(virt_addr, leaf_ptr, old_dz_raw) in old_demand_zero.iter().rev() {
-            // SAFETY: `protect_pages` updated this demand-zero leaf under `state`.
-            let leaf = unsafe { &*leaf_ptr };
+        for &(virt_addr, leaf, old_dz_raw) in old_demand_zero.iter().rev() {
             let mut raw = leaf.load(Ordering::Acquire);
             loop {
                 if is_demand_zero_leaf(raw) {
@@ -915,10 +985,7 @@ impl<M: Machine> X86UserAddressSpace<M> {
                 }
             }
         }
-        for &(virt_addr, leaf_ptr, previous_perms) in old_perms.iter().rev() {
-            // SAFETY: `protect_pages` updated this mapped leaf a moment ago
-            // under the same `state`.
-            let leaf = unsafe { &*leaf_ptr };
+        for &(virt_addr, leaf, previous_perms) in old_perms.iter().rev() {
             let mut raw = leaf.load(Ordering::Acquire);
             loop {
                 assert!(
@@ -954,18 +1021,17 @@ impl<M: Machine> X86UserAddressSpace<M> {
     fn build_relocation_plan(
         &self,
         virt: VirtRange,
-    ) -> Result<Vec<RelocationPage>, AddressSpaceError> {
-        let mut pages: Vec<RelocationPage> = Vec::new();
+    ) -> Result<Vec<RelocationPage<'_>>, AddressSpaceError> {
+        let mut pages: Vec<RelocationPage<'_>> = Vec::new();
         for offset in (0..virt.byte_len).step_by(PAGE) {
             let virt_addr = virt.start.raw() + offset;
-            let Some(leaf_ptr) = self.leaf_entry(virt_addr) else {
+            let Some(leaf) = self.leaf_entry(virt_addr) else {
                 for page in pages {
                     self.machine.free_frame(page.new_phys);
                 }
                 return Err(AddressSpaceError::NotCommitted);
             };
-            // SAFETY: `leaf_entry` walked live tables and `state` is held.
-            let raw = unsafe { &*leaf_ptr }.load(Ordering::Acquire);
+            let raw = leaf.load(Ordering::Acquire);
             if raw & PageTableFlags::PRESENT.bits() == 0 {
                 if is_demand_zero_leaf(raw) {
                     continue;
@@ -992,25 +1058,20 @@ impl<M: Machine> X86UserAddressSpace<M> {
                     return Err(error);
                 }
             };
-            if !new_phys.is_multiple_of(PAGE) || (new_phys as u64) & !ENTRY_ADDR_MASK != 0 {
+            if !is_valid_frame_phys(new_phys) {
                 self.machine.free_frame(new_phys);
                 for page in pages {
                     self.machine.free_frame(page.new_phys);
                 }
                 return Err(AddressSpaceError::Misaligned);
             }
-            // SAFETY: both frames are reached through the machine's
-            // window, the old one is mapped in a range the caller holds
-            // `state` over and the new one is fresh.
+            // SAFETY: `old_phys` is a live mapped frame pinned under `state`
+            // and `new_phys` is a freshly allocated exclusive frame.
             unsafe {
-                ptr::copy_nonoverlapping(
-                    self.machine.frame_pointer(old_phys) as *const u8,
-                    self.machine.frame_pointer(new_phys),
-                    PAGE,
-                );
+                self.copy_frame(old_phys, new_phys);
             }
             pages.push(RelocationPage {
-                leaf: leaf_ptr,
+                leaf,
                 virt: virt_addr,
                 old_phys,
                 old_flags,
@@ -1029,15 +1090,13 @@ impl<M: Machine> X86UserAddressSpace<M> {
 
     /// The leaf entry of every page of `virt`, when every one of them is
     /// present. Nothing is changed.
-    fn present_leaves(&self, virt: VirtRange) -> Result<Vec<*mut AtomicU64>, AddressSpaceError> {
+    fn present_leaves(&self, virt: VirtRange) -> Result<Vec<&AtomicU64>, AddressSpaceError> {
         let mut leaves = Vec::with_capacity(virt.byte_len / PAGE);
         for offset in (0..virt.byte_len).step_by(PAGE) {
             let leaf = self
                 .leaf_entry(virt.start.raw() + offset)
                 .ok_or(AddressSpaceError::NotCommitted)?;
-            // SAFETY: the pointer came from a completed walk of live
-            // tables, and the caller holds `state`.
-            let raw = unsafe { &*leaf }.load(Ordering::Acquire);
+            let raw = leaf.load(Ordering::Acquire);
             if raw & PageTableFlags::PRESENT.bits() == 0 {
                 return Err(AddressSpaceError::NotCommitted);
             }
@@ -1050,18 +1109,13 @@ impl<M: Machine> X86UserAddressSpace<M> {
     /// present or holds a swap entry: a page the swap policy evicted has
     /// no frame, and substitution takes it like a resident one. Nothing is
     /// changed.
-    fn substitutable_leaves(
-        &self,
-        virt: VirtRange,
-    ) -> Result<Vec<*mut AtomicU64>, AddressSpaceError> {
+    fn substitutable_leaves(&self, virt: VirtRange) -> Result<Vec<&AtomicU64>, AddressSpaceError> {
         let mut leaves = Vec::with_capacity(virt.byte_len / PAGE);
         for offset in (0..virt.byte_len).step_by(PAGE) {
             let leaf = self
                 .leaf_entry(virt.start.raw() + offset)
                 .ok_or(AddressSpaceError::NotCommitted)?;
-            // SAFETY: the pointer came from a completed walk of live
-            // tables, and the caller holds `state`.
-            let raw = unsafe { &*leaf }.load(Ordering::Acquire);
+            let raw = leaf.load(Ordering::Acquire);
             if raw & PageTableFlags::PRESENT.bits() == 0
                 && swap_entry_token(raw).is_none()
                 && !is_demand_zero_leaf(raw)
@@ -1095,10 +1149,7 @@ impl<M: Machine> X86UserAddressSpace<M> {
         let mut replaced = Vec::with_capacity(leaves.len());
         let mut had_present = false;
         let flag_bits = (pt_flags | PageTableFlags::ACCESSED).bits();
-        for (index, leaf) in leaves.into_iter().enumerate() {
-            // SAFETY: `substitutable_leaves` walked live tables for this
-            // range, and `state` is held.
-            let entry = unsafe { &*leaf };
+        for (index, entry) in leaves.into_iter().enumerate() {
             let new_phys = (phys + index * PAGE) as u64;
             let old = entry.swap((new_phys & ENTRY_ADDR_MASK) | flag_bits, Ordering::AcqRel);
             if old & PageTableFlags::PRESENT.bits() != 0 {
@@ -1297,10 +1348,8 @@ impl<M: Machine> SwapLeafFormat for X86UserAddressSpace<M> {
         if !(USER_VA_BASE..USER_VA_END).contains(&virt) {
             return None;
         }
-        let entry_ptr = self.leaf_entry(virt)?;
-        // SAFETY: `leaf_entry` walked live tables that are never freed
-        // while the address space lives to an aligned 8-byte leaf slot.
-        let raw = unsafe { &*entry_ptr }.load(Ordering::Acquire);
+        let entry = self.leaf_entry(virt)?;
+        let raw = entry.load(Ordering::Acquire);
         swap_entry_token(raw)
     }
 
@@ -1311,11 +1360,9 @@ impl<M: Machine> SwapLeafFormat for X86UserAddressSpace<M> {
         token: SwapToken,
     ) -> Result<NonNull<u8>, AddressSpaceError> {
         let virt = addr.raw();
-        let entry_ptr = self
+        let entry = self
             .leaf_entry(virt)
             .ok_or(AddressSpaceError::NotCommitted)?;
-        // SAFETY: `leaf_entry` walked live tables and the caller holds `state`.
-        let entry = unsafe { &*entry_ptr };
         let raw = entry.load(Ordering::Acquire);
         if raw & PageTableFlags::PRESENT.bits() == 0 {
             return Err(AddressSpaceError::NotCommitted);
@@ -1348,11 +1395,9 @@ impl<M: Machine> SwapLeafFormat for X86UserAddressSpace<M> {
         flags: PageFlags,
     ) -> Result<(), AddressSpaceError> {
         let pt_flags = page_flags_to_pt(flags)? | PageTableFlags::ACCESSED;
-        let entry_ptr = self
+        let entry = self
             .leaf_entry(addr.raw())
             .ok_or(AddressSpaceError::NotSwapped)?;
-        // SAFETY: `leaf_entry` walked live tables and the caller holds `state`.
-        let entry = unsafe { &*entry_ptr };
         if swap_entry_token(entry.load(Ordering::Acquire)) != Some(expected) {
             return Err(AddressSpaceError::NotSwapped);
         }
@@ -1360,31 +1405,26 @@ impl<M: Machine> SwapLeafFormat for X86UserAddressSpace<M> {
             .machine
             .physical_address(frame)
             .ok_or(AddressSpaceError::Misaligned)?;
-        let phys_u64 = phys as u64;
-        if !phys.is_multiple_of(PAGE) || phys_u64 & !ENTRY_ADDR_MASK != 0 {
+        if !is_valid_frame_phys(phys) {
             return Err(AddressSpaceError::Misaligned);
         }
-        entry.store(phys_u64 | pt_flags.bits(), Ordering::Release);
+        entry.store((phys as u64) | pt_flags.bits(), Ordering::Release);
         // The swap entry had `PRESENT == 0`, so no processor can hold a TLB
         // translation for it (Intel SDM Vol. 3A §4.10.2.3 & §4.10.4.3).
         Ok(())
     }
 
     fn clear_swapped(&self, addr: VirtAddr) {
-        let Some(entry_ptr) = self.leaf_entry(addr.raw()) else {
+        let Some(entry) = self.leaf_entry(addr.raw()) else {
             return;
         };
-        // SAFETY: `leaf_entry` walked live tables and the caller holds `state`.
-        let entry = unsafe { &*entry_ptr };
         if swap_entry_token(entry.load(Ordering::Acquire)).is_some() {
             entry.store(0, Ordering::Release);
         }
     }
 
     fn test_and_clear_accessed(&self, addr: VirtAddr) -> Option<PageAge> {
-        let entry_ptr = self.leaf_entry(addr.raw())?;
-        // SAFETY: `leaf_entry` walked live tables and the caller holds `state`.
-        let entry = unsafe { &*entry_ptr };
+        let entry = self.leaf_entry(addr.raw())?;
         let current = entry.load(Ordering::Acquire);
         if current & PageTableFlags::PRESENT.bits() == 0 || current & COW_BIT != 0 {
             return None;
@@ -1508,16 +1548,12 @@ impl<M: Machine> AddressSpace for X86UserAddressSpace<M> {
     ) -> Result<(), AddressSpaceError> {
         self.assert_smp_safe();
         validate_range(virt)?;
-        if physical.bytes as usize != virt.byte_len
-            || !(physical.start as usize).is_multiple_of(PAGE)
-        {
-            return Err(AddressSpaceError::Misaligned);
-        }
+        let phys_start = validate_physical_range(physical, virt.byte_len)?;
         // Ordinary memory attributes: these bytes are somebody's
         // buffer, and a second holder that reached them uncached would
         // see a picture the first holder's stores had not reached yet.
         let pt_flags = page_flags_to_pt(flags)?;
-        self.substitute_leaves(virt, physical.start as usize, pt_flags)
+        self.substitute_leaves(virt, phys_start, pt_flags)
     }
 
     /// The region's own attributes, from
@@ -1533,12 +1569,13 @@ impl<M: Machine> AddressSpace for X86UserAddressSpace<M> {
     ) -> Result<(), AddressSpaceError> {
         self.assert_smp_safe();
         validate_range(virt)?;
-        if !region.is_frame_aligned() || region.physical.bytes as usize != virt.byte_len {
+        if !region.is_frame_aligned() {
             return Err(AddressSpaceError::Misaligned);
         }
+        let phys_start = validate_physical_range(region.physical, virt.byte_len)?;
         self.substitute_leaves(
             virt,
-            region.physical.start as usize,
+            phys_start,
             memory_type::device_leaf_flags(region.attributes),
         )
     }
@@ -1562,7 +1599,14 @@ impl<M: Machine> AddressSpace for X86UserAddressSpace<M> {
         let mut fresh = Vec::with_capacity(leaves.len());
         for _ in &leaves {
             match self.machine.allocate_frame() {
-                Ok(phys) => fresh.push(phys),
+                Ok(phys) if is_valid_frame_phys(phys) => fresh.push(phys),
+                Ok(phys) => {
+                    self.machine.free_frame(phys);
+                    for prev in fresh {
+                        self.machine.free_frame(prev);
+                    }
+                    return Err(AddressSpaceError::Misaligned);
+                }
                 Err(error) => {
                     for phys in fresh {
                         self.machine.free_frame(phys);
@@ -1571,9 +1615,7 @@ impl<M: Machine> AddressSpace for X86UserAddressSpace<M> {
                 }
             }
         }
-        for ((leaf, phys), flag_bits) in leaves.into_iter().zip(fresh).zip(page_flags) {
-            // SAFETY: as in `substitute_leaves`.
-            let entry = unsafe { &*leaf };
+        for ((entry, phys), flag_bits) in leaves.into_iter().zip(fresh).zip(page_flags) {
             entry.store(
                 ((phys as u64) & ENTRY_ADDR_MASK) | flag_bits,
                 Ordering::Release,
@@ -1668,26 +1710,28 @@ impl<M: Machine> AddressSpace for X86UserAddressSpace<M> {
         if !addr.is_page_aligned() {
             return Err(AddressSpaceError::Misaligned);
         }
+        if !(USER_VA_BASE..USER_VA_END).contains(&virt) {
+            return Err(AddressSpaceError::NotDemandCommit);
+        }
         let pt_flags = page_flags_to_pt(flags)? | PageTableFlags::ACCESSED;
-        let entry_ptr = self
+        let entry = self
             .leaf_entry(virt)
             .ok_or(AddressSpaceError::NotDemandCommit)?;
         let phys = self
             .machine
             .physical_address(frame)
             .ok_or(AddressSpaceError::Misaligned)?;
-        let phys_u64 = phys as u64;
-        if !phys.is_multiple_of(PAGE) || phys_u64 & !ENTRY_ADDR_MASK != 0 {
+        if !is_valid_frame_phys(phys) {
             return Err(AddressSpaceError::Misaligned);
         }
-        // SAFETY: the walk above completed through live tables, and the
-        // page it names is inside a prepared demand-commit region, which
-        // only the fiber running on it ever faults on.
-        let entry = unsafe { &*entry_ptr };
-        if entry.load(Ordering::Acquire) != 0 {
-            return Err(AddressSpaceError::Overlap);
-        }
-        entry.store(phys_u64 | pt_flags.bits(), Ordering::Release);
+        entry
+            .compare_exchange(
+                0,
+                (phys as u64) | pt_flags.bits(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .map_err(|_| AddressSpaceError::Overlap)?;
         // The leaf went from zero (`PRESENT == 0`) to present, so no
         // processor can hold a TLB translation for it (Intel SDM Vol. 3A
         // §4.10.2.3 & §4.10.4.3; AMD APM Vol. 2 §7.3.1).
@@ -1730,11 +1774,10 @@ impl<M: Machine> AddressSpace for X86UserAddressSpace<M> {
             ReservationLookup::Reserved => return Translation::Reserved,
             ReservationLookup::Committed(region) => region,
         };
-        let Some(entry_ptr) = self.leaf_entry(addr.raw()) else {
+        let Some(entry) = self.leaf_entry(addr.raw()) else {
             return Translation::Reserved;
         };
-        // SAFETY: `leaf_entry` walked live tables and `state` is held.
-        let raw = unsafe { &*entry_ptr }.load(Ordering::Acquire);
+        let raw = entry.load(Ordering::Acquire);
         if raw & PageTableFlags::PRESENT.bits() == 0 {
             return Translation::Reserved;
         }
@@ -1755,10 +1798,7 @@ impl<M: Machine> AddressSpace for X86UserAddressSpace<M> {
 
         let pages = self.build_relocation_plan(virt)?;
         for page in &pages {
-            // SAFETY: `build_relocation_plan` walked live tables for this
-            // range and `state` is held across the replacement.
-            let entry = unsafe { &*page.leaf };
-            entry.store(
+            page.leaf.store(
                 ((page.new_phys as u64) & ENTRY_ADDR_MASK) | page.old_flags,
                 Ordering::Release,
             );
@@ -1884,19 +1924,17 @@ impl<M: Machine> AddressSpace for X86UserAddressSpace<M> {
                     return Err(error);
                 }
             };
-            if !phys.is_multiple_of(PAGE) || (phys as u64) & !ENTRY_ADDR_MASK != 0 {
+            if !is_valid_frame_phys(phys) {
                 self.machine.free_frame(phys);
                 for frame in frames {
                     self.machine.free_frame(frame.phys_addr());
                 }
                 return Err(AddressSpaceError::Misaligned);
             }
-            let dst = self.machine.frame_pointer(phys);
-            // SAFETY: `dst` points to a freshly allocated, exclusive 4 KiB
-            // frame reachable through the machine's window, disjoint from
-            // `chunk`.
+            // SAFETY: `phys` is a freshly allocated exclusive frame reachable
+            // through the machine's window, disjoint from `chunk`.
             unsafe {
-                ptr::copy_nonoverlapping(chunk.as_ptr(), dst, PAGE);
+                self.write_frame_bytes(chunk, phys);
             }
             frames.push(PhysFrame::from_phys_addr(phys));
         }
@@ -1976,13 +2014,7 @@ impl<M: Machine> AddressSpace for X86UserAddressSpace<M> {
             let first_slot = (cursor - block_start) / PAGE;
             let block_pages = (block_end - cursor) / PAGE;
             for offset in 0..block_pages {
-                let slot = first_slot + offset;
-                // SAFETY: `leaf_table` is a live 4 KiB-aligned level-1 table
-                // of 512 8-byte entries and `slot < 512`.
-                let entry_ptr = unsafe { leaf_table.cast::<AtomicU64>().add(slot) };
-                // SAFETY: `entry_ptr` points to a live aligned leaf slot owned
-                // under `state`.
-                let entry = unsafe { &*entry_ptr };
+                let entry = &leaf_table[first_slot + offset];
                 let frame = frames[frame_index];
                 frame_index += 1;
                 let old = entry.swap(
@@ -2039,11 +2071,9 @@ impl<M: Machine> AddressSpace for X86UserAddressSpace<M> {
             }
             _ => return Ok(false),
         };
-        let Some(leaf_ptr) = self.leaf_entry(page_va.raw()) else {
+        let Some(entry) = self.leaf_entry(page_va.raw()) else {
             return Ok(false);
         };
-        // SAFETY: `leaf_entry` walked live tables and `state` is held.
-        let entry = unsafe { &*leaf_ptr };
         let old = entry.load(Ordering::Acquire);
         if old & PageTableFlags::PRESENT.bits() == 0 {
             return Ok(false);
@@ -2062,19 +2092,14 @@ impl<M: Machine> AddressSpace for X86UserAddressSpace<M> {
 
         let src_phys = (old & ENTRY_ADDR_MASK) as usize;
         let dst_phys = self.machine.allocate_frame_beside(src_phys)?;
-        if !dst_phys.is_multiple_of(PAGE) || (dst_phys as u64) & !ENTRY_ADDR_MASK != 0 {
+        if !is_valid_frame_phys(dst_phys) {
             self.machine.free_frame(dst_phys);
             return Err(AddressSpaceError::Misaligned);
         }
         // SAFETY: `src_phys` is a live shared image frame kept alive under
-        // `state`, and `dst_phys` is a freshly allocated exclusive frame, both
-        // reachable through the machine's window.
+        // `state`, and `dst_phys` is a freshly allocated exclusive frame.
         unsafe {
-            ptr::copy_nonoverlapping(
-                self.machine.frame_pointer(src_phys) as *const u8,
-                self.machine.frame_pointer(dst_phys),
-                PAGE,
-            );
+            self.copy_frame(src_phys, dst_phys);
         }
 
         let new_flags =

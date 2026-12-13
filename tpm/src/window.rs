@@ -1,8 +1,6 @@
 //! The register window an interface drives.
 
-use core::ptr::NonNull;
-
-use helios_hal::mmio;
+pub use helios_hal::mmio::MmioWindow;
 
 /// How many bytes one locality's registers span, for both interfaces.
 ///
@@ -50,64 +48,60 @@ impl<W: RegisterWindow + ?Sized> RegisterWindow for &mut W {
     }
 }
 
-/// A [`RegisterWindow`] over a mapping of the TPM's register page, every
-/// access going through [`helios_hal::mmio`].
-pub struct MmioWindow {
-    base: NonNull<u8>,
-    len: usize,
-}
-
-// SAFETY: the window is a device mapping owned by one task; moving the
-// pointer to another processor moves the only accessor with it.
-unsafe impl Send for MmioWindow {}
-
-impl MmioWindow {
-    /// Wraps `len` bytes of device registers mapped at `base`.
-    ///
-    /// # Safety
-    ///
-    /// `base..base + len` must be a device-memory mapping of one TPM
-    /// locality's registers, including any command and response buffer
-    /// the interface places there, that stays mapped for the life of the
-    /// window and that nothing else accesses.
-    pub const unsafe fn new(base: NonNull<u8>, len: usize) -> Self {
-        Self { base, len }
-    }
-
-    fn register(&self, offset: usize, width: usize) -> *mut u8 {
-        assert!(
-            offset.is_multiple_of(width) && offset + width <= self.len,
-            "TPM register access of {width} bytes at {offset:#x} is outside the {:#x}-byte window",
-            self.len
-        );
-        // SAFETY: the offset is inside the mapping `new` was given.
-        unsafe { self.base.as_ptr().add(offset) }
-    }
-}
-
 impl RegisterWindow for MmioWindow {
     fn span(&self) -> usize {
-        self.len
+        self.len()
     }
 
     fn read_u8(&mut self, offset: usize) -> u8 {
-        // SAFETY: `register` bounds and aligns the access inside the
-        // mapping `new` promised.
-        unsafe { mmio::read_u8(self.register(offset, 1)) }
+        MmioWindow::read_u8(self, offset)
     }
 
     fn read_u32(&mut self, offset: usize) -> u32 {
-        // SAFETY: as above.
-        unsafe { mmio::read_u32(self.register(offset, 4).cast()) }
+        MmioWindow::read_u32(self, offset)
     }
 
     fn write_u8(&mut self, offset: usize, value: u8) {
-        // SAFETY: as above.
-        unsafe { mmio::write_u8(self.register(offset, 1), value) }
+        MmioWindow::write_u8(self, offset, value)
     }
 
     fn write_u32(&mut self, offset: usize, value: u32) {
-        // SAFETY: as above.
-        unsafe { mmio::write_u32(self.register(offset, 4).cast(), value) }
+        MmioWindow::write_u32(self, offset, value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::ptr::NonNull;
+
+    use super::{MmioWindow, RegisterWindow};
+
+    #[repr(align(4))]
+    struct RegisterPage([u8; 16]);
+
+    #[test]
+    fn register_window_reads_and_writes_through_hal_mmio_window() {
+        let mut page = RegisterPage([0; 16]);
+        let base = NonNull::new(page.0.as_mut_ptr()).expect("register array pointer is non-null");
+        // SAFETY: `page.0` is an owned 16-byte 4-byte-aligned register backing
+        // store alive for this test and accessed exclusively through `window`.
+        let mut window = unsafe { MmioWindow::new(base, page.0.len()) };
+        let regs: &mut dyn RegisterWindow = &mut window;
+
+        assert_eq!(regs.span(), 16);
+        regs.write_u8(0, 0x5a);
+        regs.write_u32(4, 0x1234_5678);
+        assert_eq!(regs.read_u8(0), 0x5a);
+        assert_eq!(regs.read_u32(4), 0x1234_5678);
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds")]
+    fn register_window_rejects_out_of_bounds_register_access() {
+        let mut page = RegisterPage([0; 16]);
+        let base = NonNull::new(page.0.as_mut_ptr()).expect("register array pointer is non-null");
+        // SAFETY: `page.0` is an owned 16-byte buffer alive for this test.
+        let mut window = unsafe { MmioWindow::new(base, page.0.len()) };
+        let _ = RegisterWindow::read_u32(&mut window, 16);
     }
 }

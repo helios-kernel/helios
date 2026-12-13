@@ -5,9 +5,11 @@
 //! The walk lives here and backends probe the candidates at whatever
 //! virtual address their MMIO mapping provides.
 
+use core::ptr::NonNull;
+
 use fdt::Fdt;
 use fdt::node::FdtNode;
-use helios_hal::mmio;
+use helios_hal::mmio::MmioWindow;
 
 use crate::DeviceType;
 
@@ -127,6 +129,16 @@ pub fn mmio_candidates<'f>(fdt: &'f Fdt<'f>) -> impl Iterator<Item = MmioCandida
     })
 }
 
+fn mmio_window_matches(window: MmioWindow, expected: DeviceType) -> bool {
+    if window.read_u32(REG_MAGIC_VALUE) != MAGIC_VALUE {
+        return false;
+    }
+    if window.read_u32(REG_VERSION) != MODERN_VERSION {
+        return false;
+    }
+    window.read_u32(REG_DEVICE_ID) == expected as u32
+}
+
 /// Probes a mapped `virtio,mmio` register window for a modern virtio
 /// device of the expected type.
 ///
@@ -135,21 +147,17 @@ pub fn mmio_candidates<'f>(fdt: &'f Fdt<'f>) -> impl Iterator<Item = MmioCandida
 /// `virtual_base` must point at a currently mapped MMIO window with at
 /// least the first three 32-bit registers readable.
 pub unsafe fn mmio_device_matches(virtual_base: usize, expected: DeviceType) -> bool {
-    // SAFETY: caller guarantees `virtual_base` points at a mapped
-    // virtio-mmio register window with the first three 32-bit registers
-    // readable; `REG_MAGIC_VALUE` is the first 32-bit register.
-    let magic = unsafe { read_u32(virtual_base + REG_MAGIC_VALUE) };
-    if magic != MAGIC_VALUE {
+    if virtual_base == 0 {
         return false;
     }
-    // SAFETY: as above; `REG_VERSION` is the second 32-bit register.
-    let version = unsafe { read_u32(virtual_base + REG_VERSION) };
-    if version != MODERN_VERSION {
+    let Some(base) = NonNull::new(virtual_base as *mut u8) else {
         return false;
-    }
-    // SAFETY: as above; `REG_DEVICE_ID` is the third 32-bit register.
-    let device_id = unsafe { read_u32(virtual_base + REG_DEVICE_ID) };
-    device_id == expected as u32
+    };
+    // SAFETY: caller guarantees `virtual_base` points at a currently mapped
+    // virtio-mmio register window with at least the first three 32-bit
+    // registers (`0x00..0x0c`) readable.
+    let window = unsafe { MmioWindow::new(base, REG_DEVICE_ID + core::mem::size_of::<u32>()) };
+    mmio_window_matches(window, expected)
 }
 
 /// Decodes the first entry of `node`'s `interrupts` property against
@@ -465,12 +473,6 @@ fn reg_cells_to_usize(bytes: &[u8], name: &str) -> usize {
             | u32::from_be_bytes(cell) as usize;
     }
     value
-}
-
-unsafe fn read_u32(address: usize) -> u32 {
-    // SAFETY: caller guarantees `address` points to a mapped, naturally
-    // aligned 32-bit MMIO register valid to read.
-    unsafe { mmio::read_u32(address as *const u32) }
 }
 
 #[cfg(test)]
@@ -1071,5 +1073,32 @@ mod tests {
                 context: 8,
             })
         );
+    }
+
+    #[test]
+    fn mmio_device_matches_checks_magic_version_and_id() {
+        // SAFETY: `0` is rejected before any MMIO access is attempted.
+        assert!(!unsafe { mmio_device_matches(0, DeviceType::Block) });
+
+        let mut regs = [MAGIC_VALUE, MODERN_VERSION, DeviceType::Block as u32];
+        let base = NonNull::new(regs.as_mut_ptr().cast::<u8>()).expect("non-null array");
+        // SAFETY: `regs` provides 12 aligned, initialized bytes valid for the
+        // duration of this test.
+        let window = unsafe { MmioWindow::new(base, core::mem::size_of_val(&regs)) };
+        assert!(mmio_window_matches(window, DeviceType::Block));
+        assert!(!mmio_window_matches(window, DeviceType::Network));
+
+        regs[1] = 1;
+        let base = NonNull::new(regs.as_mut_ptr().cast::<u8>()).expect("non-null array");
+        // SAFETY: as above.
+        let window = unsafe { MmioWindow::new(base, core::mem::size_of_val(&regs)) };
+        assert!(!mmio_window_matches(window, DeviceType::Block));
+
+        regs[0] = 0;
+        regs[1] = MODERN_VERSION;
+        let base = NonNull::new(regs.as_mut_ptr().cast::<u8>()).expect("non-null array");
+        // SAFETY: as above.
+        let window = unsafe { MmioWindow::new(base, core::mem::size_of_val(&regs)) };
+        assert!(!mmio_window_matches(window, DeviceType::Block));
     }
 }
