@@ -49,7 +49,7 @@ pub struct WasmtimeMemoryImage {
 /// Function-pointer table installed by the active backend.
 #[cfg(all(target_os = "none", feature = "wasmtime-bare-metal"))]
 pub struct CustomVmHooks {
-    pub mmap_new: extern "C" fn(size: usize, prot_flags: u32, ret: &mut *mut u8) -> c_int,
+    pub mmap_new: unsafe extern "C" fn(size: usize, prot_flags: u32, ret: *mut *mut u8) -> c_int,
     pub mmap_remap: extern "C" fn(addr: *mut u8, size: usize, prot_flags: u32) -> c_int,
     pub munmap: extern "C" fn(ptr: *mut u8, size: usize) -> c_int,
     pub mprotect: extern "C" fn(ptr: *mut u8, size: usize, prot_flags: u32) -> c_int,
@@ -57,7 +57,7 @@ pub struct CustomVmHooks {
     pub memory_image_new: unsafe extern "C" fn(
         ptr: *const u8,
         len: usize,
-        ret: &mut *mut WasmtimeMemoryImage,
+        ret: *mut *mut WasmtimeMemoryImage,
     ) -> c_int,
     pub memory_image_free: extern "C" fn(image: *mut WasmtimeMemoryImage),
     pub memory_image_map_at:
@@ -97,12 +97,12 @@ fn hooks() -> &'static CustomVmHooks {
 }
 
 fn image_id_to_ptr(id: CowImageId) -> *mut WasmtimeMemoryImage {
-    usize::try_from(id.raw()).expect("CowImageId must fit in pointer width")
-        as *mut WasmtimeMemoryImage
+    let raw = usize::try_from(id.raw()).expect("CowImageId must fit in pointer width");
+    ptr::without_provenance_mut(raw)
 }
 
 fn ptr_to_image_id(image: *mut WasmtimeMemoryImage) -> Option<CowImageId> {
-    CowImageId::new(image as usize as u64)
+    CowImageId::new(image.addr() as u64)
 }
 
 fn cow_error_to_errno(error: AddressSpaceError) -> c_int {
@@ -117,26 +117,37 @@ fn cow_error_to_errno(error: AddressSpaceError) -> c_int {
 /// # Safety
 ///
 /// When `len > 0`, `ptr` must be valid for reads of `len` bytes for the
-/// duration of this call.
+/// duration of this call. When `ret` is non-null and aligned, it must be valid
+/// for a write of `*mut WasmtimeMemoryImage`.
 pub unsafe fn memory_image_new_in<A: AddressSpace>(
     space: &A,
     ptr: *const u8,
     len: usize,
-    ret: &mut *mut WasmtimeMemoryImage,
+    ret: *mut *mut WasmtimeMemoryImage,
 ) -> c_int {
-    if len == 0 {
-        *ret = ptr::null_mut();
-        return 0;
-    }
-    if ptr.is_null() {
+    if ret.is_null() || !ret.is_aligned() {
         return EINVAL;
     }
-    // SAFETY: caller guarantees `ptr` is valid for reads of `len` bytes and
-    // we checked `len > 0` and `!ptr.is_null()` above.
+    if len == 0 {
+        // SAFETY: `ret` is non-null, aligned, and writable per the caller's contract.
+        unsafe {
+            ret.write(ptr::null_mut());
+        }
+        return 0;
+    }
+    if ptr.is_null() || len > isize::MAX as usize || ptr.addr().checked_add(len).is_none() {
+        return EINVAL;
+    }
+    // SAFETY: caller guarantees `ptr` is valid for reads of `len` bytes, and
+    // we verified `len > 0`, `len <= isize::MAX`, `!ptr.is_null()`, and no
+    // address-space wraparound above.
     let data = unsafe { core::slice::from_raw_parts(ptr, len) };
     match space.create_cow_image(data) {
         Ok(id) => {
-            *ret = image_id_to_ptr(id);
+            // SAFETY: `ret` is non-null, aligned, and writable per the caller's contract.
+            unsafe {
+                ret.write(image_id_to_ptr(id));
+            }
             0
         }
         Err(error) => {
@@ -178,6 +189,9 @@ pub fn memory_image_map_at_in<A: AddressSpace>(
     if len == 0 {
         return 0;
     }
+    if addr.is_null() || addr.addr().checked_add(len).is_none() {
+        return EINVAL;
+    }
     let Some(id) = ptr_to_image_id(image) else {
         return EINVAL;
     };
@@ -207,10 +221,10 @@ pub fn memory_image_map_at_in<A: AddressSpace>(
 pub unsafe extern "C" fn address_space_memory_image_new<A: InstalledAddressSpace>(
     ptr: *const u8,
     len: usize,
-    ret: &mut *mut WasmtimeMemoryImage,
+    ret: *mut *mut WasmtimeMemoryImage,
 ) -> c_int {
     // SAFETY: Caller upholds Wasmtime's `wasmtime_memory_image_new` ABI
-    // contract that `ptr` is valid for reads of `len` bytes.
+    // contract that `ptr` is valid for reads of `len` bytes and `ret` is writable.
     unsafe { memory_image_new_in(A::installed(), ptr, len, ret) }
 }
 
@@ -248,7 +262,13 @@ const PROT_WRITE: u32 = 1 << 1;
 const PROT_EXEC: u32 = 1 << 2;
 
 #[cfg(all(target_os = "none", feature = "wasmtime-bare-metal"))]
-fn prot_to_flags(prot: u32) -> PageFlags {
+const PROT_KNOWN: u32 = PROT_READ | PROT_WRITE | PROT_EXEC;
+
+#[cfg(all(target_os = "none", feature = "wasmtime-bare-metal"))]
+fn prot_to_flags(prot: u32) -> Option<PageFlags> {
+    if prot & !PROT_KNOWN != 0 {
+        return None;
+    }
     let mut flags = PageFlags::empty();
     if prot & PROT_READ != 0 {
         flags |= PageFlags::READ;
@@ -259,7 +279,7 @@ fn prot_to_flags(prot: u32) -> PageFlags {
     if prot & PROT_EXEC != 0 {
         flags |= PageFlags::EXECUTE;
     }
-    flags
+    Some(flags)
 }
 
 #[cfg(all(target_os = "none", feature = "wasmtime-bare-metal"))]
@@ -268,11 +288,18 @@ fn round_up_to_page(size: usize) -> Option<usize> {
 }
 
 #[cfg(all(target_os = "none", feature = "wasmtime-bare-metal"))]
-extern "C" fn address_space_mmap_new<S: InstalledAddressSpace>(
+unsafe extern "C" fn address_space_mmap_new<S: InstalledAddressSpace>(
     size: usize,
     prot_flags: u32,
-    ret: &mut *mut u8,
+    ret: *mut *mut u8,
 ) -> c_int {
+    if ret.is_null() || !ret.is_aligned() {
+        return EINVAL;
+    }
+    let Some(flags) = prot_to_flags(prot_flags) else {
+        tracing::error!(size, prot_flags, "mmap_new unknown prot_flags");
+        return EINVAL;
+    };
     let Some(size) = round_up_to_page(size) else {
         tracing::error!(size, prot_flags, "mmap_new size overflow");
         return ENOMEM;
@@ -285,15 +312,17 @@ extern "C" fn address_space_mmap_new<S: InstalledAddressSpace>(
             return ENOMEM;
         }
     };
-    if prot_flags != 0 {
-        let flags = prot_to_flags(prot_flags);
-        if let Err(error) = address_space.commit(range, flags) {
-            tracing::error!(size, prot_flags, ?error, "mmap_new commit failed");
-            let _ = address_space.release(range);
-            return ENOMEM;
-        }
+    if !flags.is_empty()
+        && let Err(error) = address_space.commit(range, flags)
+    {
+        tracing::error!(size, prot_flags, ?error, "mmap_new commit failed");
+        let _ = address_space.release(range);
+        return ENOMEM;
     }
-    *ret = range.start.raw() as *mut u8;
+    // SAFETY: `ret` is non-null, aligned, and writable per the C ABI contract.
+    unsafe {
+        ret.write(range.start.raw() as *mut u8);
+    }
     tracing::trace!(size, prot_flags, addr = range.start.raw(), "mmap_new ok");
     0
 }
@@ -311,10 +340,23 @@ extern "C" fn address_space_mmap_remap<S: InstalledAddressSpace>(
     // pool, commit takes fresh zeroed ones and maps them over the same range.
     // The uncommitted window is invisible to the runtime, which only remaps a
     // slot between instances with no thread touching it.
+    let Some(flags) = prot_to_flags(prot_flags) else {
+        tracing::error!(
+            addr = addr as usize,
+            size,
+            prot_flags,
+            "mmap_remap unknown prot_flags"
+        );
+        return EINVAL;
+    };
     let Some(size) = round_up_to_page(size) else {
         tracing::error!(addr = addr as usize, size, "mmap_remap size overflow");
         return EINVAL;
     };
+    if (addr as usize).checked_add(size).is_none() {
+        tracing::error!(addr = addr as usize, size, "mmap_remap range wraparound");
+        return EINVAL;
+    }
     let address_space = S::installed();
     let range = VirtRange::new(VirtAddr::new(addr as usize), size);
     if let Err(error) = address_space.decommit_committed_subranges(range) {
@@ -326,8 +368,7 @@ extern "C" fn address_space_mmap_remap<S: InstalledAddressSpace>(
         );
         return EINVAL;
     }
-    if prot_flags != 0 {
-        let flags = prot_to_flags(prot_flags);
+    if !flags.is_empty() {
         let result = if !flags.contains(PageFlags::EXECUTE) {
             address_space.ensure_demand_zero_subranges(range, flags)
         } else {
@@ -353,6 +394,10 @@ extern "C" fn address_space_munmap<S: InstalledAddressSpace>(ptr: *mut u8, size:
         tracing::error!(addr = ptr as usize, size, "munmap size overflow");
         return EINVAL;
     };
+    if (ptr as usize).checked_add(size).is_none() {
+        tracing::error!(addr = ptr as usize, size, "munmap range wraparound");
+        return EINVAL;
+    }
     let address_space = S::installed();
     let range = VirtRange::new(VirtAddr::new(ptr as usize), size);
     match address_space.release(range) {
@@ -373,13 +418,26 @@ extern "C" fn address_space_mprotect<S: InstalledAddressSpace>(
     size: usize,
     prot_flags: u32,
 ) -> c_int {
+    let Some(flags) = prot_to_flags(prot_flags) else {
+        tracing::error!(
+            addr = ptr as usize,
+            size,
+            prot_flags,
+            "mprotect unknown prot_flags"
+        );
+        return EINVAL;
+    };
     let Some(size) = round_up_to_page(size) else {
         tracing::error!(addr = ptr as usize, size, "mprotect size overflow");
         return EINVAL;
     };
+    if (ptr as usize).checked_add(size).is_none() {
+        tracing::error!(addr = ptr as usize, size, "mprotect range wraparound");
+        return EINVAL;
+    }
     let address_space = S::installed();
     let range = VirtRange::new(VirtAddr::new(ptr as usize), size);
-    if prot_flags == 0 {
+    if flags.is_empty() {
         return match address_space.decommit_committed_subranges(range) {
             Ok(()) => 0,
             Err(error) => {
@@ -393,7 +451,6 @@ extern "C" fn address_space_mprotect<S: InstalledAddressSpace>(
             }
         };
     }
-    let flags = prot_to_flags(prot_flags);
     let result = if !flags.contains(PageFlags::EXECUTE) {
         address_space.ensure_demand_zero_subranges(range, flags)
     } else {
@@ -438,7 +495,7 @@ const _: () = {
     // Pin the C ABI so a runtime ABI revision that changes the
     // `RuntimeMemoryImage` opaque ptr type fails the build instead of
     // mismatching at link time.
-    let _: unsafe extern "C" fn(*const u8, usize, &mut *mut RuntimeMemoryImage) -> c_int =
+    let _: unsafe extern "C" fn(*const u8, usize, *mut *mut RuntimeMemoryImage) -> c_int =
         wasmtime_memory_image_new;
 };
 
@@ -491,6 +548,10 @@ fn protect_code_memory(ptr: *const u8, len: usize, prot_flags: u32, operation: &
     let len = len
         .checked_next_multiple_of(page_size)
         .unwrap_or_else(|| panic!("code-memory range length {len:#x} overflows a page boundary"));
+    assert!(
+        start.checked_add(len).is_some(),
+        "code-memory range [{start:#x}, +{len:#x}) wraps the address space"
+    );
     let result = (hooks().mprotect)(ptr.cast_mut(), len, prot_flags);
     assert!(
         result == 0,
@@ -506,8 +567,10 @@ fn protect_code_memory(ptr: *const u8, len: usize, prot_flags: u32, operation: &
 /// [`install_hooks`], with `ret` pointing to writable storage for `*mut u8`.
 #[cfg(all(target_os = "none", feature = "wasmtime-bare-metal"))]
 #[unsafe(no_mangle)]
-unsafe extern "C" fn wasmtime_mmap_new(size: usize, prot_flags: u32, ret: &mut *mut u8) -> c_int {
-    (hooks().mmap_new)(size, prot_flags, ret)
+unsafe extern "C" fn wasmtime_mmap_new(size: usize, prot_flags: u32, ret: *mut *mut u8) -> c_int {
+    // SAFETY: Caller guarantees `ret` is either null (rejected inside) or valid
+    // for writing `*mut u8`.
+    unsafe { (hooks().mmap_new)(size, prot_flags, ret) }
 }
 
 /// Remaps or changes permissions on an existing mapping at `addr`.
@@ -567,9 +630,10 @@ unsafe extern "C" fn wasmtime_page_size() -> usize {
 unsafe extern "C" fn wasmtime_memory_image_new(
     ptr: *const u8,
     len: usize,
-    ret: &mut *mut WasmtimeMemoryImage,
+    ret: *mut *mut WasmtimeMemoryImage,
 ) -> c_int {
-    // SAFETY: Caller guarantees `ptr` is valid for reads of `len` bytes.
+    // SAFETY: Caller guarantees `ptr` is valid for reads of `len` bytes and
+    // `ret` is either null (rejected inside) or valid for writing a handle.
     unsafe { (hooks().memory_image_new)(ptr, len, ret) }
 }
 
@@ -600,4 +664,138 @@ unsafe extern "C" fn wasmtime_memory_image_map_at(
     len: usize,
 ) -> c_int {
     (hooks().memory_image_map_at)(image, addr, len)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use helios_hal::pmm::PhysFrame;
+    use helios_hal::vmm::{AddressSpace, AddressSpaceError, CowImageId, PageFlags, Translation};
+
+    struct StubAddressSpace;
+
+    impl AddressSpace for StubAddressSpace {
+        fn reserve(&self, _byte_len: usize) -> Result<VirtRange, AddressSpaceError> {
+            Err(AddressSpaceError::EmptyRange)
+        }
+        fn commit(&self, _range: VirtRange, _flags: PageFlags) -> Result<(), AddressSpaceError> {
+            Err(AddressSpaceError::EmptyRange)
+        }
+        fn decommit(&self, _range: VirtRange) -> Result<(), AddressSpaceError> {
+            Err(AddressSpaceError::EmptyRange)
+        }
+        fn release(&self, _range: VirtRange) -> Result<(), AddressSpaceError> {
+            Err(AddressSpaceError::EmptyRange)
+        }
+        fn protect(&self, _range: VirtRange, _flags: PageFlags) -> Result<(), AddressSpaceError> {
+            Err(AddressSpaceError::EmptyRange)
+        }
+        fn translate(&self, _address: VirtAddr) -> Translation {
+            Translation::Unmapped
+        }
+        fn owned_resident_bytes(&self, _owner: u64) -> u64 {
+            0
+        }
+        fn visit_owned_resident_bytes<Visit>(&self, _visit: Visit)
+        where
+            Visit: FnMut(u64, u64),
+        {
+        }
+        fn create_cow_image(&self, data: &[u8]) -> Result<CowImageId, AddressSpaceError> {
+            if data.is_empty() {
+                return Err(AddressSpaceError::EmptyRange);
+            }
+            if !data.len().is_multiple_of(PhysFrame::SIZE) {
+                return Err(AddressSpaceError::Misaligned);
+            }
+            Ok(CowImageId::new(1).expect("nonzero CowImageId"))
+        }
+        fn release_cow_image(&self, _image: CowImageId) -> Result<(), AddressSpaceError> {
+            Ok(())
+        }
+        fn map_cow_image(
+            &self,
+            _virt: VirtRange,
+            _image: CowImageId,
+            _flags: PageFlags,
+        ) -> Result<(), AddressSpaceError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn memory_image_new_rejects_null_and_misaligned_ret() {
+        let space = StubAddressSpace;
+        let payload = [0u8; PhysFrame::SIZE];
+        // SAFETY: intentionally validating null `ret` rejection.
+        let rc_null = unsafe {
+            memory_image_new_in(&space, payload.as_ptr(), payload.len(), ptr::null_mut())
+        };
+        assert_eq!(rc_null, EINVAL);
+
+        let mut raw = [0usize; 2];
+        let misaligned = raw
+            .as_mut_ptr()
+            .cast::<u8>()
+            .wrapping_add(1)
+            .cast::<*mut WasmtimeMemoryImage>();
+        // SAFETY: intentionally validating misaligned `ret` rejection.
+        let rc_misaligned =
+            unsafe { memory_image_new_in(&space, payload.as_ptr(), payload.len(), misaligned) };
+        assert_eq!(rc_misaligned, EINVAL);
+    }
+
+    #[test]
+    fn memory_image_new_rejects_null_oversized_and_wrapping_source() {
+        let space = StubAddressSpace;
+        let mut out: *mut WasmtimeMemoryImage = ptr::null_mut();
+        let buf = [0u8; 16];
+        // SAFETY: null source pointer is rejected before `from_raw_parts`.
+        let rc_null_src =
+            unsafe { memory_image_new_in(&space, ptr::null(), PhysFrame::SIZE, &raw mut out) };
+        assert_eq!(rc_null_src, EINVAL);
+        // SAFETY: oversized length is rejected before `from_raw_parts`.
+        let rc_oversized = unsafe {
+            memory_image_new_in(
+                &space,
+                buf.as_ptr(),
+                (isize::MAX as usize) + 1,
+                &raw mut out,
+            )
+        };
+        assert_eq!(rc_oversized, EINVAL);
+        let near_top = ptr::without_provenance::<u8>(usize::MAX - 8);
+        // SAFETY: wrapping span is rejected before `from_raw_parts`.
+        let rc_wrap = unsafe { memory_image_new_in(&space, near_top, 16, &raw mut out) };
+        assert_eq!(rc_wrap, EINVAL);
+        // SAFETY: zero-length call writes null to `out` without reading `ptr`.
+        let rc_zero = unsafe { memory_image_new_in(&space, ptr::null(), 0, &raw mut out) };
+        assert_eq!(rc_zero, 0);
+        assert!(out.is_null());
+    }
+
+    #[test]
+    fn memory_image_map_at_rejects_null_and_wrapping_destination() {
+        let space = StubAddressSpace;
+        let image = image_id_to_ptr(CowImageId::new(1).expect("nonzero CowImageId"));
+        assert_eq!(
+            memory_image_map_at_in(&space, image, ptr::null_mut(), PhysFrame::SIZE),
+            EINVAL
+        );
+        let near_top = ptr::without_provenance_mut::<u8>(usize::MAX - 8);
+        assert_eq!(memory_image_map_at_in(&space, image, near_top, 16), EINVAL);
+        assert_eq!(
+            memory_image_map_at_in(
+                &space,
+                ptr::null_mut(),
+                ptr::without_provenance_mut(PhysFrame::SIZE),
+                PhysFrame::SIZE
+            ),
+            EINVAL
+        );
+        assert_eq!(
+            memory_image_map_at_in(&space, ptr::null_mut(), ptr::null_mut(), 0),
+            0
+        );
+    }
 }

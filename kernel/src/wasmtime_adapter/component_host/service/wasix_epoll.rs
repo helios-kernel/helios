@@ -281,17 +281,16 @@ pub(super) async fn wasix_write_epoll_events(
 ) -> Result<(), GuestAccessError> {
     let event_size = WASIX_EPOLL_EVENT_SIZE as usize;
     memory
-        .write(events, ready.len() * event_size, |records| {
-            for (event, record) in ready.iter().zip(records.chunks_exact_mut(event_size)) {
-                wasix_encode_epoll_event(event, record);
+        .with_write_slot(events, ready.len() * event_size, |mut slot| {
+            let mut record = [0_u8; WASIX_EPOLL_EVENT_SIZE as usize];
+            for (index, event) in ready.iter().enumerate() {
+                record.fill(0);
+                wasix_encode_epoll_event(event, &mut record);
+                slot.write_at(index * event_size, &record);
             }
         })
         .await?;
-    memory
-        .write(ret_nevents, 4, |count| {
-            count.copy_from_slice(&returned.to_le_bytes());
-        })
-        .await
+    memory.write_u32(ret_nevents, returned).await
 }
 
 pub(super) fn poll_epoll_wait_targets(
