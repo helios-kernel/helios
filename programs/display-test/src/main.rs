@@ -16,6 +16,8 @@
 //! the right, green rises downward, blue is constant — so the check is
 //! "is this the picture" rather than "is this not black".
 
+#![forbid(unsafe_code)]
+
 use std::env;
 use std::time::{Duration, Instant};
 

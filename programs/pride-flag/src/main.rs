@@ -6,6 +6,8 @@
 //! screendump of the desktop shows the result. It prints a line at each
 //! step, so a run that stops can be placed.
 
+#![forbid(unsafe_code)]
+
 use std::time::{Duration, Instant};
 
 use helios_api::webgpu::{

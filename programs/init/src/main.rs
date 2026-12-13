@@ -11,6 +11,8 @@
 //! host by `helios-cli`. Enabling `--features dynamic-components` opts into
 //! bounded runtime dynamic subtree mounting.
 
+#![forbid(unsafe_code)]
+
 #[cfg(feature = "dynamic-components")]
 mod component_control;
 
