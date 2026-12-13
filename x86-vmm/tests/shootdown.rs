@@ -360,6 +360,9 @@ fn leave_and_rejoin_update_active_and_online_masks_and_flush_tlb() {
 #[test]
 fn multithreaded_dekker_stress_never_loses_ack_or_leaves_stale_tlb() {
     const PROCESSORS: usize = 4;
+    #[cfg(miri)]
+    const BROADCASTS: u64 = 64;
+    #[cfg(not(miri))]
     const BROADCASTS: u64 = 10_000;
 
     struct StressHardware {

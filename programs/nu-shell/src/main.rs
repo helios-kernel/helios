@@ -6,6 +6,8 @@
 //! - `nu` (no arguments): interactive REPL reading incrementally from `wasi:cli/stdin`
 //!   so terminals such as `programs/compositor` receive immediate responses per line.
 
+#![forbid(unsafe_code)]
+
 mod control;
 mod env;
 

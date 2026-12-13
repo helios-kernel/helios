@@ -6,6 +6,8 @@
 //! dispatch, zero `block_on`, and `ioevent`-backed virtqueue notification fast
 //! paths.
 
+#![forbid(unsafe_code)]
+
 pub mod boot;
 pub mod error;
 pub mod file;

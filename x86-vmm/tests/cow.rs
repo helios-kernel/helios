@@ -1,6 +1,13 @@
 //! Copy-on-write memory image lifecycle, page-table encoding, fault resolution,
 //! shootdown ordering, and byte-exact reclamation tests for
 //! [`X86UserAddressSpace`].
+//!
+//! Uses `helios_kernel::UserMemoryPool` (`frame_alloc::SummaryBuddyAllocator`),
+//! which relies on `with_exposed_provenance_mut` and a process-lifetime static
+//! backing buffer; the same `X86UserAddressSpace` CoW paths are verified under
+//! Miri with strict provenance in `tests/miri_vmm.rs`.
+
+#![cfg(not(miri))]
 
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::ptr::NonNull;

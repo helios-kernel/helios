@@ -8,7 +8,7 @@ use futures_lite::future::yield_now;
 use helios_hal::dma::{DeviceAddress, DmaAddressing, DmaBuffer, DmaError, DmaMemory, DmaSpaceMark};
 use helios_hal::io::{IoError, IoResult};
 use helios_hal::iommu::{DmaAccess, DmaTranslation, PhysicalRange};
-use helios_hal::mmio;
+use helios_hal::mmio::MmioWindow;
 use helios_hal::pmm::PhysFrame;
 use helios_hal::tagging::{AllocationTags, NoAllocationTags, Tag, TagSet, TaggedView};
 
@@ -119,21 +119,21 @@ impl<A: AllocationTags> OffsetDmaPool<A> {
 
     fn translate(self, ptr: *const u8) -> IoResult<u64> {
         self.view
-            .physical(A::strip(ptr as usize))
+            .physical(A::strip(ptr.addr()))
             .ok_or(IoError::OutOfBounds)
     }
 }
 
-/// The range of `len` bytes at `addr`.
-fn range_at(addr: usize, len: usize) -> NonNull<[u8]> {
-    let start = NonNull::new(addr as *mut u8).expect("a mapped range does not start at null");
+/// The range of `len` bytes at `addr`, derived with `base`'s provenance.
+fn range_at(base: NonNull<u8>, addr: usize, len: usize) -> NonNull<[u8]> {
+    let start =
+        NonNull::new(base.as_ptr().with_addr(addr)).expect("a mapped range does not start at null");
     NonNull::slice_from_raw_parts(start, len)
 }
 
 #[derive(Clone)]
 pub struct MmioBus<P = IdentityDmaPool> {
-    base: NonNull<u8>,
-    size: usize,
+    window: MmioWindow,
     dma: P,
 }
 
@@ -148,48 +148,11 @@ impl<P> MmioBus<P> {
             return Err(IoError::Unsupported);
         }
 
-        Ok(Self { base, size, dma })
-    }
-
-    fn checked_ptr(&self, offset: usize) -> *mut u32 {
-        let end = offset
-            .checked_add(core::mem::size_of::<u32>())
-            .unwrap_or_else(|| panic!("MMIO offset overflow"));
-        assert!(end <= self.size, "MMIO access out of range");
-        assert!(
-            offset.is_multiple_of(core::mem::align_of::<u32>()),
-            "MMIO access misaligned"
-        );
-
-        // SAFETY: `MmioBus::new` guarantees `self.base..self.base + self.size`
-        // is a valid mapped MMIO aperture, and the check above ensures
-        // `offset + 4 <= self.size`.
-        unsafe { self.base.as_ptr().add(offset).cast::<u32>() }
-    }
-
-    fn checked_byte_ptr(&self, offset: usize) -> *mut u8 {
-        assert!(offset < self.size, "MMIO byte access out of range");
-
-        // SAFETY: `MmioBus::new` guarantees `self.base..self.base + self.size`
-        // is a valid mapped MMIO aperture, and the check above ensures
-        // `offset < self.size`.
-        unsafe { self.base.as_ptr().add(offset) }
-    }
-
-    fn checked_half_ptr(&self, offset: usize) -> *mut u16 {
-        let end = offset
-            .checked_add(core::mem::size_of::<u16>())
-            .unwrap_or_else(|| panic!("MMIO offset overflow"));
-        assert!(end <= self.size, "MMIO half-word access out of range");
-        assert!(
-            offset.is_multiple_of(core::mem::align_of::<u16>()),
-            "MMIO half-word access misaligned"
-        );
-
-        // SAFETY: `MmioBus::new` guarantees `self.base..self.base + self.size`
-        // is a valid mapped MMIO aperture, and the check above ensures
-        // `offset + 2 <= self.size`.
-        unsafe { self.base.as_ptr().add(offset).cast::<u16>() }
+        // SAFETY: caller guarantees `base..base + size` is a valid, permanently
+        // mapped MMIO aperture obeying the device's register layout and
+        // concurrency protocol.
+        let window = unsafe { MmioWindow::new(base, size) };
+        Ok(Self { window, dma })
     }
 }
 
@@ -211,6 +174,8 @@ impl IdentityDmaPool {
         let ptr = NonNull::new(ptr).ok_or(DmaError::Exhausted {
             bytes: layout.size(),
         })?;
+        #[cfg(test)]
+        crate::testing::register_dma_allocation(ptr.as_ptr(), layout.size());
         Ok(IdentityDmaBuffer { ptr, layout })
     }
 }
@@ -269,7 +234,9 @@ impl DmaMemory for IdentityDmaPool {
     }
 
     fn device_range(&self, bytes: &[u8]) -> Result<DeviceAddress, DmaError> {
-        Ok(DeviceAddress::new(bytes.as_ptr() as usize as u64))
+        #[cfg(test)]
+        crate::testing::register_transient_dma(bytes.as_ptr().cast_mut(), bytes.len(), false);
+        Ok(DeviceAddress::new(bytes.as_ptr().addr() as u64))
     }
 
     fn map_foreign(
@@ -281,7 +248,9 @@ impl DmaMemory for IdentityDmaPool {
     }
 
     fn physical_address(&self, bytes: &[u8]) -> Result<u64, DmaError> {
-        Ok(bytes.as_ptr() as usize as u64)
+        #[cfg(test)]
+        crate::testing::register_transient_dma(bytes.as_ptr().cast_mut(), bytes.len(), false);
+        Ok(bytes.as_ptr().addr() as u64)
     }
 
     fn addressing(&self) -> DmaAddressing {
@@ -332,7 +301,7 @@ impl<A: AllocationTags> OffsetDmaPool<A> {
         let allocation = NonNull::new(allocation).ok_or(DmaError::Exhausted {
             bytes: allocation_layout.size(),
         })?;
-        let direct_object = allocation.as_ptr() as usize + redzone;
+        let direct_object = allocation.as_ptr().addr() + redzone;
         let Some(physical_address) = self.view.physical(direct_object) else {
             // SAFETY: allocated above with this layout and not yet shared.
             unsafe { dealloc(allocation.as_ptr(), allocation_layout) };
@@ -351,24 +320,27 @@ impl<A: AllocationTags> OffsetDmaPool<A> {
             // allocation, is `unit`-aligned and `unit` bytes long, and `view`
             // maps it tag-capable (`OffsetDmaPool::tagged`'s contract).
             unsafe {
-                A::store(range_at(view_object - redzone, redzone), Tag::FREE);
+                A::store(
+                    range_at(allocation, view_object - redzone, redzone),
+                    Tag::FREE,
+                );
             }
             // SAFETY: the trailing redzone lies inside this call's exclusive
             // allocation, is `unit`-aligned and `unit` bytes long, and `view`
             // maps it tag-capable (`OffsetDmaPool::tagged`'s contract).
             unsafe {
-                A::store(range_at(view_object + len, redzone), Tag::FREE);
+                A::store(range_at(allocation, view_object + len, redzone), Tag::FREE);
             }
             // SAFETY: the object range lies inside this call's exclusive
             // allocation, is `unit`-aligned and a multiple of `unit`, and `view`
             // maps it tag-capable (`OffsetDmaPool::tagged`'s contract).
-            unsafe { A::assign(range_at(view_object, len), TagSet::EMPTY) }
+            unsafe { A::assign(range_at(allocation, view_object, len), TagSet::EMPTY) }
         };
-        let ptr = NonNull::new(A::apply(view_object, tag) as *mut u8)
+        let ptr = NonNull::new(allocation.as_ptr().with_addr(A::apply(view_object, tag)))
             .expect("a tagged ring address is not null");
         Ok(OffsetDmaBuffer {
             ptr,
-            object: range_at(view_object, len),
+            object: range_at(allocation, view_object, len),
             allocation,
             allocation_layout,
             redzone,
@@ -700,6 +672,8 @@ impl<B: AsMut<[u8]>> AsMut<[u8]> for PlatformDmaBuffer<B> {
 
 impl Drop for IdentityDmaBuffer {
     fn drop(&mut self) {
+        #[cfg(test)]
+        crate::testing::unregister_dma_allocation(self.ptr.as_ptr().addr());
         // SAFETY: `self.ptr` was allocated in `IdentityDmaPool::carve` with
         // `self.layout` and is freed once on drop.
         unsafe {
@@ -728,37 +702,23 @@ impl<P: DmaMemory> DeviceBus for MmioBus<P> {
     type DmaPool = P;
 
     fn read_u8(&self, offset: usize) -> u8 {
-        // SAFETY: `checked_byte_ptr` bounds-checks `offset` within the
-        // permanently mapped MMIO aperture (`MmioBus::new`'s contract).
-        unsafe { mmio::read_u8(self.checked_byte_ptr(offset)) }
+        self.window.read_u8(offset)
     }
 
     fn read_u16(&self, offset: usize) -> u16 {
-        // SAFETY: `checked_half_ptr` bounds- and alignment-checks `offset`
-        // within the permanently mapped MMIO aperture (`MmioBus::new`'s contract).
-        unsafe { mmio::read_u16(self.checked_half_ptr(offset)) }
+        self.window.read_u16(offset)
     }
 
     fn read_u32(&self, offset: usize) -> u32 {
-        // SAFETY: `checked_ptr` bounds- and alignment-checks `offset`
-        // within the permanently mapped MMIO aperture (`MmioBus::new`'s contract).
-        unsafe { mmio::read_u32(self.checked_ptr(offset)) }
+        self.window.read_u32(offset)
     }
 
     fn write_u8(&self, offset: usize, value: u8) {
-        // SAFETY: `checked_byte_ptr` bounds-checks `offset` within the
-        // permanently mapped MMIO aperture (`MmioBus::new`'s contract).
-        unsafe {
-            mmio::write_u8(self.checked_byte_ptr(offset), value);
-        }
+        self.window.write_u8(offset, value);
     }
 
     fn write_u32(&self, offset: usize, value: u32) {
-        // SAFETY: `checked_ptr` bounds- and alignment-checks `offset`
-        // within the permanently mapped MMIO aperture (`MmioBus::new`'s contract).
-        unsafe {
-            mmio::write_u32(self.checked_ptr(offset), value);
-        }
+        self.window.write_u32(offset, value);
     }
 
     fn dma(&self) -> &Self::DmaPool {
@@ -778,13 +738,6 @@ unsafe impl<A: AllocationTags> Send for OffsetDmaBuffer<A> {}
 // SAFETY: `OffsetDmaBuffer` exposes only shared reads through `&self` and `A`
 // is `Sync`; mutation requires `&mut self`.
 unsafe impl<A: AllocationTags> Sync for OffsetDmaBuffer<A> {}
-
-// SAFETY: `MmioBus<P>` holds a permanently mapped MMIO aperture pointer and
-// `P: Send`; `MmioBus::new` permits cross-thread use.
-unsafe impl<P: Send> Send for MmioBus<P> {}
-// SAFETY: `MmioBus<P>` performs MMIO register accesses via `checked_*_ptr`
-// under `MmioBus::new`'s aliasing contract, and `P: Sync`.
-unsafe impl<P: Sync> Sync for MmioBus<P> {}
 
 #[cfg(test)]
 mod tests {
@@ -884,8 +837,9 @@ mod tests {
 
         // The direct-map address of the object, and the redzone on each
         // side of it, is the zeroed heap allocation itself.
-        // SAFETY: the pool allocated `UNIT + LINE + UNIT` bytes there.
-        let allocation = unsafe { core::slice::from_raw_parts((direct - UNIT) as *const u8, 192) };
+        assert_eq!(buffer.allocation.as_ptr().addr(), direct - UNIT);
+        // SAFETY: the pool allocated `UNIT + LINE + UNIT` bytes at `buffer.allocation`.
+        let allocation = unsafe { core::slice::from_raw_parts(buffer.allocation.as_ptr(), 192) };
         assert!(allocation.iter().all(|byte| *byte == 0));
     }
 
@@ -896,7 +850,7 @@ mod tests {
             .allocate(ring_layout(), DmaAccess::READ | DmaAccess::WRITE)
             .expect("allocation");
         let physical = buffer.device_address().get();
-        let direct = (physical as usize + DIRECT_OFFSET) as *const u8;
+        let direct = core::ptr::without_provenance::<u8>(physical as usize + DIRECT_OFFSET);
 
         assert_eq!(pool.translate(buffer.as_ptr()), Ok(physical));
         assert_eq!(
@@ -904,7 +858,10 @@ mod tests {
             Ok(physical + 0x10)
         );
         assert_eq!(pool.translate(direct), Ok(physical));
-        assert_eq!(pool.translate(0x10 as *const u8), Err(IoError::OutOfBounds));
+        assert_eq!(
+            pool.translate(core::ptr::without_provenance::<u8>(0x10)),
+            Err(IoError::OutOfBounds)
+        );
     }
 
     #[test]

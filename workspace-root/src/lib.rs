@@ -13,6 +13,8 @@
 //! whose `Cargo.toml` declares a `[workspace]` table. Every failure is typed
 //! and names the directory it was looking at.
 
+#![forbid(unsafe_code)]
+
 pub mod prebuilt_manifest;
 pub mod root_key;
 

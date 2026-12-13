@@ -12,6 +12,8 @@
 //!   to sign the binding with `MachineIdentity` and verify `ClientAuth`, drops
 //!   `control`, and splices plaintext directly between TLS and `data`.
 
+#![forbid(unsafe_code)]
+
 use std::future::Future;
 use std::io;
 use std::pin::Pin;

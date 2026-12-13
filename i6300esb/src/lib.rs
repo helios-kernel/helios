@@ -1,9 +1,21 @@
 #![no_std]
+#![deny(
+    unsafe_op_in_unsafe_fn,
+    clippy::undocumented_unsafe_blocks,
+    clippy::multiple_unsafe_ops_per_block,
+    clippy::missing_safety_doc,
+    clippy::borrow_as_ptr,
+    clippy::ptr_as_ptr,
+    clippy::cast_ptr_alignment,
+    clippy::transmute_ptr_to_ptr
+)]
 
 use core::num::NonZeroU16;
 use core::ops::RangeInclusive;
+use core::ptr::NonNull;
 use core::time::Duration;
 
+use helios_hal::mmio::MmioWindow;
 use helios_hal::watchdog::{ProgressCounter, Watchdog};
 use pci_types::{CommandRegister, ConfigRegionAccess, EndpointHeader, PciAddress, PciHeader};
 
@@ -17,6 +29,7 @@ const ESB_LOCK_REG: u16 = 0x68;
 const ESB_TIMER1_REG: usize = 0x00;
 const ESB_TIMER2_REG: usize = 0x04;
 const ESB_RELOAD_REG: usize = 0x0c;
+const ESB_MMIO_BYTES: usize = 0x10;
 const ESB_DISABLE_TIMER1_INTERRUPT: u16 = 0x0003;
 const ESB_WDT_ENABLE: u8 = 0x01 << 1;
 const ESB_WDT_TIMEOUT: u16 = 0x01 << 9;
@@ -50,7 +63,7 @@ where
 {
     access: Access,
     address: PciAddress,
-    base_address: usize,
+    mmio: MmioWindow,
 }
 
 pub fn discover_watchdog<Access, Translate>(
@@ -80,10 +93,17 @@ where
         "i6300esb BAR0 was not assigned a memory base address"
     );
     let base_address = translate_bar_address(bus_address);
+    let base_ptr = NonNull::new(base_address as *mut u8)
+        .expect("i6300esb BAR0 translated to a null MMIO address");
+    // SAFETY: `translate_bar_address` maps the 16-byte i6300esb BAR0 MMIO
+    // register block for the lifetime of the kernel; `initialize` enables
+    // `MEMORY_ENABLE` before any MMIO write and callers serialize register
+    // sequences inside `critical_section`.
+    let mmio = unsafe { MmioWindow::new(base_ptr, ESB_MMIO_BYTES) };
     let device = I6300EsbDevice {
         access,
         address,
-        base_address,
+        mmio,
     };
     device.initialize(timeout);
 
@@ -269,20 +289,11 @@ where
     }
 
     fn write_timer(&self, offset: usize, value: u32) {
-        let address = (self.base_address + offset) as *mut u32;
-        // SAFETY: `self.base_address` is the translated MMIO mapping of BAR0,
-        // `initialize` enabled `MEMORY_ENABLE` before any MMIO write, `offset` is
-        // `ESB_TIMER1_REG` (`0x00`) or `ESB_TIMER2_REG` (`0x04`) (4-byte aligned
-        // within the 16-byte register block), and callers run inside `critical_section`.
-        unsafe { address.write_volatile(value) }
+        self.mmio.write_u32(offset, value);
     }
+
     fn write_reload(&self, value: u16) {
-        let address = (self.base_address + ESB_RELOAD_REG) as *mut u16;
-        // SAFETY: `self.base_address` is the translated MMIO mapping of BAR0,
-        // `initialize` enabled `MEMORY_ENABLE` before any MMIO write, `ESB_RELOAD_REG`
-        // (`0x0c`) is 2-byte aligned within the 16-byte register block, and callers
-        // run inside `critical_section`.
-        unsafe { address.write_volatile(value) }
+        self.mmio.write_u16(ESB_RELOAD_REG, value);
     }
 
     fn flush_posted_writes(&self) {
@@ -298,4 +309,118 @@ fn configured_timeout_seconds() -> NonZeroU16 {
         None => DEFAULT_WATCHDOG_TIMEOUT_SECONDS,
     };
     NonZeroU16::new(seconds).expect("HELIOS_WATCHDOG_TIMEOUT_SECS must be non-zero")
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use core::num::NonZeroU16;
+    use core::ptr::NonNull;
+    use core::time::Duration;
+    use std::sync::{Arc, Mutex};
+
+    use helios_hal::mmio::MmioWindow;
+    use pci_types::{CommandRegister, ConfigRegionAccess, PciAddress};
+
+    use super::{
+        ESB_CONFIG_REG, ESB_DISABLE_TIMER1_INTERRUPT, ESB_LOCK_REG, ESB_MMIO_BYTES, ESB_RELOAD_REG,
+        ESB_TIMER1_REG, ESB_TIMER2_REG, ESB_UNLOCK2, ESB_WDT_ENABLE, ESB_WDT_RELOAD,
+        I6300EsbDevice, PciConfigIo,
+    };
+
+    #[derive(Clone)]
+    struct FakePciConfig {
+        bytes: Arc<Mutex<[u8; 256]>>,
+    }
+
+    impl FakePciConfig {
+        fn new() -> Self {
+            Self {
+                bytes: Arc::new(Mutex::new([0; 256])),
+            }
+        }
+    }
+
+    impl ConfigRegionAccess for FakePciConfig {
+        unsafe fn read(&self, _address: PciAddress, offset: u16) -> u32 {
+            let start = usize::from(offset);
+            let bytes = self.bytes.lock().expect("lock poisoned");
+            u32::from_le_bytes(bytes[start..start + 4].try_into().expect("4-byte slice"))
+        }
+
+        unsafe fn write(&self, _address: PciAddress, offset: u16, value: u32) {
+            let start = usize::from(offset);
+            let mut bytes = self.bytes.lock().expect("lock poisoned");
+            bytes[start..start + 4].copy_from_slice(&value.to_le_bytes());
+        }
+    }
+
+    impl PciConfigIo for FakePciConfig {
+        fn read_u8(&self, _address: PciAddress, offset: u16) -> u8 {
+            self.bytes.lock().expect("lock poisoned")[usize::from(offset)]
+        }
+
+        fn read_u16(&self, _address: PciAddress, offset: u16) -> u16 {
+            let start = usize::from(offset);
+            let bytes = self.bytes.lock().expect("lock poisoned");
+            u16::from_le_bytes(bytes[start..start + 2].try_into().expect("2-byte slice"))
+        }
+
+        fn write_u8(&self, _address: PciAddress, offset: u16, value: u8) {
+            self.bytes.lock().expect("lock poisoned")[usize::from(offset)] = value;
+        }
+
+        fn write_u16(&self, _address: PciAddress, offset: u16, value: u16) {
+            let start = usize::from(offset);
+            let mut bytes = self.bytes.lock().expect("lock poisoned");
+            bytes[start..start + 2].copy_from_slice(&value.to_le_bytes());
+        }
+    }
+
+    #[repr(align(4))]
+    struct EsbRegisters([u8; ESB_MMIO_BYTES]);
+
+    #[test]
+    fn i6300esb_programs_timers_arms_pets_and_disarms_via_mmio_window() {
+        let access = FakePciConfig::new();
+        let address = PciAddress::new(0, 0, 1, 0);
+        let mut regs = EsbRegisters([0; ESB_MMIO_BYTES]);
+        let base = NonNull::new(regs.0.as_mut_ptr()).expect("register array pointer is non-null");
+        // SAFETY: `regs.0` is an owned 16-byte 4-byte-aligned buffer alive for
+        // the duration of this test and accessed solely through `mmio`.
+        let mmio = unsafe { MmioWindow::new(base, ESB_MMIO_BYTES) };
+        let device = I6300EsbDevice {
+            access: access.clone(),
+            address,
+            mmio,
+        };
+
+        device.initialize(NonZeroU16::new(30).expect("non-zero"));
+        assert_ne!(
+            access.read_u16(address, 0x04) & CommandRegister::MEMORY_ENABLE.bits(),
+            0
+        );
+        assert_eq!(
+            access.read_u16(address, ESB_CONFIG_REG),
+            ESB_DISABLE_TIMER1_INTERRUPT
+        );
+        assert_eq!(mmio.read_u32(ESB_TIMER1_REG), 30 << 9);
+        assert_eq!(mmio.read_u32(ESB_TIMER2_REG), 30 << 9);
+        assert_eq!(mmio.read_u16(ESB_RELOAD_REG), ESB_WDT_RELOAD);
+
+        device.arm(Duration::from_secs(12));
+        assert_eq!(access.read_u8(address, ESB_LOCK_REG), ESB_WDT_ENABLE);
+        assert_eq!(mmio.read_u32(ESB_TIMER1_REG), 12 << 9);
+        assert_eq!(mmio.read_u32(ESB_TIMER2_REG), 12 << 9);
+
+        device.unlock_registers();
+        assert_eq!(mmio.read_u16(ESB_RELOAD_REG), ESB_UNLOCK2);
+
+        device.pet();
+        assert_eq!(mmio.read_u16(ESB_RELOAD_REG), ESB_WDT_RELOAD);
+
+        device.disarm();
+        assert_eq!(access.read_u8(address, ESB_LOCK_REG), 0);
+    }
 }

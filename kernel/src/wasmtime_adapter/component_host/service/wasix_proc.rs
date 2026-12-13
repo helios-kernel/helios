@@ -4194,10 +4194,7 @@ mod tests {
     /// The accessor over `bytes`, on a machine that cannot swap, so every
     /// page is present.
     fn memory_over(bytes: &mut [u8]) -> Preview1AsyncMemory {
-        Preview1AsyncMemory::new(Preview1Memory {
-            base: bytes.as_mut_ptr() as usize,
-            len: bytes.len(),
-        })
+        Preview1AsyncMemory::new(Preview1Memory::exclusive_mut(bytes))
     }
 
     fn run<F: Future>(future: F) -> F::Output {
@@ -4770,10 +4767,7 @@ mod spawn_descriptor_tests {
         fixture.run_with_caller(parent, move |mut caller| {
             Box::pin(async move {
                 let mut guest = [0_u8; 256];
-                let memory = Preview1AsyncMemory::new(Preview1Memory {
-                    base: guest.as_mut_ptr() as usize,
-                    len: guest.len(),
-                });
+                let memory = Preview1AsyncMemory::new(Preview1Memory::exclusive_mut(&mut guest));
                 let snapshot = wasix_spawn_descriptor_snapshot(&mut caller, &memory, 0, 0)
                     .await
                     .expect("no-action snapshot succeeds");
@@ -4840,10 +4834,7 @@ mod spawn_descriptor_tests {
         fixture.run_with_caller(parent, move |mut caller| {
             Box::pin(async move {
                 let mut guest = [0_u8; 256];
-                let memory = Preview1AsyncMemory::new(Preview1Memory {
-                    base: guest.as_mut_ptr() as usize,
-                    len: guest.len(),
-                });
+                let memory = Preview1AsyncMemory::new(Preview1Memory::exclusive_mut(&mut guest));
                 let no_actions = wasix_spawn_descriptor_snapshot(&mut caller, &memory, 0, 0)
                     .await
                     .expect("no-action snapshot succeeds");
@@ -4917,10 +4908,7 @@ mod spawn_descriptor_tests {
         fixture.run_with_caller(parent, move |mut caller| {
             Box::pin(async move {
                 let mut guest = [0_u8; 256];
-                let memory = Preview1AsyncMemory::new(Preview1Memory {
-                    base: guest.as_mut_ptr() as usize,
-                    len: guest.len(),
-                });
+                let memory = Preview1AsyncMemory::new(Preview1Memory::exclusive_mut(&mut guest));
                 let op_base = GuestAddress::wasm32(64);
                 memory
                     .write_bytes(

@@ -4,6 +4,7 @@
     "rust-cache": true,
     "rust-cache-workspaces": "helios\nhelios/ops-py",
     "surfaces": [
+      "x86_vmm",
       "kernel",
       "unix",
       "btrfs_src",
@@ -50,6 +51,7 @@
     "surfaces": [
       "aarch64_vmm",
       "riscv_vmm",
+      "x86_vmm",
       "kernel",
       "unix",
       "btrfs_src",
@@ -138,6 +140,7 @@
     "surfaces": [
       "aarch64_vmm",
       "riscv_vmm",
+      "x86_vmm",
       "kernel",
       "unix",
       "btrfs_src",
@@ -149,7 +152,7 @@
   "test-libraries": {
     "command": "just test-libraries-core && just test-btrfs-mkfs",
     "rust-cache": true,
-    "surfaces": ["x86", "unix", "paged_bytes", "btrfs_src", "venus", "host_tools", "programs"]
+    "surfaces": ["x86", "unix", "dma", "paged_bytes", "timer_wheel", "btrfs_src", "venus", "host_tools", "programs"]
   },
   "miri-sync": {
     "command": "just miri-sync",
@@ -185,6 +188,36 @@
     "command": "just tsan-sync",
     "rust-cache": true,
     "surfaces": ["sync"]
+  },
+  "miri-dma": {
+    "command": "just miri-dma",
+    "rust-cache": true,
+    "surfaces": ["dma"]
+  },
+  "loom-dma": {
+    "command": "just loom-dma",
+    "rust-cache": true,
+    "surfaces": ["dma"]
+  },
+  "miri-timer-wheel": {
+    "command": "just miri-timer-wheel",
+    "rust-cache": true,
+    "surfaces": ["timer_wheel"]
+  },
+  "loom-timer-wheel": {
+    "command": "just loom-timer-wheel",
+    "rust-cache": true,
+    "surfaces": ["timer_wheel"]
+  },
+  "miri-x86-vmm": {
+    "command": "just miri-x86-vmm",
+    "rust-cache": true,
+    "surfaces": ["x86_vmm"]
+  },
+  "miri-virtio": {
+    "command": "just miri-virtio",
+    "rust-cache": true,
+    "surfaces": ["virtio"]
   },
   "test-libraries-user": {
     "command": "just test-libraries-user",

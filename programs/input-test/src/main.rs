@@ -17,6 +17,8 @@
 //! are ordered by when the machine delivered them, which is what a host
 //! driving a scripted keyboard and pointer is asserting on.
 
+#![forbid(unsafe_code)]
+
 use std::env;
 use std::time::Duration;
 

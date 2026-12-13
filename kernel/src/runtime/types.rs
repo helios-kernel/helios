@@ -47,6 +47,9 @@ enum TcpReadBacking<'a> {
         ranges: &'a [(usize, usize)],
         /// `None` on a machine that cannot swap, where every page is present.
         residency: Option<GuestResidency>,
+        /// `true` when backed by a Wasm `SharedMemory` where another guest
+        /// thread may concurrently read or write the same bytes.
+        shared: bool,
     },
 }
 
@@ -73,14 +76,17 @@ impl<'a> RegisteredTcpReadBuffer<'a> {
     /// # Safety
     ///
     /// Every range lies inside that linear memory, which stays mapped and
-    /// in place for as long as the buffer lives, and nothing else touches
-    /// those bytes meanwhile: the guest that owns them is suspended in the
-    /// host call that holds the buffer. `residency` is the machine's swap,
-    /// or `None` only where no guest page is ever absent.
+    /// in place for as long as the buffer lives. When `shared` is `false`,
+    /// nothing else touches those bytes meanwhile (the owning guest is
+    /// suspended in the host call that holds the buffer). When `shared` is
+    /// `true`, writes use atomic byte stores to avoid data races with
+    /// concurrent Wasm threads. `residency` is the machine's swap, or `None`
+    /// only where no guest page is ever absent.
     pub(crate) unsafe fn new(
         memory_base: usize,
         ranges: &'a [(usize, usize)],
         residency: Option<GuestResidency>,
+        shared: bool,
     ) -> Self {
         let capacity = ranges.iter().fold(0usize, |total, (_, len)| {
             total
@@ -92,6 +98,7 @@ impl<'a> RegisteredTcpReadBuffer<'a> {
                 memory_base,
                 ranges,
                 residency,
+                shared,
             },
             capacity,
             written: 0,
@@ -137,12 +144,17 @@ impl<'a> RegisteredTcpReadBuffer<'a> {
                 memory_base,
                 ranges,
                 residency,
+                ..
             } => {
                 let residency = residency.as_ref()?;
                 let mut skip = self.written;
                 for &(start, len) in *ranges {
                     if skip < len {
-                        return Some((residency, VirtAddr::new(*memory_base + start + skip)));
+                        let addr = memory_base
+                            .checked_add(start)
+                            .and_then(|v| v.checked_add(skip))
+                            .expect("registered TCP receive buffer address overflowed");
+                        return Some((residency, VirtAddr::new(addr)));
                     }
                     skip -= len;
                 }
@@ -178,6 +190,7 @@ impl helios_netstack::TcpReceiveBuffer for RegisteredTcpReadBuffer<'_> {
                 memory_base,
                 ranges,
                 residency,
+                shared,
             } => {
                 let mut taken = 0usize;
                 let mut skip = self.written;
@@ -192,7 +205,10 @@ impl helios_netstack::TcpReceiveBuffer for RegisteredTcpReadBuffer<'_> {
                     let mut offset = skip;
                     skip = 0;
                     while offset < len && taken < bytes.len() {
-                        let at = *memory_base + start + offset;
+                        let at = memory_base
+                            .checked_add(start)
+                            .and_then(|v| v.checked_add(offset))
+                            .expect("registered TCP receive buffer address overflowed");
                         let page_end = (at / PhysFrame::SIZE + 1) * PhysFrame::SIZE;
                         let span = (page_end - at).min(len - offset).min(bytes.len() - taken);
                         let is_present = residency.as_ref().is_none_or(|residency| {
@@ -203,17 +219,30 @@ impl helios_netstack::TcpReceiveBuffer for RegisteredTcpReadBuffer<'_> {
                         if !is_present {
                             break 'ranges;
                         }
-                        // SAFETY: `taken < bytes.len()` is checked by the loop guard,
-                        // so `bytes.as_ptr().add(taken)` stays within `bytes`.
-                        let src = unsafe { bytes.as_ptr().add(taken) };
-                        // SAFETY: the span lies inside the linear memory the
-                        // constructor's contract names, on a page this step has
-                        // just seen present, `src` has at least `span` readable
-                        // bytes (`span <= bytes.len() - taken`), and the copy
-                        // completes before anything can await (see the type's
-                        // concurrency notes).
-                        unsafe {
-                            ptr::copy_nonoverlapping(src, at as *mut u8, span);
+                        if *shared {
+                            let dst = at as *mut u8;
+                            for (index, &byte) in bytes[taken..taken + span].iter().enumerate() {
+                                let slot = dst.wrapping_add(index);
+                                // SAFETY: the span lies inside the validated shared linear
+                                // memory on a page just seen present; `AtomicU8` stores
+                                // avoid data races with concurrent Wasm threads.
+                                let atomic =
+                                    unsafe { core::sync::atomic::AtomicU8::from_ptr(slot) };
+                                atomic.store(byte, core::sync::atomic::Ordering::Relaxed);
+                            }
+                        } else {
+                            // SAFETY: `taken < bytes.len()` is checked by the loop guard,
+                            // so `bytes.as_ptr().add(taken)` stays within `bytes`.
+                            let src = unsafe { bytes.as_ptr().add(taken) };
+                            // SAFETY: the span lies inside the linear memory the
+                            // constructor's contract names, on a page this step has
+                            // just seen present, `src` has at least `span` readable
+                            // bytes (`span <= bytes.len() - taken`), and the copy
+                            // completes before anything can await (see the type's
+                            // concurrency notes).
+                            unsafe {
+                                ptr::copy_nonoverlapping(src, at as *mut u8, span);
+                            }
                         }
                         offset += span;
                         taken += span;

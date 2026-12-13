@@ -2522,8 +2522,13 @@ async fn p1_read_channel_into_iovs(
                 continue;
             }
             let outcome = memory
-                .write(GuestAddress::wasm32(ptr), len as usize, |dst| {
-                    reader.try_read_into(dst)
+                .write_into_slice_or_staged(GuestAddress::wasm32(ptr), len as usize, |dst| {
+                    let outcome = reader.try_read_into(dst);
+                    let written = match outcome {
+                        crate::TryReadInto::Ready(n) => n,
+                        crate::TryReadInto::Pending | crate::TryReadInto::Eof => 0,
+                    };
+                    (written, outcome)
                 })
                 .await?;
             match outcome {
@@ -3157,8 +3162,13 @@ async fn p1_read_file_into_iovs<StorageImpl: crate::Storage>(
             continue;
         }
         let outcome = memory
-            .write(GuestAddress::wasm32(ptr), len as usize, |dst| {
-                wasi_fs::try_read_resolved_into_sync(&resolved, cursor, dst)
+            .write_into_slice_or_staged(GuestAddress::wasm32(ptr), len as usize, |dst| {
+                let outcome = wasi_fs::try_read_resolved_into_sync(&resolved, cursor, dst);
+                let written = match outcome {
+                    Some(Ok(n)) => n,
+                    Some(Err(_)) | None => 0,
+                };
+                (written, outcome)
             })
             .await?;
         match outcome {
@@ -4449,16 +4459,17 @@ where
     // between its fields as the guest had it.
     let event_size = P1_EVENT_SIZE as usize;
     memory
-        .write(
+        .with_write_slot(
             GuestAddress::wasm32(events),
             ready.len() * event_size,
-            |records| {
-                for (event, record) in ready.iter().zip(records.chunks_exact_mut(event_size)) {
-                    record[0..8].copy_from_slice(&event.userdata.to_le_bytes());
-                    record[8..10].copy_from_slice(&event.error.to_le_bytes());
-                    record[10] = event.event_type;
-                    record[16..24].copy_from_slice(&event.nbytes.to_le_bytes());
-                    record[24..26].copy_from_slice(&event.fd_flags.to_le_bytes());
+            |mut slot| {
+                for (index, event) in ready.iter().enumerate() {
+                    let base = index * event_size;
+                    slot.write_at(base, &event.userdata.to_le_bytes());
+                    slot.write_at(base + 8, &event.error.to_le_bytes());
+                    slot.write_at(base + 10, &[event.event_type]);
+                    slot.write_at(base + 16, &event.nbytes.to_le_bytes());
+                    slot.write_at(base + 24, &event.fd_flags.to_le_bytes());
                 }
             },
         )
@@ -6012,18 +6023,15 @@ where
     // The `filestat` record: `dev`, `ino`, the file type (its padding is
     // the guest's own), then `nlink`, `size` and the three times.
     memory
-        .write(stat, P1_FILESTAT_SIZE, |record| {
-            let mut field = |offset: usize, bytes: &[u8]| {
-                record[offset..offset + bytes.len()].copy_from_slice(bytes);
-            };
-            field(0, &identity.domain().raw().to_le_bytes());
-            field(8, &identity.local().to_le_bytes());
-            field(16, &[p1_filetype_from_descriptor_type(value.type_)]);
-            field(24, &value.link_count.to_le_bytes());
-            field(32, &value.size.to_le_bytes());
-            field(40, &atim.to_le_bytes());
-            field(48, &mtim.to_le_bytes());
-            field(56, &ctim.to_le_bytes());
+        .with_write_slot(stat, P1_FILESTAT_SIZE, |mut slot| {
+            slot.write_at(0, &identity.domain().raw().to_le_bytes());
+            slot.write_at(8, &identity.local().to_le_bytes());
+            slot.write_at(16, &[p1_filetype_from_descriptor_type(value.type_)]);
+            slot.write_at(24, &value.link_count.to_le_bytes());
+            slot.write_at(32, &value.size.to_le_bytes());
+            slot.write_at(40, &atim.to_le_bytes());
+            slot.write_at(48, &mtim.to_le_bytes());
+            slot.write_at(56, &ctim.to_le_bytes());
         })
         .await?;
     Ok(p1::errno::SUCCESS)
@@ -6374,10 +6382,7 @@ mod tests {
             .iter()
             .flat_map(|(_, text)| text.as_bytes().iter().copied())
             .collect();
-        let memory = Preview1AsyncMemory::new(Preview1Memory {
-            base: guest.as_mut_ptr() as usize,
-            len: guest.len(),
-        });
+        let memory = Preview1AsyncMemory::new(Preview1Memory::exclusive_mut(&mut guest));
         let mut start = 0_u32;
         for (fd, text) in writes {
             let len = text.len() as u32;
@@ -7245,10 +7250,7 @@ mod tests {
     }
 
     fn memory_of(bytes: &[u8]) -> Preview1Memory {
-        Preview1Memory {
-            base: bytes.as_ptr() as usize,
-            len: bytes.len(),
-        }
+        Preview1Memory::from_test_slice(bytes)
     }
 
     /// The accessor over `bytes`, on a machine that cannot swap, so every
@@ -7261,10 +7263,7 @@ mod tests {
     /// [`async_memory_of`] for a test that reads back what a host call
     /// wrote.
     fn async_memory_over(bytes: &mut [u8]) -> Preview1AsyncMemory {
-        Preview1AsyncMemory::new(Preview1Memory {
-            base: bytes.as_mut_ptr() as usize,
-            len: bytes.len(),
-        })
+        Preview1AsyncMemory::new(Preview1Memory::exclusive_mut(bytes))
     }
 
     fn run<F: Future>(future: F) -> F::Output {
@@ -7284,10 +7283,7 @@ mod tests {
     #[test]
     fn random_get_refuses_a_length_beyond_guest_memory_before_drawing() {
         let mut guest = vec![0_u8; 3 * P1_RANDOM_CHUNK_BYTES];
-        let memory = Preview1Memory {
-            base: guest.as_mut_ptr() as usize,
-            len: guest.len(),
-        };
+        let memory = Preview1Memory::exclusive_mut(&mut guest);
         let mut draws = 0;
         for (ptr, len) in [(0, u32::MAX), (16, u32::MAX), (u32::MAX, 1), (u32::MAX, 0)] {
             let status = p1_fill_random(memory, GuestAddress::wasm32(ptr), len, |_| draws += 1);
@@ -7446,6 +7442,7 @@ mod tests {
             // Linear memory of 4 GiB: each buffer is inside it, and only
             // the iovec table, which is real, is ever read.
             len: 1 << 32,
+            shared: false,
         });
         assert_eq!(
             run(p1_read_iovs_with_byte_len(
@@ -8380,10 +8377,8 @@ mod open_file_offset_tests {
 
         let second_payload = "표준 출력 한국어".as_bytes();
         let mut second_guest = second_payload.to_vec();
-        let second_memory = Preview1AsyncMemory::new(Preview1Memory {
-            base: second_guest.as_mut_ptr() as usize,
-            len: second_guest.len(),
-        });
+        let second_memory =
+            Preview1AsyncMemory::new(Preview1Memory::exclusive_mut(&mut second_guest));
         let second_layout = Preview1IovLayout {
             iovs: SmallVec::from_slice(&[(0, second_payload.len() as u32)]),
             byte_len: second_payload.len() as u32,
@@ -8471,10 +8466,8 @@ mod open_file_offset_tests {
 
         let pwrite_payload = "pwrite-한국어".as_bytes();
         let mut pwrite_guest = pwrite_payload.to_vec();
-        let pwrite_memory = Preview1AsyncMemory::new(Preview1Memory {
-            base: pwrite_guest.as_mut_ptr() as usize,
-            len: pwrite_guest.len(),
-        });
+        let pwrite_memory =
+            Preview1AsyncMemory::new(Preview1Memory::exclusive_mut(&mut pwrite_guest));
         let pwrite_layout = Preview1IovLayout {
             iovs: SmallVec::from_slice(&[(0, pwrite_payload.len() as u32)]),
             byte_len: pwrite_payload.len() as u32,

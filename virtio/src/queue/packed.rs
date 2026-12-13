@@ -9,7 +9,7 @@
 //! ring position when it goes through an indirect table.
 
 use core::alloc::Layout;
-use core::sync::atomic::{Ordering, fence};
+use core::sync::atomic::{AtomicU16, Ordering, fence};
 
 use alloc::boxed::Box;
 
@@ -21,7 +21,7 @@ use crate::transport::VirtioTransport;
 
 use super::{
     ChainEntry, DESCRIPTOR_BYTES, READ_WRITE, RingCore, RingOps, TransportBuffer, VirtqueueError,
-    need_event,
+    cast_aligned_mut, need_event,
 };
 
 const DESC_F_NEXT: u16 = 1;
@@ -140,7 +140,7 @@ impl<T: VirtioTransport> RingOps<T> for PackedRing<T> {
                 chain.len() <= tables.entries(),
                 "indirect chain exceeds the table capacity"
             );
-            let table = tables.table_ptr(id).cast::<PackedDescriptor>();
+            let table = cast_aligned_mut::<PackedDescriptor>(tables.table_ptr(id));
             for (slot, entry) in chain.iter().enumerate() {
                 // Indirect tables carry no chaining and no identifier:
                 // the device reads `len / 16` descriptors in order.
@@ -212,7 +212,7 @@ impl<T: VirtioTransport> RingOps<T> for PackedRing<T> {
     }
 
     fn used_ring_view(&self) -> super::UsedRingView {
-        let descriptors = self.descriptors.as_ptr().cast::<PackedDescriptor>();
+        let descriptors = cast_aligned_mut::<PackedDescriptor>(self.descriptors.as_ptr());
         super::UsedRingView::packed(descriptors, self.core.size)
     }
 
@@ -365,7 +365,9 @@ impl<T: VirtioTransport> PackedRing<T> {
             let Some((id, len)) = self.try_read_used(self.next_used) else {
                 return Ok(None);
             };
-            self.core.begin_in_order_batch(u32::from(id), len)?;
+            let in_flight = self.core.in_flight.count();
+            self.core
+                .begin_in_order_batch(u32::from(id), len, in_flight)?;
         }
 
         let (id, len) = self.core.next_in_order_completion();
@@ -416,7 +418,7 @@ impl<T: VirtioTransport> PackedRing<T> {
     }
 
     fn write_driver_event(&self, off_wrap: u16, flags: u16) {
-        let base = self.driver_event.as_ptr().cast::<u16>();
+        let base = cast_aligned_mut::<u16>(self.driver_event.as_ptr());
         // SAFETY: `driver_event` is a resident 4-byte, 4-byte-aligned
         // DMA buffer owned by `self`, so offset 0 is a valid, aligned
         // `u16` field written only by the driver.
@@ -432,7 +434,7 @@ impl<T: VirtioTransport> PackedRing<T> {
     }
 
     fn read_device_event(&self) -> (u16, u16) {
-        let base = self.device_event.as_ptr().cast::<u16>();
+        let base = cast_aligned_mut::<u16>(self.device_event.as_ptr());
         // SAFETY: `device_event` is a resident 4-byte, 4-byte-aligned
         // DMA buffer owned by `self`, so offset 0 is a valid, aligned
         // `u16` field.
@@ -451,24 +453,20 @@ impl<T: VirtioTransport> PackedRing<T> {
             position < self.core.size,
             "virtqueue ring position {position} is outside the ring"
         );
+        let base = cast_aligned_mut::<PackedDescriptor>(self.descriptors.as_ptr());
         // SAFETY: `position < self.core.size` was just checked, and
         // `self.descriptors` holds `self.core.size` `PackedDescriptor`s.
-        unsafe {
-            self.descriptors
-                .as_ptr()
-                .cast::<PackedDescriptor>()
-                .add(usize::from(position))
-        }
+        unsafe { base.add(usize::from(position)) }
     }
 
     fn read_descriptor_flags(&self, position: u16) -> u16 {
         let ptr = self.descriptor_ptr(position);
         // SAFETY: `descriptor_ptr` verified `position < self.core.size`, so
         // `ptr` points to a valid `PackedDescriptor` inside `self.descriptors`.
-        let flags_ptr = unsafe { core::ptr::addr_of!((*ptr).flags) };
+        let flags_ptr = unsafe { core::ptr::addr_of_mut!((*ptr).flags) };
         // SAFETY: `flags_ptr` is 2-byte aligned and inside the resident
         // descriptor ring for the lifetime of `self`.
-        unsafe { flags_ptr.read_volatile() }
+        unsafe { AtomicU16::from_ptr(flags_ptr) }.load(Ordering::Relaxed)
     }
 
     /// Reads the `id` and `len` fields of a used descriptor after the
@@ -499,31 +497,30 @@ impl<T: VirtioTransport> PackedRing<T> {
     /// Writes everything but the ownership flags, which the caller
     /// publishes afterwards.
     fn write_descriptor_body(&self, position: u16, addr: u64, len: u32, id: u16) {
-        let base = self.descriptor_ptr(position).cast::<u8>();
-        // SAFETY: `descriptor_ptr` checked `position < self.core.size`,
-        // the descriptor is 16-byte aligned, and `addr` is at offset 0
-        // before the head flags expose this descriptor to the device.
-        unsafe { base.cast::<u64>().write_volatile(addr) };
-        // SAFETY: offset 8 stays within the 16-byte `PackedDescriptor`.
-        let len_ptr = unsafe { base.add(8) };
-        // SAFETY: `len_ptr` is 4-byte aligned (descriptor is 16-byte
-        // aligned + 8) and inside the descriptor at `position`.
-        unsafe { len_ptr.cast::<u32>().write_volatile(len) };
-        // SAFETY: offset 12 stays within the 16-byte `PackedDescriptor`.
-        let id_ptr = unsafe { base.add(12) };
-        // SAFETY: `id_ptr` is 2-byte aligned (descriptor is 16-byte
-        // aligned + 12) and inside the descriptor at `position`.
-        unsafe { id_ptr.cast::<u16>().write_volatile(id) };
+        let ptr = self.descriptor_ptr(position);
+        // SAFETY: `descriptor_ptr` checked `position < self.core.size`, so
+        // `ptr` points to a valid, 16-byte-aligned `PackedDescriptor` slot.
+        let addr_ptr = unsafe { core::ptr::addr_of_mut!((*ptr).addr) };
+        // SAFETY: `addr_ptr` is 8-byte aligned inside `ptr`, owned by the
+        // writer until the flags field publishes the descriptor.
+        unsafe { addr_ptr.write_volatile(addr) };
+        // SAFETY: as above; `len` lies inside the 16-byte `PackedDescriptor`.
+        let len_ptr = unsafe { core::ptr::addr_of_mut!((*ptr).len) };
+        // SAFETY: `len_ptr` is 4-byte aligned inside `ptr`.
+        unsafe { len_ptr.write_volatile(len) };
+        // SAFETY: as above; `id` lies inside the 16-byte `PackedDescriptor`.
+        let id_ptr = unsafe { core::ptr::addr_of_mut!((*ptr).id) };
+        // SAFETY: `id_ptr` is 2-byte aligned inside `ptr`.
+        unsafe { id_ptr.write_volatile(id) };
     }
 
     fn write_descriptor_flags(&self, position: u16, flags: u16) {
-        let base = self.descriptor_ptr(position).cast::<u8>();
-        // SAFETY: offset 14 (`flags`) stays within the 16-byte
-        // `PackedDescriptor` at `position`.
-        let flags_ptr = unsafe { base.add(14) };
-        // SAFETY: `flags_ptr` is 2-byte aligned (16-byte aligned + 14)
-        // and inside the resident descriptor ring.
-        unsafe { flags_ptr.cast::<u16>().write_volatile(flags) };
+        let ptr = self.descriptor_ptr(position);
+        // SAFETY: `descriptor_ptr` checked `position < self.core.size`, so
+        // `flags` lies inside the 16-byte `PackedDescriptor` at `position`.
+        let flags_ptr = unsafe { core::ptr::addr_of_mut!((*ptr).flags) };
+        // SAFETY: `flags_ptr` is 2-byte aligned inside the resident descriptor ring.
+        unsafe { AtomicU16::from_ptr(flags_ptr) }.store(flags, Ordering::Relaxed);
     }
 }
 
@@ -570,13 +567,26 @@ impl<T: VirtioTransport> PackedRing<T> {
         self.read_descriptor(position)
     }
 
+    /// Test helper: raw pointer to descriptor `position` for concurrent
+    /// device-side completion tests without aliasing `&PackedRing` against
+    /// `&mut VirtQueue`.
+    pub(super) fn raw_descriptor_ptr(&self, position: u16) -> *mut PackedDescriptor {
+        self.descriptor_ptr(position)
+    }
+
+    /// Test helper: writes raw flags directly into descriptor `position` to
+    /// simulate unexpected wrap/avail/used flag patterns from an untrusted device.
+    pub(super) fn device_set_flags(&self, position: u16, flags: u16) {
+        self.write_descriptor_flags(position, flags);
+    }
+
     pub(super) fn indirect_descriptor(&self, id: u16, slot: usize) -> PackedDescriptor {
         let tables = self
             .core
             .indirect
             .as_ref()
             .expect("queue has no indirect tables");
-        let base = tables.table_ptr(id).cast::<PackedDescriptor>();
+        let base = cast_aligned_mut::<PackedDescriptor>(tables.table_ptr(id));
         // SAFETY: `table_ptr` checked `id` is in range, and test callers
         // index `slot < tables.entries()` inside `id`'s indirect table.
         let ptr = unsafe { base.add(slot) };
@@ -587,7 +597,7 @@ impl<T: VirtioTransport> PackedRing<T> {
 
     /// The used-buffer suppression state the driver published.
     pub(super) fn driver_event(&self) -> (u16, u16) {
-        let base = self.driver_event.as_ptr().cast::<u16>();
+        let base = cast_aligned_mut::<u16>(self.driver_event.as_ptr());
         // SAFETY: `driver_event` is a resident 4-byte, 4-byte-aligned
         // DMA buffer owned by `self`, so offset 0 is a valid, aligned
         // `u16` field.
@@ -603,7 +613,7 @@ impl<T: VirtioTransport> PackedRing<T> {
 
     /// Device side: publish an available-buffer suppression state.
     pub(super) fn device_set_event(&self, off_wrap: u16, flags: u16) {
-        let base = self.device_event.as_ptr().cast::<u16>();
+        let base = cast_aligned_mut::<u16>(self.device_event.as_ptr());
         // SAFETY: `device_event` is a resident 4-byte, 4-byte-aligned
         // DMA buffer owned by `self`, so offset 0 is a valid, aligned
         // `u16` field written only by the test device in single-threaded
@@ -620,14 +630,45 @@ impl<T: VirtioTransport> PackedRing<T> {
     /// Device side: mark the chain `id` used at ring position `position`
     /// with the device wrap counter `wrap`.
     pub(super) fn device_complete(&self, position: u16, wrap: bool, id: u16, len: u32) {
-        let descriptor = self.read_descriptor(position);
-        self.write_descriptor_body(position, descriptor.addr, len, id);
-        fence(Ordering::Release);
-        let flags = if wrap { DESC_F_AVAIL | DESC_F_USED } else { 0 };
-        self.write_descriptor_flags(position, flags);
+        // SAFETY: `descriptor_ptr(position)` is valid and aligned inside the
+        // resident descriptor ring for `self`.
+        unsafe { device_complete_raw_ptr(self.descriptor_ptr(position), wrap, id, len) };
     }
 
     pub(super) fn avail_position(&self) -> (u16, bool) {
         (self.next_avail, self.avail_wrap)
     }
+}
+
+/// Test helper: publishes a packed completion through a raw descriptor
+/// pointer without needing `&PackedRing`.
+///
+/// # Safety
+///
+/// `ptr` must point to a valid, 16-byte-aligned `PackedDescriptor` slot
+/// inside a live resident descriptor ring whose `len` and `id` fields are not
+/// concurrently written by another thread.
+#[cfg(test)]
+pub(super) unsafe fn device_complete_raw_ptr(
+    ptr: *mut PackedDescriptor,
+    wrap: bool,
+    id: u16,
+    len: u32,
+) {
+    // SAFETY: caller guarantees `ptr` points to a valid `PackedDescriptor`.
+    let len_ptr = unsafe { core::ptr::addr_of_mut!((*ptr).len) };
+    // SAFETY: `len_ptr` is 4-byte aligned and not concurrently read until
+    // `flags` is published below.
+    unsafe { len_ptr.write_volatile(len) };
+    // SAFETY: caller guarantees `ptr` points to a valid `PackedDescriptor`.
+    let id_ptr = unsafe { core::ptr::addr_of_mut!((*ptr).id) };
+    // SAFETY: `id_ptr` is 2-byte aligned and not concurrently read until
+    // `flags` is published below.
+    unsafe { id_ptr.write_volatile(id) };
+    fence(Ordering::Release);
+    let flags = if wrap { DESC_F_AVAIL | DESC_F_USED } else { 0 };
+    // SAFETY: caller guarantees `ptr` points to a valid `PackedDescriptor`.
+    let flags_ptr = unsafe { core::ptr::addr_of_mut!((*ptr).flags) };
+    // SAFETY: `flags_ptr` is 2-byte aligned inside the resident ring.
+    unsafe { AtomicU16::from_ptr(flags_ptr) }.store(flags, Ordering::Relaxed);
 }

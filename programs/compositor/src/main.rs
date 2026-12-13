@@ -25,6 +25,8 @@
 //!      and the interactive terminal whose byte stream is carried over IPC to
 //!      the privilege-separated `/console-session` daemon.
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeSet;
 use std::string::String;
 use std::sync::Arc;

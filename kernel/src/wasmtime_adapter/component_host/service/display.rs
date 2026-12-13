@@ -310,7 +310,14 @@ fn write_cursor(buffer: &Buffer, image: &[u8]) {
         image.len(),
         buffer.bytes()
     );
+    if image.is_empty() {
+        return;
+    }
     let destination = buffer.kernel_alias().raw() as *mut u8;
+    assert!(
+        !destination.is_null(),
+        "cursor frame buffer has a null kernel alias"
+    );
     // SAFETY: the run is `buffer.bytes()` long, mapped readable and
     // writable at its kernel alias for as long as `buffer` is held, and
     // shown in no instance's memory. The display engine reads it only

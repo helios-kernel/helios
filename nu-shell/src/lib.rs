@@ -4,6 +4,8 @@
 //! Compiles cleanly on both host targets and `wasm32-wasip3` with zero
 //! `block_on` in production code.
 
+#![forbid(unsafe_code)]
+
 pub mod command;
 pub mod commands;
 pub mod completion;

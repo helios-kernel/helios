@@ -3,7 +3,7 @@
 //! of retired leaves, and frees frames only after the shootdown completes.
 
 use std::alloc::{Layout, alloc_zeroed, dealloc};
-use std::collections::HashSet;
+use std::collections::BTreeMap;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -19,10 +19,21 @@ use x86_64::structures::paging::PhysFrame;
 const PAGE: usize = 4096;
 const RW: PageFlags = PageFlags::READ.union(PageFlags::WRITE);
 
+struct Allocation {
+    ptr: NonNull<u8>,
+    layout: Layout,
+}
+
+// SAFETY: each `Allocation` owns a unique host heap allocation protected by
+// `CountingMemory`'s `Mutex` until freed or dropped.
+unsafe impl Send for Allocation {}
+
 struct CountingMemory {
     root: PhysFrame,
-    tables: Mutex<HashSet<usize>>,
-    frames: Mutex<Vec<(usize, Layout)>>,
+    next_phys: AtomicUsize,
+    tables: Mutex<BTreeMap<usize, NonNull<u8>>>,
+    frames: Mutex<BTreeMap<usize, Allocation>>,
+    ptr_to_phys: Mutex<BTreeMap<usize, (usize, usize)>>,
     root_table_calls: AtomicUsize,
     table_pointer_calls: AtomicUsize,
     table_allocations: AtomicUsize,
@@ -33,20 +44,32 @@ struct CountingMemory {
     freed_frames: AtomicUsize,
 }
 
+// SAFETY: `tables` and `frames` store exclusive heap allocations behind
+// `Mutex`es and only hand out pointers while live.
+unsafe impl Send for CountingMemory {}
+// SAFETY: all interior state is synchronized by atomics or `Mutex`es.
+unsafe impl Sync for CountingMemory {}
+
 impl CountingMemory {
     fn new() -> Self {
+        let next_phys = AtomicUsize::new(0x0010_0000);
         let layout = frame_layout();
         // SAFETY: `layout` has non-zero size and 4 KiB alignment.
-        let root_addr = unsafe { alloc_zeroed(layout) } as usize;
-        assert!(root_addr != 0, "root table allocation failed");
-        let mut tables = HashSet::new();
-        tables.insert(root_addr);
-        let root = PhysFrame::from_start_address(PhysAddr::new(root_addr as u64))
+        let root_ptr =
+            NonNull::new(unsafe { alloc_zeroed(layout) }).expect("root table allocation failed");
+        let root_phys = next_phys.fetch_add(PAGE, Ordering::Relaxed);
+        let mut tables = BTreeMap::new();
+        tables.insert(root_phys, root_ptr);
+        let mut ptr_to_phys = BTreeMap::new();
+        ptr_to_phys.insert(root_ptr.addr().get(), (root_phys, PAGE));
+        let root = PhysFrame::from_start_address(PhysAddr::new(root_phys as u64))
             .expect("4 KiB aligned root frame");
         Self {
             root,
+            next_phys,
             tables: Mutex::new(tables),
-            frames: Mutex::new(Vec::new()),
+            frames: Mutex::new(BTreeMap::new()),
+            ptr_to_phys: Mutex::new(ptr_to_phys),
             root_table_calls: AtomicUsize::new(0),
             table_pointer_calls: AtomicUsize::new(0),
             table_allocations: AtomicUsize::new(0),
@@ -56,6 +79,18 @@ impl CountingMemory {
             freed_before_shootdown: AtomicUsize::new(0),
             freed_frames: AtomicUsize::new(0),
         }
+    }
+
+    fn alloc_phys(&self, layout: Layout) -> usize {
+        let align = layout.align().max(PAGE);
+        let span = layout.size().next_multiple_of(align);
+        self.next_phys
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                let aligned = cur.next_multiple_of(align);
+                aligned.checked_add(span)
+            })
+            .expect("synthetic physical address space exhausted")
+            .next_multiple_of(align)
     }
 
     fn reset_counters(&self) {
@@ -75,13 +110,45 @@ impl CountingMemory {
     fn alloc_user_frame(&self) -> usize {
         let layout = frame_layout();
         // SAFETY: `layout` has non-zero size and 4 KiB alignment.
-        let addr = unsafe { alloc_zeroed(layout) } as usize;
-        assert!(addr != 0, "user frame allocation failed");
+        let ptr =
+            NonNull::new(unsafe { alloc_zeroed(layout) }).expect("user frame allocation failed");
+        let phys = self.alloc_phys(layout);
         self.frames
             .lock()
             .expect("frames lock")
-            .push((addr, layout));
-        addr
+            .insert(phys, Allocation { ptr, layout });
+        self.ptr_to_phys
+            .lock()
+            .expect("ptr_to_phys lock")
+            .insert(ptr.addr().get(), (phys, layout.size()));
+        phys
+    }
+
+    fn frame_pointer(&self, phys: usize) -> *mut u8 {
+        if let Some(&ptr) = self.tables.lock().expect("tables lock").get(&phys) {
+            self.table_pointer_calls.fetch_add(1, Ordering::Relaxed);
+            return ptr.as_ptr();
+        }
+        let frames = self.frames.lock().expect("frames lock");
+        let (&base, alloc) = frames
+            .range(..=phys)
+            .next_back()
+            .unwrap_or_else(|| panic!("physical address {phys:#x} was never allocated"));
+        let offset = phys - base;
+        assert!(
+            offset < alloc.layout.size(),
+            "physical address {phys:#x} outside allocation"
+        );
+        // SAFETY: `offset < alloc.layout.size()`, staying within the same allocation.
+        unsafe { alloc.ptr.as_ptr().add(offset) }
+    }
+
+    fn physical_address(&self, pointer: NonNull<u8>) -> Option<usize> {
+        let addr = pointer.addr().get();
+        let map = self.ptr_to_phys.lock().expect("ptr_to_phys lock");
+        let (&ptr_base, &(phys_base, size)) = map.range(..=addr).next_back()?;
+        let offset = addr - ptr_base;
+        (offset < size).then_some(phys_base + offset)
     }
 
     fn take_shootdowns(&self) -> Vec<(usize, usize)> {
@@ -101,13 +168,13 @@ impl CountingMemory {
 impl Drop for CountingMemory {
     fn drop(&mut self) {
         let layout = frame_layout();
-        for addr in self.tables.get_mut().expect("tables lock").drain() {
+        for (_, ptr) in core::mem::take(self.tables.get_mut().expect("tables lock")) {
             // SAFETY: every table came from `alloc_zeroed(frame_layout())`.
-            unsafe { dealloc(addr as *mut u8, layout) };
+            unsafe { dealloc(ptr.as_ptr(), layout) };
         }
-        for (addr, layout) in self.frames.get_mut().expect("frames lock").drain(..) {
-            // SAFETY: every frame came from `alloc_zeroed(layout)`.
-            unsafe { dealloc(addr as *mut u8, layout) };
+        for (_, alloc) in core::mem::take(self.frames.get_mut().expect("frames lock")) {
+            // SAFETY: every frame came from `alloc_zeroed(alloc.layout)`.
+            unsafe { dealloc(alloc.ptr.as_ptr(), alloc.layout) };
         }
     }
 }
@@ -119,8 +186,8 @@ fn frame_layout() -> Layout {
 struct CountingMachine(Arc<CountingMemory>);
 
 // SAFETY: every table and frame is a live 4 KiB-aligned host allocation kept
-// until freed or dropped; physical addresses equal host addresses, so
-// `frame_pointer` and `physical_address` are inverses.
+// until freed or dropped; `frame_pointer` returns a pointer derived from the
+// original allocation and `physical_address` inverts it.
 unsafe impl Machine for CountingMachine {
     fn root_table(&self) -> PhysFrame {
         self.0.root_table_calls.fetch_add(1, Ordering::Relaxed);
@@ -130,25 +197,28 @@ unsafe impl Machine for CountingMachine {
     fn allocate_table(&self) -> Option<PhysFrame> {
         let layout = frame_layout();
         // SAFETY: `layout` has non-zero size and 4 KiB alignment.
-        let addr = unsafe { alloc_zeroed(layout) } as usize;
-        assert!(addr != 0, "table frame allocation failed");
-        self.0.tables.lock().expect("tables lock").insert(addr);
+        let ptr =
+            NonNull::new(unsafe { alloc_zeroed(layout) }).expect("table frame allocation failed");
+        let phys = self.0.alloc_phys(layout);
+        self.0.tables.lock().expect("tables lock").insert(phys, ptr);
+        self.0
+            .ptr_to_phys
+            .lock()
+            .expect("ptr_to_phys lock")
+            .insert(ptr.addr().get(), (phys, PAGE));
         self.0.table_allocations.fetch_add(1, Ordering::Relaxed);
         Some(
-            PhysFrame::from_start_address(PhysAddr::new(addr as u64))
+            PhysFrame::from_start_address(PhysAddr::new(phys as u64))
                 .expect("4 KiB aligned table frame"),
         )
     }
 
     fn frame_pointer(&self, phys: usize) -> *mut u8 {
-        if self.0.tables.lock().expect("tables lock").contains(&phys) {
-            self.0.table_pointer_calls.fetch_add(1, Ordering::Relaxed);
-        }
-        phys as *mut u8
+        self.0.frame_pointer(phys)
     }
 
     fn physical_address(&self, pointer: NonNull<u8>) -> Option<usize> {
-        Some(pointer.as_ptr() as usize)
+        self.0.physical_address(pointer)
     }
 
     fn allocate_frame(&self) -> Result<usize, AddressSpaceError> {
@@ -166,26 +236,38 @@ unsafe impl Machine for CountingMachine {
                 .fetch_add(1, Ordering::Relaxed);
         }
         self.0.freed_frames.fetch_add(1, Ordering::Relaxed);
-        let mut frames = self.0.frames.lock().expect("frames lock");
-        let index = frames
-            .iter()
-            .position(|(addr, _)| *addr == phys)
+        let alloc = self
+            .0
+            .frames
+            .lock()
+            .expect("frames lock")
+            .remove(&phys)
             .unwrap_or_else(|| panic!("frame {phys:#x} was never allocated"));
-        let (addr, layout) = frames.swap_remove(index);
-        // SAFETY: `addr` came from `alloc_zeroed(layout)` and is removed once.
-        unsafe { dealloc(addr as *mut u8, layout) };
+        self.0
+            .ptr_to_phys
+            .lock()
+            .expect("ptr_to_phys lock")
+            .remove(&alloc.ptr.addr().get());
+        // SAFETY: `alloc.ptr` came from `alloc_zeroed(alloc.layout)` and is
+        // removed once.
+        unsafe { dealloc(alloc.ptr.as_ptr(), alloc.layout) };
     }
 
     fn allocate_run(&self, layout: Layout) -> Result<usize, AddressSpaceError> {
         // SAFETY: `layout` has non-zero size.
-        let addr = unsafe { alloc_zeroed(layout) } as usize;
-        assert!(addr != 0, "run allocation failed");
+        let ptr = NonNull::new(unsafe { alloc_zeroed(layout) }).expect("run allocation failed");
+        let phys = self.0.alloc_phys(layout);
         self.0
             .frames
             .lock()
             .expect("frames lock")
-            .push((addr, layout));
-        Ok(addr)
+            .insert(phys, Allocation { ptr, layout });
+        self.0
+            .ptr_to_phys
+            .lock()
+            .expect("ptr_to_phys lock")
+            .insert(ptr.addr().get(), (phys, layout.size()));
+        Ok(phys)
     }
 
     fn free_run(&self, phys: usize, _layout: Layout) {
@@ -296,7 +378,7 @@ fn demand_commit_unmap_shoots_down_only_touched_span() {
     let touched_start = sparse.start.raw() + 590 * PAGE;
     for page in 0..4 {
         let frame_phys = memory.alloc_user_frame();
-        let frame = NonNull::new(frame_phys as *mut u8).expect("non-null frame");
+        let frame = NonNull::new(memory.frame_pointer(frame_phys)).expect("non-null frame");
         space
             .commit_demand_page(VirtAddr::new(touched_start + page * PAGE), frame, RW)
             .expect("commit demand page");

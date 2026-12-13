@@ -25,6 +25,8 @@
 //! `tools/bench/native/procbench.c` is the Linux counterpart with the same
 //! subcommands and the same output lines.
 
+#![forbid(unsafe_code)]
+
 use std::env;
 use std::num::ParseIntError;
 use std::time::Instant;

@@ -8,9 +8,10 @@
 //! walk — is the code the kernel runs.
 
 use std::alloc::{Layout, alloc_zeroed, dealloc};
+use std::collections::BTreeMap;
 use std::hint::spin_loop;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -22,61 +23,107 @@ use helios_hal::vmm_test_harness::{
 };
 use helios_kernel::MemoryOwner;
 use helios_x86_vmm::{Machine, USER_VA_BASE, X86UserAddressSpace};
-use x86_64::structures::paging::{Page, PageTable, PhysFrame, Size4KiB};
+use x86_64::structures::paging::{Page, PhysFrame, Size4KiB};
 use x86_64::{PhysAddr, VirtAddr as X86VirtAddr};
 
 const PAGE: usize = 4096;
 
+struct Allocation {
+    ptr: NonNull<u8>,
+    layout: Layout,
+}
+
+// SAFETY: each `Allocation` owns a unique host heap allocation protected by
+// `HostMemory::allocations`'s `Mutex` until freed or dropped.
+unsafe impl Send for Allocation {}
+
 /// Host memory standing in for a machine's physical memory.
 ///
-/// Every frame is a zeroed host allocation whose address is its physical
-/// address, kept until the memory drops, so a frame the address space
-/// loses track of (a table a race overwrote) is still reclaimed.
+/// Every frame or run is a zeroed host allocation assigned a synthetic
+/// 4 KiB-aligned 52-bit physical address. Mapping physical addresses back to
+/// their original `NonNull<u8>` preserves strict pointer provenance under Miri
+/// (`-Zmiri-strict-provenance`) without integer-to-pointer casts.
 struct HostMemory {
     root: PhysFrame,
-    allocations: Mutex<Vec<(usize, Layout)>>,
+    next_phys: AtomicUsize,
+    allocations: Mutex<BTreeMap<usize, Allocation>>,
+    ptr_to_phys: Mutex<BTreeMap<usize, (usize, usize)>>,
 }
 
 impl HostMemory {
     fn new() -> Self {
-        let allocations = Mutex::new(Vec::new());
-        let root = allocate(&allocations, frame_layout());
+        let next_phys = AtomicUsize::new(0x0010_0000);
+        let allocations = Mutex::new(BTreeMap::new());
+        let ptr_to_phys = Mutex::new(BTreeMap::new());
+        let root = allocate(&next_phys, &allocations, &ptr_to_phys, frame_layout());
         Self {
             root: host_frame(root),
+            next_phys,
             allocations,
+            ptr_to_phys,
         }
     }
 
+    fn frame_pointer(&self, phys: usize) -> *mut u8 {
+        let allocations = self.allocations.lock().expect("host memory lock");
+        let (&base, alloc) = allocations
+            .range(..=phys)
+            .next_back()
+            .unwrap_or_else(|| panic!("physical address {phys:#x} was never allocated"));
+        let offset = phys - base;
+        assert!(
+            offset < alloc.layout.size(),
+            "physical address {phys:#x} lies outside allocation [{base:#x}, {:#x})",
+            base + alloc.layout.size()
+        );
+        // SAFETY: `offset < alloc.layout.size()`, so the derived pointer stays
+        // within the same host allocation with its original provenance.
+        unsafe { alloc.ptr.as_ptr().add(offset) }
+    }
+
+    fn physical_address(&self, pointer: NonNull<u8>) -> Option<usize> {
+        let addr = pointer.addr().get();
+        let map = self.ptr_to_phys.lock().expect("ptr_to_phys lock");
+        let (&ptr_base, &(phys_base, size)) = map.range(..=addr).next_back()?;
+        let offset = addr - ptr_base;
+        (offset < size).then_some(phys_base + offset)
+    }
+
     fn give_back(&self, phys: usize) {
-        let mut allocations = self.allocations.lock().expect("host memory lock");
-        let index = allocations
-            .iter()
-            .position(|(start, _)| *start == phys)
+        let alloc = self
+            .allocations
+            .lock()
+            .expect("host memory lock")
+            .remove(&phys)
             .unwrap_or_else(|| panic!("{phys:#x} was never handed out"));
-        let (start, layout) = allocations.swap_remove(index);
-        // SAFETY: `start` came from `alloc_zeroed` with `layout`, and the
-        // record is gone, so it is freed once.
-        unsafe { dealloc(start as *mut u8, layout) };
+        self.ptr_to_phys
+            .lock()
+            .expect("ptr_to_phys lock")
+            .remove(&alloc.ptr.addr().get());
+        // SAFETY: `alloc.ptr` came from `alloc_zeroed` with `alloc.layout`,
+        // and the record is gone, so it is freed once.
+        unsafe { dealloc(alloc.ptr.as_ptr(), alloc.layout) };
     }
 
     /// Whether the root table's entry above `virt` is still empty, which
     /// is to say whether a commit there has a level-3 table to build.
     fn root_entry_is_unused(&self, virt: usize) -> bool {
         let page = Page::<Size4KiB>::containing_address(X86VirtAddr::new(virt as u64));
-        let root = self.root.start_address().as_u64() as *const PageTable;
-        // SAFETY: the root is a live host allocation, and nothing writes
-        // it while the test looks.
-        let root = unsafe { &*root };
-        root[page.p4_index()].is_unused()
+        let root_phys = self.root.start_address().as_u64() as usize;
+        let root_ptr = self.frame_pointer(root_phys).cast::<[AtomicU64; 512]>();
+        // SAFETY: the root is a live 4 KiB-aligned host allocation of 512
+        // 8-byte entries, accessed atomically.
+        let root = unsafe { &*root_ptr };
+        root[usize::from(page.p4_index())].load(Ordering::Acquire) == 0
     }
 }
 
 impl Drop for HostMemory {
     fn drop(&mut self) {
         let allocations = self.allocations.get_mut().expect("host memory lock");
-        for (start, layout) in allocations.drain(..) {
+        for (_, alloc) in core::mem::take(allocations) {
             // SAFETY: as in `give_back`.
-            unsafe { dealloc(start as *mut u8, layout) };
+            unsafe { dealloc(alloc.ptr.as_ptr(), alloc.layout) };
         }
     }
 }
@@ -90,19 +137,33 @@ fn host_frame(start: usize) -> PhysFrame {
         .expect("a host frame is 4 KiB aligned")
 }
 
-fn allocate(allocations: &Mutex<Vec<(usize, Layout)>>, layout: Layout) -> usize {
+fn allocate(
+    next_phys: &AtomicUsize,
+    allocations: &Mutex<BTreeMap<usize, Allocation>>,
+    ptr_to_phys: &Mutex<BTreeMap<usize, (usize, usize)>>,
+    layout: Layout,
+) -> usize {
     // SAFETY: `layout` has a non-zero size.
-    let start = unsafe { alloc_zeroed(layout) } as usize;
-    assert!(
-        start != 0,
-        "the host would not lend {} bytes",
-        layout.size()
-    );
+    let ptr = NonNull::new(unsafe { alloc_zeroed(layout) })
+        .unwrap_or_else(|| panic!("the host would not lend {} bytes", layout.size()));
+    let align = layout.align().max(PAGE);
+    let span = layout.size().next_multiple_of(align);
+    let phys = next_phys
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            let aligned = cur.next_multiple_of(align);
+            aligned.checked_add(span)
+        })
+        .expect("synthetic physical address space exhausted")
+        .next_multiple_of(align);
     allocations
         .lock()
         .expect("host memory lock")
-        .push((start, layout));
-    start
+        .insert(phys, Allocation { ptr, layout });
+    ptr_to_phys
+        .lock()
+        .expect("ptr_to_phys lock")
+        .insert(ptr.addr().get(), (phys, layout.size()));
+    phys
 }
 
 /// The machine over one [`HostMemory`], which the test keeps a handle to
@@ -110,33 +171,48 @@ fn allocate(allocations: &Mutex<Vec<(usize, Layout)>>, layout: Layout) -> usize 
 struct Host(Arc<HostMemory>);
 
 // SAFETY: every frame and run is a live host allocation until it is given
-// back or the memory drops, and a physical address is the allocation's
-// host address, so `frame_pointer` reaches it and `physical_address`
-// inverts it. Table frames are zeroed and only given back on drop.
+// back or the memory drops; `frame_pointer` returns a pointer derived from the
+// original allocation and `physical_address` inverts it. Table frames are
+// zeroed and only given back on drop.
 unsafe impl Machine for Host {
     fn root_table(&self) -> PhysFrame {
         self.0.root
     }
 
     fn allocate_table(&self) -> Option<PhysFrame> {
-        Some(host_frame(allocate(&self.0.allocations, frame_layout())))
+        Some(host_frame(allocate(
+            &self.0.next_phys,
+            &self.0.allocations,
+            &self.0.ptr_to_phys,
+            frame_layout(),
+        )))
     }
 
     fn frame_pointer(&self, phys: usize) -> *mut u8 {
-        phys as *mut u8
+        self.0.frame_pointer(phys)
     }
 
     fn physical_address(&self, pointer: NonNull<u8>) -> Option<usize> {
-        Some(pointer.as_ptr() as usize)
+        self.0.physical_address(pointer)
     }
 
     fn allocate_frame(&self) -> Result<usize, AddressSpaceError> {
-        Ok(allocate(&self.0.allocations, frame_layout()))
+        Ok(allocate(
+            &self.0.next_phys,
+            &self.0.allocations,
+            &self.0.ptr_to_phys,
+            frame_layout(),
+        ))
     }
 
     fn allocate_frame_beside(&self, _phys: usize) -> Result<usize, AddressSpaceError> {
         // The host is one memory node.
-        Ok(allocate(&self.0.allocations, frame_layout()))
+        Ok(allocate(
+            &self.0.next_phys,
+            &self.0.allocations,
+            &self.0.ptr_to_phys,
+            frame_layout(),
+        ))
     }
 
     fn free_frame(&self, phys: usize) {
@@ -144,7 +220,12 @@ unsafe impl Machine for Host {
     }
 
     fn allocate_run(&self, layout: Layout) -> Result<usize, AddressSpaceError> {
-        Ok(allocate(&self.0.allocations, layout))
+        Ok(allocate(
+            &self.0.next_phys,
+            &self.0.allocations,
+            &self.0.ptr_to_phys,
+            layout,
+        ))
     }
 
     fn free_run(&self, phys: usize, _layout: Layout) {
@@ -173,7 +254,13 @@ fn fresh_address_space() -> X86UserAddressSpace<Host> {
 /// out of `commit`, the two walks only have to meet inside one table's
 /// check-then-store window once for the test to fail; this many rounds
 /// gives a multi-core host thousands of chances.
+#[cfg(miri)]
+const ROUNDS: usize = 8;
+#[cfg(not(miri))]
 const ROUNDS: usize = 4000;
+#[cfg(miri)]
+const BATCH: usize = 4;
+#[cfg(not(miri))]
 const BATCH: usize = 500;
 
 /// Two threads commit the two adjacent pages of one reservation, each its
@@ -200,19 +287,20 @@ fn adjacent_commits_under_one_missing_table_keep_every_page() {
                     memory.root_entry_is_unused(range.start.raw()),
                     "the two pages must start with no table above them"
                 );
-                (address_space, range)
+                (memory, address_space, range)
             })
             .collect();
         race_commits(&rounds, batch);
-        for (index, (address_space, range)) in rounds.iter().enumerate() {
+        for (index, (memory, address_space, range)) in rounds.iter().enumerate() {
             let round = batch * BATCH + index;
             let mut frames = [0; 2];
             for (page, frame) in frames.iter_mut().enumerate() {
                 let addr = VirtAddr::new(range.start.raw() + page * PAGE);
                 *frame = committed_frame(address_space, addr, round, page);
-                // SAFETY: a live host frame the page's commit took; both
-                // threads have finished.
-                let read = unsafe { (*frame as *const u64).read() };
+                let ptr = memory.frame_pointer(*frame).cast::<u64>();
+                // SAFETY: a live 4 KiB-aligned host frame the page's commit
+                // took; both threads have finished.
+                let read = unsafe { ptr.read() };
                 assert_eq!(
                     read,
                     marker(round, page),
@@ -235,7 +323,7 @@ fn adjacent_commits_under_one_missing_table_keep_every_page() {
 /// their walks overlap. Neither panics while the other may be waiting
 /// for it there: what goes wrong is collected and reported once both
 /// have finished.
-fn race_commits(rounds: &[(X86UserAddressSpace<Host>, VirtRange)], batch: usize) {
+fn race_commits(rounds: &[(Arc<HostMemory>, X86UserAddressSpace<Host>, VirtRange)], batch: usize) {
     let flags = PageFlags::READ | PageFlags::WRITE;
     let arrived = AtomicUsize::new(0);
     let failures = Mutex::new(Vec::new());
@@ -244,7 +332,7 @@ fn race_commits(rounds: &[(X86UserAddressSpace<Host>, VirtRange)], batch: usize)
             let arrived = &arrived;
             let failures = &failures;
             scope.spawn(move || {
-                for (index, (address_space, range)) in rounds.iter().enumerate() {
+                for (index, (memory, address_space, range)) in rounds.iter().enumerate() {
                     let round = batch * BATCH + index;
                     arrived.fetch_add(1, Ordering::AcqRel);
                     while arrived.load(Ordering::Acquire) < 2 * (index + 1) {
@@ -258,10 +346,11 @@ fn race_commits(rounds: &[(X86UserAddressSpace<Host>, VirtRange)], batch: usize)
                     }
                     match address_space.translate(mine.start) {
                         Translation::Committed { frame, .. } => {
-                            // SAFETY: the frame is a live host allocation
-                            // this page's commit just took, and only this
-                            // thread touches it.
-                            unsafe { (frame.phys_addr() as *mut u64).write(marker(round, page)) };
+                            let ptr = memory.frame_pointer(frame.phys_addr()).cast::<u64>();
+                            // SAFETY: the frame is a live 4 KiB-aligned host
+                            // allocation this page's commit just took, and only
+                            // this thread touches it.
+                            unsafe { ptr.write(marker(round, page)) };
                         }
                         other => {
                             let failure = format!(

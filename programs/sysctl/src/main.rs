@@ -11,6 +11,8 @@
 //! Arguments run in order and the first failure ends the run with status 1.
 //! Values are decimal integers in the setting's unit.
 
+#![forbid(unsafe_code)]
+
 use std::env;
 
 use helios_api::settings::{self, Setting, Unit, Value, WriteError};
