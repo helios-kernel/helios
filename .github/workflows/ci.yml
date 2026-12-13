@@ -110,6 +110,7 @@ jobs:
               - '!unix/**'
               - '!sync/**'
               - '!paged-bytes/**'
+              - '!timer-wheel/**'
               - '!btrfs/**'
               - '!venus/**'
               - '!hosted/**'
@@ -154,6 +155,7 @@ jobs:
               - 'paged-bytes/**'
               - 'virtio/**'
               - 'netstack/**'
+              - 'timer-wheel/**'
               - 'chunked-slab/**'
             # The Linux process host and the libraries beneath it.
             unix:
@@ -171,6 +173,10 @@ jobs:
               - '!**/*.md'
               - 'paged-bytes/**'
               - 'hal/src/pmm.rs'
+            # `helios-timer-wheel` hierarchical timing wheel crate.
+            timer_wheel:
+              - '!**/*.md'
+              - 'timer-wheel/**'
             # `helios-chunked-slab`: Miri-checked fixed-capacity slab storage.
             chunked_slab:
               - '!**/*.md'

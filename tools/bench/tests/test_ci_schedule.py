@@ -342,6 +342,24 @@ def test_sync_surface_selects_miri_sync_without_triggering_on_unrelated_crates(c
     assert "tsan-sync" not in kernel_lanes
 
 
+def test_timer_wheel_surface_selects_miri_and_loom_without_triggering_on_unrelated_crates(ci_jobs, tmp_path):
+    tw_changed = changed_surfaces(ci_jobs, ["timer-wheel/src/lib.rs"])
+    assert "timer_wheel" in tw_changed
+    assert "kernel" in tw_changed
+    assert "shared" not in tw_changed
+    tw_lanes = json.loads(select_lanes(ci_jobs, tmp_path, tw_changed)["lanes"])
+    assert "miri-timer-wheel" in tw_lanes
+    assert "loom-timer-wheel" in tw_lanes
+    assert "test-libraries" in tw_lanes
+    assert "test-kernel" in tw_lanes
+
+    kernel_changed = changed_surfaces(ci_jobs, ["kernel/src/lib.rs"])
+    assert "timer_wheel" not in kernel_changed
+    kernel_lanes = json.loads(select_lanes(ci_jobs, tmp_path, kernel_changed)["lanes"])
+    assert "miri-timer-wheel" not in kernel_lanes
+    assert "loom-timer-wheel" not in kernel_lanes
+
+
 def test_x86_vmm_surface_selects_miri_x86_vmm_without_triggering_on_unrelated_crates(ci_jobs, tmp_path):
     vmm_changed = changed_surfaces(ci_jobs, ["x86-vmm/src/address_space.rs"])
     assert "x86_vmm" in vmm_changed

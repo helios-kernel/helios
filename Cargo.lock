@@ -3600,7 +3600,6 @@ dependencies = [
  "arrayvec",
  "askama",
  "async-task",
- "atomic-waker",
  "bitflags 2.13.2",
  "bytes",
  "concurrent-queue",
@@ -3624,6 +3623,7 @@ dependencies = [
  "helios-netstack",
  "helios-paged-bytes",
  "helios-sync",
+ "helios-timer-wheel",
  "helios-unix",
  "helios-virtio",
  "hkdf",
@@ -3939,6 +3939,15 @@ version = "0.1.0"
 dependencies = [
  "helios-api",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "helios-timer-wheel"
+version = "0.1.0"
+dependencies = [
+ "atomic-waker",
+ "loom",
+ "spin",
 ]
 
 [[package]]
