@@ -6,6 +6,8 @@
 //! metric names, so a workload built for Helios and its Linux counterpart
 //! produce comparable reports without either side knowing about the other.
 
+#![forbid(unsafe_code)]
+
 use std::fmt::Display;
 use std::time::Duration;
 

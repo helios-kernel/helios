@@ -1,5 +1,7 @@
 //! Thin CLI frontend over [`helios_vmm::MicroVm`].
 
+#![forbid(unsafe_code)]
+
 use clap::Parser;
 use helios_vmm::{ExitReason, MicroVm};
 use thiserror::Error;

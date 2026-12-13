@@ -17,6 +17,8 @@
 //!    spawns attenuated `/bin/inspector-worker` with `InheritedSocket::VsockStream`
 //!    or `InheritedSocket::Serial`, and exits the post-handshake data path.
 
+#![forbid(unsafe_code)]
+
 mod component_control;
 mod grants;
 mod transport_io;

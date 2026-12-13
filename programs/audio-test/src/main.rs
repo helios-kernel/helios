@@ -15,6 +15,8 @@
 //! measure, for a length it can count — so the check is "is this the
 //! sound" rather than "is this not silence".
 
+#![forbid(unsafe_code)]
+
 use std::env;
 
 use helios_api::audio::{
