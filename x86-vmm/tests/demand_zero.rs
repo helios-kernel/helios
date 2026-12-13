@@ -4,6 +4,13 @@
 //! (`resolve_demand_zero_fault`), permission enforcement, copy-on-write
 //! overlay, protection updates, tight shootdowns on decommit/release,
 //! residency accounting, and swap aging/eviction.
+//!
+//! Uses `helios_kernel::UserMemoryPool` (`frame_alloc::SummaryBuddyAllocator`),
+//! which relies on `with_exposed_provenance_mut` and a process-lifetime static
+//! backing buffer; the same `X86UserAddressSpace` demand-zero paths are
+//! verified under Miri with strict provenance in `tests/miri_vmm.rs`.
+
+#![cfg(not(miri))]
 
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::ptr::NonNull;

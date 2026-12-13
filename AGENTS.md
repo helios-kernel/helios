@@ -586,6 +586,7 @@ red lane names the surface that broke:
 | `test-kernel`, `test-libraries`, `test-host-tools`, `test-embedded-debugger` | `ubuntu-24.04` | Unit tests, the btrfs reader against `mkfs.btrfs` images, and the hosted `/inspector/*` subtree. |
 | `miri-chunked-slab` | `ubuntu-24.04` | `helios-chunked-slab` under Miri with Stacked Borrows and Tree Borrows, and strict pointer provenance. |
 | `miri-paged-bytes` | `ubuntu-24.04` | `helios-paged-bytes` under Miri with Stacked Borrows and Tree Borrows, and strict pointer provenance. |
+| `miri-x86-vmm` | `ubuntu-24.04` | `helios-x86-vmm` under Miri with Stacked Borrows and Tree Borrows, strict pointer provenance, and preemption. |
 | `miri-virtio` | `ubuntu-24.04` | `helios-virtio`, `helios-tpm` (lib), `i6300esb`, and `helios-hal` MMIO tests under Miri with Stacked Borrows and Tree Borrows and strict pointer provenance. |
 | `miri-sync` | `ubuntu-24.04` | `helios-sync` under Miri with Stacked Borrows and Tree Borrows, strict pointer provenance, and preemption. |
 | `loom-sync` | `ubuntu-24.04` | `helios-sync` weak-memory-order concurrency models under Loom. |

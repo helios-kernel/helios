@@ -101,6 +101,7 @@ jobs:
               - '!aarch64/**'
               - '!riscv/**'
               - '!x86/**'
+              - '!x86-vmm/**'
               - '!kernel/**'
               - '!virtio/**'
               - '!netstack/**'
@@ -139,6 +140,11 @@ jobs:
             x86:
               - '!**/*.md'
               - 'x86/**'
+              - 'x86-vmm/**'
+            # `helios-x86-vmm` page-table, EPT, MMIO decoder, and shootdown crates.
+            x86_vmm:
+              - '!**/*.md'
+              - 'x86-vmm/**'
             # The kernel and the libraries only it builds on, the closure
             # of `helios-kernel` less `hal/`, `artifact/` and
             # `compiler-abi/`, which every lane reads and `shared` keeps.
