@@ -8,7 +8,7 @@
 
 use core::alloc::Layout;
 use core::mem::size_of;
-use core::sync::atomic::{Ordering, fence};
+use core::sync::atomic::{AtomicU16, Ordering, fence};
 
 use alloc::boxed::Box;
 
@@ -20,7 +20,7 @@ use crate::transport::VirtioTransport;
 
 use super::{
     ChainEntry, DESCRIPTOR_BYTES, MAX_CHAIN_BUFFERS, READ_WRITE, RingCore, RingOps,
-    TransportBuffer, VirtqueueError, need_event,
+    TransportBuffer, VirtqueueError, cast_aligned_mut, need_event,
 };
 
 const DESC_FLAG_NEXT: u16 = 1;
@@ -135,7 +135,7 @@ impl<T: VirtioTransport> RingOps<T> for SplitRing<T> {
     }
 
     fn used_ring_view(&self) -> super::UsedRingView {
-        let base = self.device_area.as_ptr().cast::<u16>();
+        let base = cast_aligned_mut::<u16>(self.device_area.as_ptr());
         // SAFETY: `device_area` is `4 + size * size_of::<UsedElem>() + 2`
         // bytes and 4-byte aligned, so `u16` offset 1 (`used.idx`) is 2-byte
         // aligned and inside the resident allocation for the ring's lifetime.
@@ -266,7 +266,7 @@ impl<T: VirtioTransport> SplitRing<T> {
             chain.len() <= tables.entries(),
             "indirect chain exceeds the table capacity"
         );
-        let table = tables.table_ptr(head).cast::<Descriptor>();
+        let table = cast_aligned_mut::<Descriptor>(tables.table_ptr(head));
         for (position, entry) in chain.iter().enumerate() {
             let last = position + 1 == chain.len();
             let descriptor = Descriptor {
@@ -323,8 +323,13 @@ impl<T: VirtioTransport> SplitRing<T> {
     }
 
     fn pop_used_unordered(&mut self) -> Result<Option<(u16, u32)>, VirtqueueError> {
-        if self.read_used_idx() == self.last_used_idx {
+        let used_idx = self.read_used_idx();
+        let pending = usize::from(used_idx.wrapping_sub(self.last_used_idx));
+        if pending == 0 {
             return Ok(None);
+        }
+        if pending > self.core.in_flight.count() {
+            return Err(VirtqueueError::SpuriousCompletion);
         }
         fence(Ordering::Acquire);
         let elem = self.read_used_elem(self.last_used_idx & (self.core.size - 1));
@@ -344,8 +349,12 @@ impl<T: VirtioTransport> SplitRing<T> {
     fn pop_used_in_order(&mut self) -> Result<Option<(u16, u32)>, VirtqueueError> {
         if self.core.batch.remaining == 0 {
             let used_idx = self.read_used_idx();
-            if used_idx == self.last_used_idx {
+            let pending = usize::from(used_idx.wrapping_sub(self.last_used_idx));
+            if pending == 0 {
                 return Ok(None);
+            }
+            if pending > self.core.in_flight.count() {
+                return Err(VirtqueueError::SpuriousCompletion);
             }
             fence(Ordering::Acquire);
             if self.core.order.front().is_none() {
@@ -353,7 +362,7 @@ impl<T: VirtioTransport> SplitRing<T> {
             }
             let mask = self.core.size - 1;
             let elem = self.read_used_elem(self.last_used_idx & mask);
-            self.core.begin_in_order_batch(elem.id, elem.len)?;
+            self.core.begin_in_order_batch(elem.id, elem.len, pending)?;
         }
 
         let (id, len) = self.core.next_in_order_completion();
@@ -384,18 +393,19 @@ impl<T: VirtioTransport> SplitRing<T> {
 
     fn release_chain(&mut self, head: u16) {
         let mut cursor = head;
-        loop {
+        for _ in 0..self.core.chain_limit {
             let descriptor = self.desc_shadow[usize::from(cursor)];
             self.core.ids.release(cursor);
             if descriptor.flags & DESC_FLAG_NEXT == 0 {
-                break;
+                return;
             }
             cursor = descriptor.next;
         }
+        panic!("virtqueue shadow descriptor chain exceeded chain_limit");
     }
 
     fn write_desc(&self, index: u16) {
-        let base = self.descriptors.as_ptr().cast::<Descriptor>();
+        let base = cast_aligned_mut::<Descriptor>(self.descriptors.as_ptr());
         // SAFETY: `index` is a valid ring descriptor index
         // (`< self.core.size`, bounded by `self.desc_shadow`), so the
         // offset stays within `self.descriptors`.
@@ -407,7 +417,7 @@ impl<T: VirtioTransport> SplitRing<T> {
     }
 
     fn write_avail_ring(&self, slot: u16, head: u16) {
-        let base = self.driver_area.as_ptr().cast::<u16>();
+        let base = cast_aligned_mut::<u16>(self.driver_area.as_ptr());
         // SAFETY: `slot < self.core.size`, and `driver_area` holds
         // `2 + size + 1` `u16` entries (`flags`, `idx`, `ring[size]`,
         // `used_event`), so `2 + slot` stays inside the allocation.
@@ -418,7 +428,7 @@ impl<T: VirtioTransport> SplitRing<T> {
     }
 
     fn write_avail_flags(&self, flags: u16) {
-        let base = self.driver_area.as_ptr().cast::<u16>();
+        let base = cast_aligned_mut::<u16>(self.driver_area.as_ptr());
         // SAFETY: `driver_area` is at least `4 + size * 2 + 2` bytes,
         // so `u16` offset 0 (`avail.flags`) is valid, 2-byte-aligned,
         // and written only by the driver.
@@ -426,30 +436,31 @@ impl<T: VirtioTransport> SplitRing<T> {
     }
 
     fn write_avail_idx(&self, index: u16) {
-        let base = self.driver_area.as_ptr().cast::<u16>();
+        let base = cast_aligned_mut::<u16>(self.driver_area.as_ptr());
         // SAFETY: `driver_area` is at least `4 + size * 2 + 2` bytes,
         // so `u16` offset 1 (`avail.idx`) is inside the allocation.
         let dst = unsafe { base.add(1) };
         // SAFETY: `dst` is valid, 2-byte-aligned, and only written by
         // the driver.
-        unsafe { dst.write_volatile(index) };
+        unsafe { AtomicU16::from_ptr(dst) }.store(index, Ordering::Relaxed);
     }
 
     fn read_used_idx(&self) -> u16 {
-        let base = self.device_area.as_ptr().cast::<u16>();
+        let base = cast_aligned_mut::<u16>(self.device_area.as_ptr());
         // SAFETY: `device_area` is `4 + size * size_of::<UsedElem>() + 2`
         // bytes, so `u16` offset 1 (`used.idx`) is inside the allocation.
         let ptr = unsafe { base.add(1) };
         // SAFETY: `ptr` points to the resident, 2-byte-aligned
         // `used.idx` field in `device_area`.
-        unsafe { ptr.read_volatile() }
+        unsafe { AtomicU16::from_ptr(ptr) }.load(Ordering::Relaxed)
     }
 
     fn read_used_flags(&self) -> u16 {
+        let ptr = cast_aligned_mut::<u16>(self.device_area.as_ptr());
         // SAFETY: `device_area` is a resident, 4-byte-aligned DMA
         // buffer of at least 6 bytes, so offset 0 (`used.flags`) is
         // valid and aligned for `u16`.
-        unsafe { self.device_area.as_ptr().cast::<u16>().read_volatile() }
+        unsafe { ptr.read_volatile() }
     }
 
     /// Device-written avail_event: the available index after which the
@@ -460,9 +471,10 @@ impl<T: VirtioTransport> SplitRing<T> {
         // `4 + size * size_of::<UsedElem>() + 2`, so this offset is the
         // trailing `u16` (`avail_event`) inside the allocation.
         let ptr = unsafe { base.add(4 + usize::from(self.core.size) * size_of::<UsedElem>()) };
+        let ptr = cast_aligned_mut::<u16>(ptr);
         // SAFETY: `ptr` is valid and 2-byte-aligned inside the resident
         // `device_area` buffer.
-        unsafe { ptr.cast::<u16>().read_volatile() }
+        unsafe { ptr.read_volatile() }
     }
 
     /// Publishes how far the driver has consumed the used ring so the
@@ -473,9 +485,10 @@ impl<T: VirtioTransport> SplitRing<T> {
         // offset is the trailing `u16` (`used_event`) inside the
         // allocation.
         let ptr = unsafe { base.add(4 + usize::from(self.core.size) * 2) };
+        let ptr = cast_aligned_mut::<u16>(ptr);
         // SAFETY: `ptr` is valid, 2-byte-aligned inside `driver_area`,
         // and written only by the driver.
-        unsafe { ptr.cast::<u16>().write_volatile(index) };
+        unsafe { ptr.write_volatile(index) };
     }
 
     fn read_used_elem(&self, slot: u16) -> UsedElem {
@@ -484,9 +497,10 @@ impl<T: VirtioTransport> SplitRing<T> {
         // `4 + slot * size_of::<UsedElem>()` points to an element inside
         // `device_area`.
         let ptr = unsafe { base.add(4 + (usize::from(slot) * size_of::<UsedElem>())) };
+        let ptr = cast_aligned_mut::<UsedElem>(ptr);
         // SAFETY: `ptr` is valid and 4-byte-aligned for `UsedElem`
         // inside the resident `device_area` allocation.
-        unsafe { ptr.cast::<UsedElem>().read_volatile() }
+        unsafe { ptr.read_volatile() }
     }
 }
 
@@ -522,13 +536,25 @@ fn device_area_len(size: u16) -> usize {
 impl<T: VirtioTransport> SplitRing<T> {
     /// Descriptor `index` as the device would read it.
     pub(super) fn descriptor(&self, index: u16) -> Descriptor {
-        let base = self.descriptors.as_ptr().cast::<Descriptor>();
+        let base = cast_aligned_mut::<Descriptor>(self.descriptors.as_ptr());
         // SAFETY: test callers pass `index < self.core.size`, staying
         // within `self.descriptors`.
         let ptr = unsafe { base.add(usize::from(index)) };
         // SAFETY: `ptr` points to a valid, 16-byte-aligned
         // `Descriptor` inside the resident descriptor table.
         unsafe { ptr.read_volatile() }
+    }
+
+    /// Test helper: overwrites DMA descriptor `index` without touching the
+    /// driver's private shadow table, simulating a malicious device mutating
+    /// descriptor memory (e.g. creating a cycle).
+    pub(super) fn device_corrupt_descriptor(&self, index: u16, descriptor: Descriptor) {
+        assert!(index < self.core.size, "descriptor index out of range");
+        let base = cast_aligned_mut::<Descriptor>(self.descriptors.as_ptr());
+        // SAFETY: `index < self.core.size` stays within `self.descriptors`.
+        let ptr = unsafe { base.add(usize::from(index)) };
+        // SAFETY: `ptr` points to a valid, 16-byte-aligned `Descriptor` slot.
+        unsafe { ptr.write_volatile(descriptor) };
     }
 
     /// Entry `slot` of the indirect table belonging to chain `id`.
@@ -538,7 +564,7 @@ impl<T: VirtioTransport> SplitRing<T> {
             .indirect
             .as_ref()
             .expect("queue has no indirect tables");
-        let base = tables.table_ptr(id).cast::<Descriptor>();
+        let base = cast_aligned_mut::<Descriptor>(tables.table_ptr(id));
         // SAFETY: `table_ptr` checked `id` is in range, and test callers
         // pass `slot < tables.entries()` inside `id`'s indirect table.
         let ptr = unsafe { base.add(slot) };
@@ -549,7 +575,7 @@ impl<T: VirtioTransport> SplitRing<T> {
 
     /// The available flags the device can currently see.
     pub(super) fn published_avail_flags(&self) -> u16 {
-        let base = self.driver_area.as_ptr().cast::<u16>();
+        let base = cast_aligned_mut::<u16>(self.driver_area.as_ptr());
         // SAFETY: `driver_area` holds at least `4 + size * 2 + 2`
         // bytes, so `u16` offset 0 (`avail.flags`) is valid and aligned.
         unsafe { base.read_volatile() }
@@ -557,13 +583,13 @@ impl<T: VirtioTransport> SplitRing<T> {
 
     /// The available index the device can currently see.
     pub(super) fn published_avail_idx(&self) -> u16 {
-        let base = self.driver_area.as_ptr().cast::<u16>();
+        let base = cast_aligned_mut::<u16>(self.driver_area.as_ptr());
         // SAFETY: `driver_area` holds at least `4 + size * 2 + 2`
         // bytes, so `u16` offset 1 (`avail.idx`) is inside the buffer.
         let ptr = unsafe { base.add(1) };
         // SAFETY: `ptr` is valid and 2-byte-aligned inside
         // `driver_area`.
-        unsafe { ptr.read_volatile() }
+        unsafe { AtomicU16::from_ptr(ptr) }.load(Ordering::Relaxed)
     }
 
     /// The used event the driver last published.
@@ -573,22 +599,19 @@ impl<T: VirtioTransport> SplitRing<T> {
         // offset is the trailing `u16` (`used_event`) inside the
         // allocation.
         let ptr = unsafe { base.add(4 + usize::from(self.core.size) * 2) };
+        let ptr = cast_aligned_mut::<u16>(ptr);
         // SAFETY: `ptr` is valid and 2-byte-aligned inside
         // `driver_area`.
-        unsafe { ptr.cast::<u16>().read_volatile() }
+        unsafe { ptr.read_volatile() }
     }
 
     /// Device side: suppress or allow notifications without event index.
     pub(super) fn device_set_used_flags(&self, flags: u16) {
+        let ptr = cast_aligned_mut::<u16>(self.device_area.as_ptr());
         // SAFETY: `device_area` is a resident, 4-byte-aligned DMA
         // buffer of at least 6 bytes, so offset 0 (`used.flags`) is
         // valid and aligned for `u16`.
-        unsafe {
-            self.device_area
-                .as_ptr()
-                .cast::<u16>()
-                .write_volatile(flags);
-        }
+        unsafe { ptr.write_volatile(flags) };
     }
 
     /// Device side: publish the available index it wants a kick at.
@@ -598,9 +621,10 @@ impl<T: VirtioTransport> SplitRing<T> {
         // `4 + size * size_of::<UsedElem>() + 2`, so this offset is the
         // trailing `u16` (`avail_event`) inside the allocation.
         let ptr = unsafe { base.add(4 + usize::from(self.core.size) * size_of::<UsedElem>()) };
+        let ptr = cast_aligned_mut::<u16>(ptr);
         // SAFETY: `ptr` is valid and 2-byte-aligned inside
         // `device_area`.
-        unsafe { ptr.cast::<u16>().write_volatile(value) };
+        unsafe { ptr.write_volatile(value) };
     }
 
     /// Device side: the buffers of chain `id`, in chain order, as
@@ -666,19 +690,17 @@ impl<T: VirtioTransport> SplitRing<T> {
         // `4 + slot * size_of::<UsedElem>()` points to an element inside
         // `device_area`.
         let elem_ptr = unsafe { base.add(4 + usize::from(slot) * size_of::<UsedElem>()) };
+        let elem_ptr = cast_aligned_mut::<UsedElem>(elem_ptr);
         // SAFETY: `elem_ptr` is valid and 4-byte-aligned for `UsedElem`
         // inside the resident `device_area` allocation.
-        unsafe {
-            elem_ptr
-                .cast::<UsedElem>()
-                .write_volatile(UsedElem { id, len })
-        };
+        unsafe { elem_ptr.write_volatile(UsedElem { id, len }) };
+        let idx_base = cast_aligned_mut::<u16>(base);
         // SAFETY: `device_area` is at least 6 bytes, so `u16` offset 1
         // (`used.idx`) is inside the allocation.
-        let idx_ptr = unsafe { base.cast::<u16>().add(1) };
+        let idx_ptr = unsafe { idx_base.add(1) };
         // SAFETY: `idx_ptr` is valid and 2-byte-aligned inside
         // `device_area`.
-        unsafe { idx_ptr.write_volatile(used_idx.wrapping_add(1)) };
+        unsafe { AtomicU16::from_ptr(idx_ptr) }.store(used_idx.wrapping_add(1), Ordering::Relaxed);
     }
 
     /// Device side: report `chains` completions with a single used entry
@@ -696,20 +718,23 @@ impl<T: VirtioTransport> SplitRing<T> {
         // `4 + slot * size_of::<UsedElem>()` points to an element inside
         // `device_area`.
         let elem_ptr = unsafe { base.add(4 + usize::from(slot) * size_of::<UsedElem>()) };
+        let elem_ptr = cast_aligned_mut::<UsedElem>(elem_ptr);
         // SAFETY: `elem_ptr` is valid and 4-byte-aligned for `UsedElem`
         // inside the resident `device_area` allocation.
         unsafe {
-            elem_ptr.cast::<UsedElem>().write_volatile(UsedElem {
+            elem_ptr.write_volatile(UsedElem {
                 id: u32::from(final_id),
                 len,
             });
         }
+        let idx_base = cast_aligned_mut::<u16>(base);
         // SAFETY: `device_area` is at least 6 bytes, so `u16` offset 1
         // (`used.idx`) is inside the allocation.
-        let idx_ptr = unsafe { base.cast::<u16>().add(1) };
+        let idx_ptr = unsafe { idx_base.add(1) };
         // SAFETY: `idx_ptr` is valid and 2-byte-aligned inside
         // `device_area`.
-        unsafe { idx_ptr.write_volatile(used_idx.wrapping_add(chains)) };
+        unsafe { AtomicU16::from_ptr(idx_ptr) }
+            .store(used_idx.wrapping_add(chains), Ordering::Relaxed);
     }
 
     /// Test helper: writes a raw used element directly at `slot` without
@@ -720,11 +745,31 @@ impl<T: VirtioTransport> SplitRing<T> {
         let base = self.device_area.as_ptr();
         // SAFETY: `slot < self.core.size`, so this offset stays inside `device_area`.
         let elem_ptr = unsafe { base.add(4 + usize::from(slot) * size_of::<UsedElem>()) };
+        let elem_ptr = cast_aligned_mut::<UsedElem>(elem_ptr);
         // SAFETY: `elem_ptr` is valid and 4-byte-aligned for `UsedElem`.
-        unsafe {
-            elem_ptr
-                .cast::<UsedElem>()
-                .write_volatile(UsedElem { id, len });
-        }
+        unsafe { elem_ptr.write_volatile(UsedElem { id, len }) };
+    }
+
+    /// Test helper: sets `used.idx` directly to simulate a device jumping
+    /// `used.idx` past the number of in-flight chains.
+    #[cfg(test)]
+    pub(super) fn device_set_used_idx(&self, used_idx: u16) {
+        let idx_base = cast_aligned_mut::<u16>(self.device_area.as_ptr());
+        // SAFETY: `device_area` is at least 6 bytes, so `u16` offset 1
+        // (`used.idx`) is inside the allocation.
+        let idx_ptr = unsafe { idx_base.add(1) };
+        // SAFETY: `idx_ptr` is valid and 2-byte-aligned inside `device_area`.
+        unsafe { AtomicU16::from_ptr(idx_ptr) }.store(used_idx, Ordering::Relaxed);
+    }
+
+    /// Test helper: seeds both available and used indices to `start` on an
+    /// idle ring so Miri can exercise the `u16::MAX -> 0` wrap boundary
+    /// without iterating 65,536 rounds.
+    #[cfg(all(test, miri))]
+    pub(super) fn seed_wrap_indices(&mut self, start: u16) {
+        self.avail_idx = start;
+        self.last_used_idx = start;
+        self.write_avail_idx(start);
+        self.device_set_used_idx(start);
     }
 }

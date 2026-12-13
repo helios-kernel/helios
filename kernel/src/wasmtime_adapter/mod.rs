@@ -23,7 +23,7 @@ pub(crate) mod preemption;
 pub(crate) mod residency;
 pub mod store;
 pub mod swap_fault;
-#[cfg(all(target_os = "none", feature = "wasmtime-bare-metal"))]
+#[cfg(any(test, all(target_os = "none", feature = "wasmtime-bare-metal")))]
 mod sync;
 pub mod tls;
 pub mod wasi;

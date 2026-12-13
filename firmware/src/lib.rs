@@ -6,6 +6,7 @@
 //! shared mutably, so no operation needs a lock or an atomic.
 
 #![no_std]
+#![forbid(unsafe_code)]
 
 #[cfg(feature = "acpi")]
 mod acpi;

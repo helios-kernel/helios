@@ -175,6 +175,13 @@ jobs:
             chunked_slab:
               - '!**/*.md'
               - 'chunked-slab/**'
+            # `helios-virtio`, `helios-tpm`, `i6300esb`, and the MMIO window contract.
+            virtio:
+              - '!**/*.md'
+              - 'virtio/**'
+              - 'tpm/**'
+              - 'i6300esb/**'
+              - 'hal/src/mmio.rs'
             # The Btrfs library the kernel mounts; `btrfs` below is the
             # surface of its own test lanes.
             btrfs_src:

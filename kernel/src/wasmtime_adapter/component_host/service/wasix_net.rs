@@ -3485,10 +3485,7 @@ mod tests {
     use super::*;
 
     fn memory_over(bytes: &mut [u8]) -> Preview1AsyncMemory {
-        Preview1AsyncMemory::new(Preview1Memory {
-            base: bytes.as_mut_ptr() as usize,
-            len: bytes.len(),
-        })
+        Preview1AsyncMemory::new(Preview1Memory::exclusive_mut(bytes))
     }
 
     fn run<F: Future>(future: F) -> F::Output {

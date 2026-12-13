@@ -587,6 +587,7 @@ red lane names the surface that broke:
 | `miri-chunked-slab` | `ubuntu-24.04` | `helios-chunked-slab` under Miri with Stacked Borrows and Tree Borrows, and strict pointer provenance. |
 | `miri-paged-bytes` | `ubuntu-24.04` | `helios-paged-bytes` under Miri with Stacked Borrows and Tree Borrows, and strict pointer provenance. |
 | `miri-x86-vmm` | `ubuntu-24.04` | `helios-x86-vmm` under Miri with Stacked Borrows and Tree Borrows, strict pointer provenance, and preemption. |
+| `miri-virtio` | `ubuntu-24.04` | `helios-virtio`, `helios-tpm` (lib), `i6300esb`, and `helios-hal` MMIO tests under Miri with Stacked Borrows and Tree Borrows and strict pointer provenance. |
 | `miri-sync` | `ubuntu-24.04` | `helios-sync` under Miri with Stacked Borrows and Tree Borrows, strict pointer provenance, and preemption. |
 | `loom-sync` | `ubuntu-24.04` | `helios-sync` weak-memory-order concurrency models under Loom. |
 | `tsan-sync` | `ubuntu-24.04` | `helios-sync` unit, state-machine, and multi-thread stress suites under ThreadSanitizer. |

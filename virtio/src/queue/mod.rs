@@ -28,6 +28,7 @@ pub(crate) use slots::{
 };
 
 use core::alloc::Layout;
+use core::sync::atomic::{AtomicU16, Ordering};
 
 use alloc::boxed::Box;
 use helios_hal::io::{IoError, IoResult};
@@ -502,18 +503,25 @@ impl<B: DmaBuffer> RingCore<B> {
     }
 
     /// Opens an in-order completion batch that the device reported with a
-    /// single used entry naming `final_id`.
+    /// single used entry naming `final_id`, bounded by `max_chains` (the
+    /// device-announced pending count on split rings, or `in_flight.count()`
+    /// on packed rings).
     fn begin_in_order_batch(
         &mut self,
         final_id: u32,
         final_len: u32,
+        max_chains: usize,
     ) -> Result<(), VirtqueueError> {
         let chains = u16::try_from(final_id)
             .ok()
             .and_then(|id| self.order.position(id))
             .ok_or(VirtqueueError::UnexpectedUsedId { id: final_id })?;
+        let batch_len = chains + 1;
+        if batch_len > max_chains {
+            return Err(VirtqueueError::SpuriousCompletion);
+        }
         self.batch = InOrderBatch {
-            remaining: u16::try_from(chains + 1).unwrap_or(u16::MAX),
+            remaining: u16::try_from(batch_len).unwrap_or(u16::MAX),
             final_len,
         };
         Ok(())
@@ -597,7 +605,8 @@ impl UsedRingView {
                 let expected = (cursor_bits & 0xffff) as u16;
                 // SAFETY: caller guarantees the owning `VirtQueue` is alive,
                 // and `used_idx` points to the 2-byte-aligned `used.idx` slot.
-                let device_used = unsafe { used_idx.read_volatile() };
+                let device_used =
+                    unsafe { AtomicU16::from_ptr(used_idx.cast_mut()) }.load(Ordering::Relaxed);
                 device_used == expected
             }
             UsedRingViewKind::Packed { descriptors, size } => {
@@ -615,9 +624,10 @@ impl UsedRingView {
                 // SAFETY: `desc` points to a valid `PackedDescriptor` inside the
                 // resident ring; `flags` is 2-byte aligned at offset 14.
                 let flags_ptr = unsafe { core::ptr::addr_of!((*desc).flags) };
-                // SAFETY: `flags_ptr` points to the device-written `flags` field
-                // inside the resident descriptor ring.
-                let flags = unsafe { flags_ptr.read_volatile() };
+                // SAFETY: `flags_ptr` points to the 2-byte-aligned, device-written
+                // `flags` field inside the resident descriptor ring.
+                let flags =
+                    unsafe { AtomicU16::from_ptr(flags_ptr.cast_mut()) }.load(Ordering::Relaxed);
                 !packed::is_used(flags, used_wrap)
             }
         }
@@ -1347,12 +1357,10 @@ impl<T: VirtioTransport> VirtQueue<T> {
                 continue;
             }
             let len = usize::try_from(len).expect("descriptor length fits a usize");
-            // SAFETY: the tests' bus hands out host addresses, so a
-            // descriptor address is a pointer to the driver's own buffer,
-            // which stays alive while its chain is in flight.
-            request.extend_from_slice(unsafe {
-                core::slice::from_raw_parts(addr as usize as *const u8, len)
-            });
+            let ptr = crate::testing::dma_ptr_for(addr, len);
+            // SAFETY: `dma_ptr_for` resolves the descriptor address back to the
+            // driver's own live DMA buffer with preserved provenance.
+            request.extend_from_slice(unsafe { core::slice::from_raw_parts(ptr, len) });
         }
         request
     }
@@ -1375,10 +1383,11 @@ impl<T: VirtioTransport> VirtQueue<T> {
             if take == 0 {
                 break;
             }
+            let ptr = crate::testing::dma_ptr_for(addr, take);
             // SAFETY: as in `device_request`; the buffer is writable
             // because the driver marked its descriptor writable.
             unsafe {
-                core::slice::from_raw_parts_mut(addr as usize as *mut u8, take)
+                core::slice::from_raw_parts_mut(ptr, take)
                     .copy_from_slice(&response[written..written + take]);
             }
             written += take;
@@ -1431,10 +1440,14 @@ fn build_chain<T: VirtioTransport>(
     let dma = transport.bus().dma();
     let mut used = 0;
     for input in inputs {
+        #[cfg(test)]
+        crate::testing::register_transient_dma(input.as_ptr().cast_mut(), input.len(), false);
         chain[used] = entry(dma, input, false)?;
         used += 1;
     }
-    for output in outputs.iter() {
+    for output in outputs.iter_mut() {
+        #[cfg(test)]
+        crate::testing::register_transient_dma(output.as_mut_ptr(), output.len(), true);
         chain[used] = entry(dma, output, true)?;
         used += 1;
     }
@@ -1486,6 +1499,19 @@ fn entry<P: DmaMemory>(
         })?,
         writable,
     })
+}
+
+/// Casts a DMA ring byte pointer `ptr` to `*mut T` after asserting natural
+/// alignment for `T`.
+#[inline]
+pub(crate) fn cast_aligned_mut<T>(ptr: *mut u8) -> *mut T {
+    let align = core::mem::align_of::<T>();
+    assert!(
+        ptr.addr().is_multiple_of(align),
+        "virtqueue DMA pointer {:#x} is not {align}-byte aligned",
+        ptr.addr()
+    );
+    ptr.cast::<T>()
 }
 
 /// `vring_need_event` (virtio 1.2 §2.7.6.1): kick only when the device's

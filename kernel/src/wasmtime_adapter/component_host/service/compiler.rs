@@ -775,10 +775,28 @@ pub(super) fn copy_payload_and_trailer(
     payload_len: usize,
     trailer: &[u8],
 ) {
+    copy_payload_and_trailer_with(
+        offset,
+        dst,
+        payload_start,
+        |rel, out| out.copy_from_slice(&payload_chunk[rel..rel + out.len()]),
+        payload_len,
+        trailer,
+    );
+}
+
+fn copy_payload_and_trailer_with(
+    offset: usize,
+    dst: &mut [u8],
+    payload_start: usize,
+    mut read_payload: impl FnMut(usize, &mut [u8]),
+    payload_len: usize,
+    trailer: &[u8],
+) {
     let payload_part = payload_len.saturating_sub(offset).min(dst.len());
     if payload_part > 0 {
         let rel = offset - payload_start;
-        dst[..payload_part].copy_from_slice(&payload_chunk[rel..rel + payload_part]);
+        read_payload(rel, &mut dst[..payload_part]);
     }
     if payload_part < dst.len() {
         let trailer_start = (offset + payload_part) - payload_len;
@@ -845,11 +863,17 @@ where
     let precompiled_len = precompiled.len;
     let trailer = in_guest_turn(
         store.guest_turns(),
-        memory.read(
-            GuestAddress::wasm32(precompiled_ptr),
-            precompiled_len,
-            |payload| cwasm::sign_artifact_trailer(payload, signing_key),
-        ),
+        // SAFETY: `exports.compile` has returned on the trusted compiler
+        // plugin's main thread and its worker pool is quiescent, so no thread
+        // mutates `[precompiled_ptr..precompiled_ptr + precompiled_len)` while
+        // the Ed25519 signature trailer is computed.
+        unsafe {
+            memory.read_quiescent_slice(
+                GuestAddress::wasm32(precompiled_ptr),
+                precompiled_len,
+                |payload| cwasm::sign_artifact_trailer(payload, signing_key),
+            )
+        },
     )
     .await?
     .map_err(map_artifact_trust_error)?;
@@ -909,19 +933,19 @@ where
             let mut next_slot = Some(next);
             in_guest_turn(
                 store.guest_turns(),
-                memory.read(
+                memory.with_read_slot(
                     GuestAddress::wasm32(precompiled_ptr).offset(payload_start as u64),
                     payload_len,
-                    |payload_chunk| {
+                    |payload_slot| {
                         next_slot
                             .take()
                             .expect("prepared write round filled once")
                             .fill(|offset, dst| {
-                                copy_payload_and_trailer(
+                                copy_payload_and_trailer_with(
                                     offset,
                                     dst,
                                     payload_start,
-                                    payload_chunk,
+                                    |rel, out| payload_slot.read_at(rel, out),
                                     precompiled_len,
                                     &trailer,
                                 );

@@ -360,11 +360,22 @@ mod tests {
             let Some(ring) = guard.as_mut() else {
                 return;
             };
-            let avail_idx_ptr = (ring.avail as *const u8).wrapping_add(2) as *const AtomicU16;
-            let avail_ring = (ring.avail as *const u8).wrapping_add(4) as *const u16;
-            let descs = ring.desc as *const SplitDesc;
-            let used_idx_ptr = (ring.used as *mut u8).wrapping_add(2) as *const AtomicU16;
-            let used_ring = (ring.used as *mut u8).wrapping_add(4) as *mut SplitUsedElem;
+            let ring_len = usize::from(ring.size);
+            let avail_base = crate::testing::dma_ptr_for(ring.avail, 4 + ring_len * 2 + 2);
+            let desc_base =
+                crate::testing::dma_ptr_for(ring.desc, ring_len * size_of::<SplitDesc>());
+            let used_base = crate::testing::dma_ptr_for(
+                ring.used,
+                4 + ring_len * size_of::<SplitUsedElem>() + 2,
+            );
+            let avail_idx_ptr =
+                crate::queue::cast_aligned_mut::<AtomicU16>(avail_base.wrapping_add(2));
+            let avail_ring = crate::queue::cast_aligned_mut::<u16>(avail_base.wrapping_add(4));
+            let descs = crate::queue::cast_aligned_mut::<SplitDesc>(desc_base);
+            let used_idx_ptr =
+                crate::queue::cast_aligned_mut::<AtomicU16>(used_base.wrapping_add(2));
+            let used_ring =
+                crate::queue::cast_aligned_mut::<SplitUsedElem>(used_base.wrapping_add(4));
             let mask = ring.size - 1;
 
             // SAFETY: `FakeTransport::confined` maps the split avail ring in
@@ -383,11 +394,10 @@ mod tests {
                 // SAFETY: `head` is a valid descriptor index from the driver.
                 let desc = unsafe { desc_ptr.read() };
                 assert_eq!(desc.flags & 2, 0, "transmitq descriptor must be read-only");
+                let buf_ptr = crate::testing::dma_ptr_for(desc.addr, desc.len as usize);
                 // SAFETY: `desc.addr..desc.addr + desc.len` is a resident TX
                 // slot owned by the driver until we publish the used entry.
-                let bytes = unsafe {
-                    core::slice::from_raw_parts(desc.addr as *const u8, desc.len as usize)
-                };
+                let bytes = unsafe { core::slice::from_raw_parts(buf_ptr, desc.len as usize) };
                 self.captured.lock().push(bytes.to_vec());
 
                 let used_slot = used_ring.wrapping_add(usize::from(ring.used_idx & mask));

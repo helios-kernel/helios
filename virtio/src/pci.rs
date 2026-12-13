@@ -21,7 +21,7 @@ use arrayvec::ArrayVec;
 use helios_hal::fs::{BlockBuffer, BlockDeviceRights};
 use helios_hal::io::{IoError, IoResult};
 use helios_hal::iommu::PhysicalRange;
-use helios_hal::mmio;
+use helios_hal::mmio::MmioWindow;
 use pci_types::{Bar, CommandRegister, ConfigRegionAccess, EndpointHeader, PciAddress, PciHeader};
 
 use crate::balloon::VirtioBalloonDevice;
@@ -236,90 +236,22 @@ pub trait PciMmioMapper {
     fn map_region(&self, bar_address: u64, bytes: usize) -> IoResult<NonNull<u8>>;
 }
 
-/// A mapped MMIO window inside a virtio-PCI BAR.
-struct BarWindow {
-    base: NonNull<u8>,
-    len: usize,
+/// Writes a 64-bit common-configuration field as the two 32-bit
+/// halves the virtio specification allows, low half first.
+fn write_u64_halves(window: &MmioWindow, offset: usize, value: u64) {
+    window.write_u32(offset, value as u32);
+    window.write_u32(offset + 4, (value >> 32) as u32);
 }
-
-impl BarWindow {
-    fn byte_ptr(&self, offset: usize, width: usize) -> *mut u8 {
-        let end = offset
-            .checked_add(width)
-            .unwrap_or_else(|| panic!("virtio-pci window offset {offset:#x} overflowed"));
-        assert!(
-            end <= self.len,
-            "virtio-pci window access at {offset:#x}+{width} exceeds the mapped length {:#x}",
-            self.len
-        );
-        assert!(
-            offset.is_multiple_of(width),
-            "virtio-pci window access at {offset:#x} is not {width}-byte aligned"
-        );
-        // SAFETY: `self.base..self.base + self.len` is a valid mapped BAR
-        // window from `PciMmioMapper::map_region`, and the check above ensures
-        // `offset + width <= self.len`.
-        unsafe { self.base.as_ptr().add(offset) }
-    }
-
-    fn read_u8(&self, offset: usize) -> u8 {
-        // SAFETY: `byte_ptr` bounds-checks `offset` within the mapped BAR window.
-        unsafe { mmio::read_u8(self.byte_ptr(offset, 1)) }
-    }
-
-    fn read_u16(&self, offset: usize) -> u16 {
-        // SAFETY: `byte_ptr` bounds- and alignment-checks `offset` within the
-        // mapped BAR window.
-        unsafe { mmio::read_u16(self.byte_ptr(offset, 2).cast::<u16>()) }
-    }
-
-    fn read_u32(&self, offset: usize) -> u32 {
-        // SAFETY: `byte_ptr` bounds- and alignment-checks `offset` within the
-        // mapped BAR window.
-        unsafe { mmio::read_u32(self.byte_ptr(offset, 4).cast::<u32>()) }
-    }
-
-    fn write_u8(&self, offset: usize, value: u8) {
-        // SAFETY: `byte_ptr` bounds-checks `offset` within the mapped BAR window.
-        unsafe { mmio::write_u8(self.byte_ptr(offset, 1), value) }
-    }
-
-    fn write_u16(&self, offset: usize, value: u16) {
-        // SAFETY: `byte_ptr` bounds- and alignment-checks `offset` within the
-        // mapped BAR window.
-        unsafe { mmio::write_u16(self.byte_ptr(offset, 2).cast::<u16>(), value) }
-    }
-
-    fn write_u32(&self, offset: usize, value: u32) {
-        // SAFETY: `byte_ptr` bounds- and alignment-checks `offset` within the
-        // mapped BAR window.
-        unsafe { mmio::write_u32(self.byte_ptr(offset, 4).cast::<u32>(), value) }
-    }
-
-    /// Writes a 64-bit common-configuration field as the two 32-bit
-    /// halves the virtio specification allows, low half first.
-    fn write_u64_halves(&self, offset: usize, value: u64) {
-        self.write_u32(offset, value as u32);
-        self.write_u32(offset + 4, (value >> 32) as u32);
-    }
-}
-
-// SAFETY: `BarWindow` owns a kernel-lifetime MMIO window pointer from
-// `PciMmioMapper::map_region` with no thread-local state.
-unsafe impl Send for BarWindow {}
-// SAFETY: `BarWindow` performs MMIO accesses coordinated by the transport's
-// bring-up and runtime concurrency contract.
-unsafe impl Sync for BarWindow {}
 
 /// Device-side view a virtio driver gets from a PCI function: the
 /// device-specific configuration window plus the DMA pool.
 pub struct VirtioPciBus<P: DmaMemory> {
-    device_config: Option<BarWindow>,
+    device_config: Option<MmioWindow>,
     dma: P,
 }
 
 impl<P: DmaMemory> VirtioPciBus<P> {
-    fn config(&self) -> &BarWindow {
+    fn config(&self) -> &MmioWindow {
         self.device_config.as_ref().unwrap_or_else(|| {
             panic!("virtio-pci function exposes no device configuration capability")
         })
@@ -357,9 +289,9 @@ impl<P: DmaMemory> DeviceBus for VirtioPciBus<P> {
 /// Modern virtio-PCI transport over one PCI function.
 pub struct VirtioPciTransport<P: DmaMemory> {
     bus: VirtioPciBus<P>,
-    common: BarWindow,
-    notify: BarWindow,
-    isr: BarWindow,
+    common: MmioWindow,
+    notify: MmioWindow,
+    isr: MmioWindow,
     notify_off_multiplier: u32,
     device_type: DeviceType,
     msix: Option<MsixBinding>,
@@ -480,7 +412,7 @@ impl<P: DmaMemory> VirtioPciTransport<P> {
                 "virtio-pci function exposes no common configuration capability",
             ))
             .and_then(|capability| map_capability(access, &endpoint, mapper, capability))?;
-        if common.len < COMMON_CFG_BYTES {
+        if common.len() < COMMON_CFG_BYTES {
             return Err(IoError::InvalidDeviceConfig(
                 "virtio-pci common configuration window is shorter than the modern layout",
             ));
@@ -645,12 +577,9 @@ impl<P: DmaMemory> VirtioTransport for VirtioPciTransport<P> {
         let slot = self.notify_slot(index);
         self.select_queue(index);
         self.common.write_u16(COMMON_QUEUE_SIZE, size);
-        self.common
-            .write_u64_halves(COMMON_QUEUE_DESC, descriptor_area);
-        self.common
-            .write_u64_halves(COMMON_QUEUE_DRIVER, driver_area);
-        self.common
-            .write_u64_halves(COMMON_QUEUE_DEVICE, device_area);
+        write_u64_halves(&self.common, COMMON_QUEUE_DESC, descriptor_area);
+        write_u64_halves(&self.common, COMMON_QUEUE_DRIVER, driver_area);
+        write_u64_halves(&self.common, COMMON_QUEUE_DEVICE, device_area);
         let queue_vector = self.msix.map(|msix| msix.vector_for_queue(index));
         self.common.write_u16(
             COMMON_QUEUE_MSIX_VECTOR,
@@ -673,7 +602,7 @@ impl<P: DmaMemory> VirtioTransport for VirtioPciTransport<P> {
         assert!(
             notify_offset
                 .checked_add(core::mem::size_of::<u16>())
-                .is_some_and(|end| end <= self.notify.len),
+                .is_some_and(|end| end <= self.notify.len()),
             "virtio-pci queue {index} notify offset {notify_offset:#x} is outside the mapped notify window"
         );
         slot.store(notify_off, Ordering::Release);
@@ -689,7 +618,7 @@ impl<P: DmaMemory> VirtioTransport for VirtioPciTransport<P> {
     }
 
     fn supports_queue_reset(&self) -> bool {
-        self.common.len >= COMMON_CFG_RESET_BYTES
+        self.common.len() >= COMMON_CFG_RESET_BYTES
     }
 
     fn reset_queue(&self, index: u16) -> IoResult<()> {
@@ -950,7 +879,7 @@ fn map_capability<A, M>(
     endpoint: &EndpointHeader,
     mapper: &M,
     capability: VirtioCapability,
-) -> IoResult<BarWindow>
+) -> IoResult<MmioWindow>
 where
     A: ConfigRegionAccess,
     M: PciMmioMapper,
@@ -994,7 +923,10 @@ where
         ));
     }
     let base = mapper.map_region(bar_address + u64::from(capability.offset), length)?;
-    Ok(BarWindow { base, len: length })
+    // SAFETY: `PciMmioMapper::map_region` maps `length` bytes of the BAR as
+    // device memory valid for the lifetime of the kernel, and the transport's
+    // bring-up and runtime concurrency contract coordinates register accesses.
+    Ok(unsafe { MmioWindow::new(base, length) })
 }
 
 /// Builds a virtio-net driver on top of a modern virtio-PCI function.
@@ -1517,14 +1449,15 @@ mod tests {
     use core::sync::atomic::{AtomicU8, AtomicU16, Ordering};
 
     use helios_hal::io::IoError;
+    use helios_hal::mmio::MmioWindow;
     use pci_types::{ConfigRegionAccess, PciAddress};
 
     use super::{
-        BarWindow, COMMON_CFG_BYTES, COMMON_CONFIG_GENERATION, MAX_VIRTQUEUES,
-        MODERN_DEVICE_ID_BASE, MsixBinding, PCI_CAP_ID_VENDOR, PCI_REG_CAPABILITY_POINTER,
-        PCI_REG_STATUS_COMMAND, PCI_STATUS_CAPABILITIES_LIST, SharedMemoryRegions,
-        VIRTIO_PCI_CAP_COMMON_CFG, VIRTIO_PCI_CAP_ISR_CFG, VIRTIO_PCI_CAP_NOTIFY_CFG, VirtioPciBus,
-        VirtioPciTransport, device_type_from_ids, parse_capabilities,
+        COMMON_CFG_BYTES, COMMON_CONFIG_GENERATION, MAX_VIRTQUEUES, MODERN_DEVICE_ID_BASE,
+        MsixBinding, PCI_CAP_ID_VENDOR, PCI_REG_CAPABILITY_POINTER, PCI_REG_STATUS_COMMAND,
+        PCI_STATUS_CAPABILITIES_LIST, SharedMemoryRegions, VIRTIO_PCI_CAP_COMMON_CFG,
+        VIRTIO_PCI_CAP_ISR_CFG, VIRTIO_PCI_CAP_NOTIFY_CFG, VirtioPciBus, VirtioPciTransport,
+        device_type_from_ids, parse_capabilities,
     };
     use crate::bus::IdentityDmaPool;
     use crate::transport::{DeviceType, InterruptStatus, VirtioTransport};
@@ -1581,24 +1514,28 @@ mod tests {
         }
     }
 
+    fn empty_window() -> MmioWindow {
+        // SAFETY: zero-length window; every access panics on bounds check
+        // before dereferencing the pointer.
+        unsafe { MmioWindow::new(NonNull::dangling(), 0) }
+    }
+
     fn pci_transport_with_windows(
         common: &mut [u8; COMMON_CFG_BYTES],
-        isr: BarWindow,
+        isr: MmioWindow,
         msix: Option<MsixBinding>,
     ) -> VirtioPciTransport<IdentityDmaPool> {
+        let common_base = NonNull::new(common.as_mut_ptr()).expect("array pointer is non-null");
+        // SAFETY: `common` stays alive for the lifetime of the test transport
+        // and is accessed solely through this window.
+        let common_window = unsafe { MmioWindow::new(common_base, common.len()) };
         VirtioPciTransport {
             bus: VirtioPciBus {
                 device_config: None,
                 dma: IdentityDmaPool,
             },
-            common: BarWindow {
-                base: NonNull::from(&mut common[0]),
-                len: common.len(),
-            },
-            notify: BarWindow {
-                base: NonNull::dangling(),
-                len: 0,
-            },
+            common: common_window,
+            notify: empty_window(),
             isr,
             notify_off_multiplier: 0,
             device_type: DeviceType::Network,
@@ -1612,14 +1549,11 @@ mod tests {
     fn an_intx_function_reports_the_interrupt_cause_from_its_isr() {
         let mut common = [0_u8; COMMON_CFG_BYTES];
         let isr_byte = AtomicU8::new(0);
-        let transport = pci_transport_with_windows(
-            &mut common,
-            BarWindow {
-                base: NonNull::new(isr_byte.as_ptr()).expect("non-null atomic byte"),
-                len: 1,
-            },
-            None,
-        );
+        let isr_base = NonNull::new(isr_byte.as_ptr()).expect("non-null atomic byte");
+        // SAFETY: `isr_byte` stays alive for the duration of this test and
+        // is accessed single-threaded through `AtomicU8` and `MmioWindow::read_u8`.
+        let isr_window = unsafe { MmioWindow::new(isr_base, 1) };
+        let transport = pci_transport_with_windows(&mut common, isr_window, None);
 
         assert_eq!(transport.ack_interrupt(), InterruptStatus::none());
 
@@ -1657,14 +1591,8 @@ mod tests {
     #[test]
     fn an_msix_function_acknowledges_without_reading_isr() {
         let mut common = [0_u8; COMMON_CFG_BYTES];
-        let transport = pci_transport_with_windows(
-            &mut common,
-            BarWindow {
-                base: NonNull::dangling(),
-                len: 0,
-            },
-            Some(MsixBinding::shared(0)),
-        );
+        let transport =
+            pci_transport_with_windows(&mut common, empty_window(), Some(MsixBinding::shared(0)));
 
         let status = transport.ack_interrupt();
         assert_eq!(status, InterruptStatus::indistinguishable());
@@ -1676,14 +1604,8 @@ mod tests {
     fn pci_transport_reads_config_generation_from_common_cfg() {
         let mut common = [0_u8; COMMON_CFG_BYTES];
         common[COMMON_CONFIG_GENERATION] = 0x5a;
-        let transport = pci_transport_with_windows(
-            &mut common,
-            BarWindow {
-                base: NonNull::dangling(),
-                len: 0,
-            },
-            Some(MsixBinding::shared(0)),
-        );
+        let transport =
+            pci_transport_with_windows(&mut common, empty_window(), Some(MsixBinding::shared(0)));
 
         assert_eq!(transport.config_generation(), 0x5a);
     }

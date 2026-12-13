@@ -3055,7 +3055,7 @@ mod read_into_tests {
     fn buffer<'a>(swap: &GuestSwap, ranges: &'a [(usize, usize)]) -> RegisteredTcpReadBuffer<'a> {
         // SAFETY: every range lies inside the test memory, which outlives
         // the buffer, and nothing else writes it while the read runs.
-        unsafe { RegisteredTcpReadBuffer::new(swap.base(), ranges, Some(swap.residency())) }
+        unsafe { RegisteredTcpReadBuffer::new(swap.base(), ranges, Some(swap.residency()), false) }
     }
 
     /// Bytes that arrived while the page they land on was out stay queued

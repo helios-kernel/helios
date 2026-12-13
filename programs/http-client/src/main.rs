@@ -23,6 +23,8 @@
 //! that processor core so HTTP/1.1 keep-alive sockets, multiplexed HTTP/2
 //! connections, HTTP/3 QUIC connections, and TLS sessions are reused.
 
+#![cfg_attr(not(test), forbid(unsafe_code))]
+
 mod error;
 mod fields;
 #[cfg(all(test, not(target_arch = "wasm32")))]

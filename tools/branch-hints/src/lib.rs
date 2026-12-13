@@ -18,6 +18,8 @@
 //! 3. [`hint`] writes the hints the profile justifies back into the
 //!    original, uninstrumented module.
 
+#![forbid(unsafe_code)]
+
 pub mod component;
 pub mod counts;
 pub mod hint;

@@ -9,6 +9,8 @@
 //! `wl_display.error` and is disconnected without ever panicking or affecting
 //! the compositor.
 
+#![forbid(unsafe_code)]
+
 pub mod backend;
 pub mod dmabuf;
 pub mod error;
