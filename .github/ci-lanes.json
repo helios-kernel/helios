@@ -172,6 +172,11 @@
     "rust-cache": true,
     "surfaces": ["sync"]
   },
+  "miri-virtio": {
+    "command": "just miri-virtio",
+    "rust-cache": true,
+    "surfaces": ["virtio"]
+  },
   "test-libraries-user": {
     "command": "just test-libraries-user",
     "rust-cache": true,

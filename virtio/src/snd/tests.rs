@@ -1630,7 +1630,18 @@ impl RespondingTransport {
         let Some(ring) = guard.as_mut() else {
             return;
         };
-        let avail_idx_ptr = (ring.driver_area as usize as *const u16).wrapping_add(1);
+        let ring_len = usize::from(ring.size);
+        let driver_base = crate::testing::dma_ptr_for(ring.driver_area, 4 + ring_len * 2 + 2);
+        let desc_base = crate::testing::dma_ptr_for(
+            ring.desc_area,
+            ring_len * core::mem::size_of::<SplitDesc>(),
+        );
+        let device_base = crate::testing::dma_ptr_for(
+            ring.device_area,
+            4 + ring_len * core::mem::size_of::<SplitUsedElem>() + 2,
+        );
+        let driver_u16 = crate::queue::cast_aligned_mut::<u16>(driver_base);
+        let avail_idx_ptr = driver_u16.wrapping_add(1);
         // SAFETY: `driver_area` is a resident split available ring whose
         // `avail.idx` sits at `u16` offset 1.
         let avail_idx = unsafe { avail_idx_ptr.read_volatile() };
@@ -1641,7 +1652,7 @@ impl RespondingTransport {
                 .pop()
                 .expect("test supplied a reply for every control kick");
             let avail_slot = usize::from(ring.last_avail_idx & (ring.size - 1));
-            let head_ptr = (ring.driver_area as usize as *const u16).wrapping_add(2 + avail_slot);
+            let head_ptr = driver_u16.wrapping_add(2 + avail_slot);
             // SAFETY: `avail_slot < ring.size`, so `u16` offset `2 + avail_slot`
             // lies inside the resident available ring.
             let head = unsafe { head_ptr.read_volatile() };
@@ -1649,20 +1660,19 @@ impl RespondingTransport {
 
             let mut cursor = head;
             let mut written = 0_usize;
+            let descs = crate::queue::cast_aligned_mut::<SplitDesc>(desc_base);
             loop {
-                let desc_ptr =
-                    (ring.desc_area as usize as *const SplitDesc).wrapping_add(usize::from(cursor));
+                let desc_ptr = descs.wrapping_add(usize::from(cursor));
                 // SAFETY: `cursor < ring.size`, so `desc_ptr` points to a
                 // valid descriptor inside the resident descriptor table.
                 let desc = unsafe { desc_ptr.read_volatile() };
                 if desc.flags & DESC_FLAG_WRITE != 0 && written < reply.len() {
                     let take = core::cmp::min(desc.len as usize, reply.len() - written);
+                    let dst_ptr = crate::testing::dma_ptr_for(desc.addr, take);
                     // SAFETY: the driver marked this descriptor writable and
                     // `take <= desc.len` lies within its identity-mapped DMA
                     // buffer.
-                    let dst = unsafe {
-                        core::slice::from_raw_parts_mut(desc.addr as usize as *mut u8, take)
-                    };
+                    let dst = unsafe { core::slice::from_raw_parts_mut(dst_ptr, take) };
                     dst.copy_from_slice(&reply[written..written + take]);
                     written += take;
                 }
@@ -1674,7 +1684,8 @@ impl RespondingTransport {
 
             let used_slot = usize::from(ring.used_idx & (ring.size - 1));
             let elem_ptr =
-                ((ring.device_area as usize + 4) as *mut SplitUsedElem).wrapping_add(used_slot);
+                crate::queue::cast_aligned_mut::<SplitUsedElem>(device_base.wrapping_add(4))
+                    .wrapping_add(used_slot);
             // SAFETY: `used_slot < ring.size`, so `elem_ptr` is aligned and
             // lies inside the resident used ring.
             unsafe {
@@ -1683,7 +1694,7 @@ impl RespondingTransport {
                     len: u32::try_from(written).expect("reply length fits u32"),
                 });
             }
-            let idx_ptr = (ring.device_area as usize as *mut u16).wrapping_add(1);
+            let idx_ptr = crate::queue::cast_aligned_mut::<u16>(device_base).wrapping_add(1);
             ring.used_idx = ring.used_idx.wrapping_add(1);
             // SAFETY: `used.idx` sits at `u16` offset 1 of the resident used
             // ring.
