@@ -1165,8 +1165,7 @@ fn capture_from_slot(
         })?;
     let mut done = 0;
     data.write(0, len, &mut frames, |run| {
-        // Every byte of the run, because a whole page arrives from the
-        // pool uninitialised: the runs are consecutive and sum to `len`.
+        // The runs are consecutive, page-bounded, and sum to `len`.
         slot.read_at(done, run);
         done += run.len();
     });

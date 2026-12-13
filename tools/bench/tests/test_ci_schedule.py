@@ -342,6 +342,23 @@ def test_sync_surface_selects_miri_sync_without_triggering_on_unrelated_crates(c
     assert "tsan-sync" not in kernel_lanes
 
 
+def test_paged_bytes_surface_selects_miri_paged_bytes_without_triggering_on_unrelated_crates(
+    ci_jobs, tmp_path
+):
+    pb_changed = changed_surfaces(ci_jobs, ["paged-bytes/src/lib.rs"])
+    assert "paged_bytes" in pb_changed
+    assert "kernel" in pb_changed
+    pb_lanes = json.loads(select_lanes(ci_jobs, tmp_path, pb_changed)["lanes"])
+    assert "miri-paged-bytes" in pb_lanes
+    assert "test-libraries" in pb_lanes
+    assert "test-kernel" in pb_lanes
+
+    kernel_changed = changed_surfaces(ci_jobs, ["kernel/src/lib.rs"])
+    assert "paged_bytes" not in kernel_changed
+    kernel_lanes = json.loads(select_lanes(ci_jobs, tmp_path, kernel_changed)["lanes"])
+    assert "miri-paged-bytes" not in kernel_lanes
+
+
 def test_chunked_slab_surface_selects_miri_chunked_slab_without_triggering_on_unrelated_crates(
     ci_jobs, tmp_path
 ):

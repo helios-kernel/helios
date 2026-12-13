@@ -252,6 +252,7 @@ test-libraries-core:
         -p helios-acpi \
         -p helios-compiler-abi \
         -p helios-bench-metrics \
+        -p helios-paged-bytes \
         -p i6300esb \
         -p helios-api-macro \
         --features helios-btrfs/write,helios-venus/driver,helios-wit-rpc/inspector-rpc
@@ -274,6 +275,23 @@ miri-sync:
         cargo miri test -p helios-sync --features runtime
     MIRIFLAGS="-Zmiri-tree-borrows -Zmiri-strict-provenance -Zmiri-preemption-rate=0.1" \
         cargo miri test -p helios-sync --features runtime
+
+# Run `helios-paged-bytes` tests under Miri with both Stacked Borrows and Tree
+# Borrows and strict pointer provenance.
+miri-paged-bytes:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if ! rustup component list --installed | grep -q '^miri'; then
+        rustup component add miri
+    fi
+    host_triple="$(rustc -vV | sed -n 's/^host: //p')"
+    runner_env="CARGO_TARGET_$(tr '[:lower:]-' '[:upper:]_' <<< "${host_triple}")_RUNNER"
+    cargo_miri="$(rustup which cargo-miri)"
+    export "${runner_env}=${cargo_miri} runner"
+    MIRIFLAGS="-Zmiri-strict-provenance" \
+        cargo miri test -p helios-paged-bytes
+    MIRIFLAGS="-Zmiri-tree-borrows -Zmiri-strict-provenance" \
+        cargo miri test -p helios-paged-bytes
 
 # Run `helios-chunked-slab` tests under Miri with both Stacked Borrows and Tree
 # Borrows, and strict pointer provenance.
@@ -340,7 +358,7 @@ test-libraries-user:
         helios-firmware helios-tpm helios-inspector-protocol helios-wit-rpc \
         helios-wit-rpc-macro helios-btrfs helios-component-manager \
         helios-venus helios-venus-gen helios-oci helios-acpi \
-        helios-compiler-abi helios-bench-metrics i6300esb helios-api-macro \
+        helios-compiler-abi helios-bench-metrics helios-paged-bytes i6300esb helios-api-macro \
         helios-webgpu helios-api helios-vmm \
         helios-compositor-render helios-desktop-text-check; do
         known["${package}"]=1

@@ -145,12 +145,17 @@
   "test-libraries": {
     "command": "just test-libraries-core && just test-btrfs-mkfs",
     "rust-cache": true,
-    "surfaces": ["x86", "unix", "btrfs_src", "venus", "host_tools", "programs"]
+    "surfaces": ["x86", "unix", "paged_bytes", "btrfs_src", "venus", "host_tools", "programs"]
   },
   "miri-sync": {
     "command": "just miri-sync",
     "rust-cache": true,
     "surfaces": ["sync"]
+  },
+  "miri-paged-bytes": {
+    "command": "just miri-paged-bytes",
+    "rust-cache": true,
+    "surfaces": ["paged_bytes"]
   },
   "miri-chunked-slab": {
     "command": "just miri-chunked-slab",
