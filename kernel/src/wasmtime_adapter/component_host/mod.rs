@@ -172,42 +172,47 @@ impl Wake for HeartbeatInnerWaker {
     }
 }
 
-/// Drives a phase future while emitting a periodic heartbeat whenever
-/// the phase runs past [`COMPONENT_PHASE_HEARTBEAT_INTERVAL_NANOS`].
-///
-/// The heartbeat runs inline in the caller's future rather than as a
-/// spawned task:
-/// - a short-lived phase that finishes on its first poll never touches
-///   the timer wheel;
-/// - no task-arena block is allocated, so a burst of short-lived
-///   instances cannot contend on or exhaust the instance share (#132);
-/// - nothing is pushed onto the global ready queue, so launching a
-///   local program does not wake idle processors or drive cross-CPU
-///   idle polling (#906);
-/// - the inner future receives a wake-tracking waker, so heartbeat timer
-///   expirations record watchdog progress and re-arm the sleep without
-///   re-polling a suspended inner future (which would enter a guest turn
-///   and reset `last_active_at` every 5 s, preventing idle swap);
-/// - dropping this future on any exit path — completion, early `?`, a
-///   condemned instance, or a dropped fiber — drops its intrusive
-///   [`crate::Sleep`] in place and unlinks it from the timer wheel
-///   immediately.
-#[must_use = "futures do nothing unless you `.await` or poll them"]
-pub(super) struct ComponentPhaseHeartbeat<'a, CpuImpl, Fut>
-where
-    CpuImpl: Cpu + Clone,
-    Fut: Future,
-{
-    future: Fut,
-    cpu: &'a CpuImpl,
-    timer: &'a crate::Timer<CpuImpl>,
-    progress: &'a helios_hal::watchdog::ProgressCounter,
-    write_serial: crate::DebugSerialWriter,
-    phase: ComponentPhase,
-    sleep: Option<crate::Sleep<CpuImpl>>,
-    inner_state: Option<Arc<HeartbeatInnerWaker>>,
-    inner_waker: Option<Waker>,
-    registered_waker: Option<Waker>,
+pin_project_lite::pin_project! {
+    /// Drives a phase future while emitting a periodic heartbeat whenever
+    /// the phase runs past [`COMPONENT_PHASE_HEARTBEAT_INTERVAL_NANOS`].
+    ///
+    /// The heartbeat runs inline in the caller's future rather than as a
+    /// spawned task:
+    /// - a short-lived phase that finishes on its first poll never touches
+    ///   the timer wheel;
+    /// - no task-arena block is allocated, so a burst of short-lived
+    ///   instances cannot contend on or exhaust the instance share (#132);
+    /// - nothing is pushed onto the global ready queue, so launching a
+    ///   local program does not wake idle processors or drive cross-CPU
+    ///   idle polling (#906);
+    /// - the inner future receives a wake-tracking waker, so heartbeat timer
+    ///   expirations record watchdog progress and re-arm the sleep without
+    ///   re-polling a suspended inner future (which would enter a guest turn
+    ///   and reset `last_active_at` every 5 s, preventing idle swap);
+    /// - dropping this future on any exit path — completion, early `?`, a
+    ///   condemned instance, or a dropped fiber — drops its intrusive
+    ///   [`crate::Sleep`] in place and unlinks it from the timer wheel
+    ///   immediately.
+    #[must_use = "futures do nothing unless you `.await` or poll them"]
+    pub(super) struct ComponentPhaseHeartbeat<'a, CpuImpl, Fut>
+    where
+        CpuImpl: Cpu,
+        CpuImpl: Clone,
+        Fut: Future,
+    {
+        #[pin]
+        future: Fut,
+        cpu: &'a CpuImpl,
+        timer: &'a crate::Timer<CpuImpl>,
+        progress: &'a helios_hal::watchdog::ProgressCounter,
+        write_serial: crate::DebugSerialWriter,
+        phase: ComponentPhase,
+        #[pin]
+        sleep: Option<crate::Sleep<CpuImpl>>,
+        inner_state: Option<Arc<HeartbeatInnerWaker>>,
+        inner_waker: Option<Waker>,
+        registered_waker: Option<Waker>,
+    }
 }
 
 impl<CpuImpl, Fut> ComponentPhaseHeartbeat<'_, CpuImpl, Fut>
@@ -218,16 +223,14 @@ where
     #[cold]
     #[inline(never)]
     fn poll_heartbeat_slow(self: Pin<&mut Self>, cx: &mut Context<'_>) {
-        // SAFETY: `sleep` is structurally pinned with `Self`; updates use `Pin::set`.
-        let this = unsafe { self.get_unchecked_mut() };
-        // SAFETY: `this.sleep` is structurally pinned with `Self`.
-        let mut sleep = unsafe { Pin::new_unchecked(&mut this.sleep) };
+        let mut this = self.project();
         let interval = Duration::from_nanos(COMPONENT_PHASE_HEARTBEAT_INTERVAL_NANOS);
         loop {
-            if sleep.as_ref().as_pin_ref().is_none() {
-                sleep.set(Some(this.timer.sleep_for(interval)));
+            if this.sleep.as_ref().as_pin_ref().is_none() {
+                this.sleep.set(Some(this.timer.sleep_for(interval)));
             }
-            let current = sleep
+            let current = this
+                .sleep
                 .as_mut()
                 .as_pin_mut()
                 .expect("heartbeat sleep was just armed");
@@ -238,12 +241,12 @@ where
                         .as_ref()
                         .is_some_and(|waker| waker.will_wake(cx.waker()))
                     {
-                        this.registered_waker = Some(cx.waker().clone());
+                        *this.registered_waker = Some(cx.waker().clone());
                     }
                     return;
                 }
                 Poll::Ready(()) => {
-                    let now = monotonic_nanos(this.cpu);
+                    let now = monotonic_nanos(*this.cpu);
                     this.progress.record_progress();
                     if cfg!(debug_assertions) {
                         let elapsed_ms = elapsed_millis(this.phase.started_at, now);
@@ -252,8 +255,8 @@ where
                             this.phase.name
                         ));
                     }
-                    sleep.set(None);
-                    this.registered_waker = None;
+                    this.sleep.set(None);
+                    *this.registered_waker = None;
                 }
             }
         }
@@ -267,12 +270,8 @@ where
 {
     type Output = Fut::Output;
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        // SAFETY: `future` and `sleep` are structurally pinned with `Self`;
-        // neither is moved out once `Self` is pinned, and `sleep` is only
-        // replaced through `Pin::set` (which drops any prior `Sleep` in
-        // place before writing the next).
-        let this = unsafe { self.get_unchecked_mut() };
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.as_mut().project();
         let waker_changed = !this
             .registered_waker
             .as_ref()
@@ -289,7 +288,7 @@ where
                     woken: AtomicBool::new(true),
                     parent: crate::memory::IrqSafeMutex::new(cx.waker().clone()),
                 });
-                this.inner_waker = Some(Waker::from(Arc::clone(&state)));
+                *this.inner_waker = Some(Waker::from(Arc::clone(&state)));
                 this.inner_state.insert(state)
             }
         };
@@ -299,9 +298,7 @@ where
                 .as_ref()
                 .expect("heartbeat inner waker was initialised alongside inner_state");
             let mut inner_cx = Context::from_waker(inner_waker);
-            // SAFETY: `this.future` is structurally pinned with `Self` and never moved out.
-            let future = unsafe { Pin::new_unchecked(&mut this.future) };
-            if let Poll::Ready(output) = future.poll(&mut inner_cx) {
+            if let Poll::Ready(output) = this.future.poll(&mut inner_cx) {
                 return Poll::Ready(output);
             }
         }
@@ -311,16 +308,13 @@ where
         // a different task waker. Re-polling `Sleep` on every cooperative yield
         // adds a clock read plus `AtomicWaker` RMWs to tight yield loops like
         // `sched-tasks`.
-        if !waker_changed {
-            // SAFETY: `this.sleep` is structurally pinned with `Self` and only read here.
-            if let Some(current) = unsafe { Pin::new_unchecked(&this.sleep) }.as_pin_ref()
-                && !current.is_fired()
-            {
-                return Poll::Pending;
-            }
+        if !waker_changed
+            && let Some(current) = this.sleep.as_ref().as_pin_ref()
+            && !current.is_fired()
+        {
+            return Poll::Pending;
         }
-        // SAFETY: `this` was projected from `Pin<&mut Self>` and never moved.
-        unsafe { Pin::new_unchecked(this) }.poll_heartbeat_slow(cx);
+        self.poll_heartbeat_slow(cx);
         Poll::Pending
     }
 }
